@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.03
-	//2026-08-25
+	//Version 1.00.04
+	//2026-11-30
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -15,6 +15,11 @@ if ($_SESSION['active'] != '1')
     header("Location: login.php");
     exit();
 }
+
+//Rule conditions and the action test are run by prim_server with PCRE2 (Perl-compatible regex), not ECMAScript/std::regex.
+$strRegexNote = '<tr><td></td><td><small>Perl-compatible regex (PCRE2), matched against the tag value only. '
+    . 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.</small></td></tr>';
+$strReplaceNote = '<tr><td></td><td><small>PCRE2 replacement: $1 or ${1} inserts a captured group, $0 the whole match, $$ a literal $.</small></td></tr>';
 
 echo <<<EOT
 <HTML>
@@ -139,11 +144,13 @@ if($_GET['action'] == 'Rule') {
     echo '<td><input type="text" name="condition_value" value ="' . $strTestConditionValue . '" /></td></tr>';
     echo '<tr><td>' . 'Rule Condition:</td>';
     echo '<td><input type="text" name="condition_rule" value ="' . $strTestConditionRule . '" /></td></tr>';
+    echo $strRegexNote;
     echo '<tr><td>Result:</td>';
     echo '<td><input type="text" name="condition_result" value ="' . $strTestConditionResult . '" /></td></tr>';
     echo '<br>';
     echo '<tr><td>' . 'Action Rule:</td>';
     echo '<td><input type="text" name="action_condition" value ="' . $strTestActionCondition . '" /></td></tr>';
+    echo $strReplaceNote;
     echo '<tr><td>Result:</td>';
     echo '<td><input type="text" name="action_result" value ="' . $strTestActionResult . '" /></td></tr>';
     echo '<br>';
@@ -199,11 +206,13 @@ if($_GET['action'] == 'Rule') {
     echo '<td><input type="text" name="condition_value" value ="' . $strTestConditionValue . '" /></td></tr>';
     echo '<tr><td>' . 'Rule Condition:</td>';
     echo '<td><input type="text" name="condition_rule" value ="' . $strTestConditionRule . '" /></td></tr>';
+    echo $strRegexNote;
     echo '<tr><td>Result:</td>';
     echo '<td><input type="text" name="condition_result" value ="' . $strTestConditionResult . '" /></td></tr>';
     echo '<br>';
     echo '<tr><td>' . 'Action Rule:</td>';
     echo '<td><input type="text" name="action_condition" value ="' . $strTestActionCondition . '" /></td></tr>';
+    echo $strReplaceNote;
     echo '<tr><td>Result:</td>';
     echo '<td><input type="text" name="action_result" value ="' . $strTestActionResult . '" /></td></tr>';
     echo '<br>';
@@ -234,11 +243,13 @@ if($_GET['action'] == 'Rule') {
     echo '<td><input type="text" name="condition_value" value ="' . $strTestConditionValue . '" /></td></tr>';
     echo '<tr><td>' . 'Rule Condition:</td>';
     echo '<td><input type="text" name="condition_rule" value ="' . $strTestConditionRule . '" /></td></tr>';
+    echo $strRegexNote;
     echo '<tr><td>Result:</td>';
     echo '<td><input type="text" name="condition_result" value ="' . $strTestConditionResult . '" /></td></tr>';
     echo '<br>';
     echo '<tr><td>' . 'Action Rule:</td>';
     echo '<td><input type="text" name="action_condition" value ="' . $strTestActionCondition . '" /></td></tr>';
+    echo $strReplaceNote;
     echo '<tr><td>Result:</td>';
     echo '<td><input type="text" name="action_result" value ="' . $strTestActionResult . '" /></td></tr>';
     echo '<br>';

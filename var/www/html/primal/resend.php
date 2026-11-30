@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.05
-	//2025-03-28
+	//Version 1.00.06
+	//2026-11-30
 	session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -501,7 +501,7 @@ if(isset($_GET['d'])) {
 	$row = mysqli_fetch_assoc($result);
 	$intNumImages = $row['timages'];
 
-	$strQuery = "INSERT INTO send SET puid = '" . $_GET['p'] . "', sservername = '" . gethostname() . "', tdestnum = '" . $_GET['d'] . "', tdest = '" . $strDestName . "', org = '" . $strOrg . "', tstartsend = NOW(), timages = '" . $intNumImages . "', complete=6;";
+	$strQuery = "INSERT INTO send SET puid = '" . $_GET['p'] . "', servername = '" . gethostname() . "', tdestnum = '" . $_GET['d'] . "', tdest = '" . $strDestName . "', tstartsend = NOW(), timages = '" . $intNumImages . "', complete=6;";
 	$result = $conn->query($strQuery);
 	$strAccn = $_SESSION['strACCN'];
 	$strSuff = substr($strAccn, -3);
