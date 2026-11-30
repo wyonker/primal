@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.11
-	//2026-08-18
+	//Version 1.00.12
+	//2026-11-30
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -25,6 +25,17 @@ foreach($arrFiles as $strFile) {
 	}
 }
 $strOption .= '</select>';
+
+//Rule conditions are run by prim_server with PCRE2 (Perl-compatible regex), not ECMAScript/std::regex.
+$strRegexNote = '<tr><td></td><td><small>Perl-compatible regex (PCRE2), matched against the tag value only. '
+	. 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.</small></td></tr>';
+
+//prim_server runs all Destination 0 rules first, then each destination's own rules on its own copy.
+$strDestNote = '<tr><td></td><td><small><b>Warning: rule order.</b> Rules with Destination 0 change the study for every destination '
+	. 'and always run first. Rules for a specific destination (a destination number of this receiver) run afterwards, '
+	. 'on a separate copy of the study for that destination, so they always see the study after every Destination 0 '
+	. 'change, whatever their Order. That copy is made only if one of the destination\'s rules changes a file, and it '
+	. 'uses as much disk space as the study itself.</small></td></tr>';
 
 echo <<<EOT
 <HTML>
@@ -803,6 +814,7 @@ if($_GET['action'] == 'Rec') {
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Rule Condition (<a href="setup_test.php?action=Rule&rec=' . $_GET['rec'] . '&rule=' . $_GET['rule'] . '">test</a>):</td>';
 		echo '<td><input type="text" name="proc_cond" value ="' . $row["proc_cond"] . '" /></td></tr>';
+		echo $strRegexNote;
 		echo '<tr><td>' . '<label for="proc_action">Action Type:</label></td><td>';
 		echo '<select name="proc_action" id="proc_action">';
 		echo '<option value="1"';
@@ -847,14 +859,16 @@ if($_GET['action'] == 'Rec') {
 		echo '<td><input type="text" name="proc_order" value ="' . $row["proc_order"] . '" /></td></tr>';
 		echo '<tr><td>' . 'Destination (0 for all):</td>';
 		echo '<td><input type="text" name="proc_dest" value ="' . $row["proc_dest"] . '" /></td></tr>';
+		echo $strDestNote;
 		echo '<tr><td>' . '<label for="active">Active?:</label></td><td>';
+		//prim_server runs a rule only when active = 1.
 		echo '<select name="proc_active" id="proc_active" default=1>';
-		echo '<option value="1"';
-		if($row["active"] == 0) {
+		echo '<option value="0"';
+		if($row["active"] != 1) {
 			echo ' selected';
 		}
 		echo '>No</option>';
-		echo '<option value="2"';
+		echo '<option value="1"';
 		if($row["active"] == 1) {
 			echo ' selected';
 		}
@@ -903,6 +917,7 @@ if($_GET['action'] == 'Rec') {
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Rule Condition:</td>';
 		echo '<td><input type="text" name="proc_cond" /></td></tr>';
+		echo $strRegexNote;
 		echo '<tr><td>' . '<label for="proc_action">Action Type:</label></td><td>';
 		echo '<select name="proc_action" id="proc_action">';
 		echo '<option value="1">Pass</option>';
@@ -919,10 +934,12 @@ if($_GET['action'] == 'Rec') {
 		echo '<td><input type="text" name="proc_order" value="1" /></td></tr>';
 		echo '<tr><td>' . 'Destination (0 for all):</td>';
 		echo '<td><input type="text" name="proc_dest" value="0" /></td></tr>';
+		echo $strDestNote;
 		echo '<tr><td>' . '<label for="active">Active?:</label></td><td>';
 		echo '<select name="proc_active" id="proc_active" default=1>';
-		echo '<option value="0">Yes</option>';
-		echo '<option value="1" selected>No</option>';
+		//prim_server runs a rule only when active = 1.
+		echo '<option value="1">Yes</option>';
+		echo '<option value="0" selected>No</option>';
 		echo '</select></td></tr>';
 		echo '</table>';
 		echo '<br><div class="btn-group">';

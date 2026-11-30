@@ -54,7 +54,11 @@ With a large chunck of stuff now being in the DB, let work needs to be done here
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <regex>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
 #include <stdexcept>
 #include <system_error>
 
@@ -78,8 +82,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.03.04";
-const std::string strVersionDate = "2026-08-17";
+const std::string strVersionNum = "4.03.05";
+const std::string strVersionDate = "2026-11-30";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -237,6 +241,84 @@ std::string exec(const char* cmd) {
         result += buffer.data();
     }
     return result;
+}
+
+//Where dcmdump and dcmodify live.
+#ifndef PRIM_DCMTK_BIN
+#define PRIM_DCMTK_BIN "/home/dicom/bin"
+#endif
+
+//Run a program directly, without a shell, wait for it, and return its exit status.  Each argument
+//reaches the program exactly as given, so quotes, $, backticks and backslashes in rule values are
+//never interpreted.  stdout and stderr are both captured in strOutput.  Returns -1 if the program
+//couldn't be started or didn't exit normally (strOutput then says why).
+int fRunCommand(const std::vector<std::string>& vecArgs, std::string& strOutput) {
+    strOutput.clear();
+    if(vecArgs.empty()) {
+        strOutput = "no command given";
+        return -1;
+    }
+    int fds[2];
+    if(pipe2(fds, O_CLOEXEC) != 0) {
+        strOutput = "could not create a pipe: " + std::string(strerror(errno));
+        return -1;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+    std::vector<char*> vecArgv;
+    for(const std::string& strArg : vecArgs) {
+        vecArgv.push_back(const_cast<char*>(strArg.c_str()));
+    }
+    vecArgv.push_back(nullptr);
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, vecArgv[0], &actions, nullptr, vecArgv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fds[1]);
+    if(rc != 0) {
+        close(fds[0]);
+        strOutput = "could not start " + vecArgs[0] + ": " + strerror(rc);
+        return -1;
+    }
+    char buffer[4096];
+    while(true) {
+        ssize_t n = read(fds[0], buffer, sizeof(buffer));
+        if(n > 0) {
+            strOutput.append(buffer, n);
+        } else if(n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(fds[0]);
+    int status = 0;
+    while(waitpid(pid, &status, 0) < 0) {
+        if(errno != EINTR) {
+            strOutput += "\nwaitpid failed: " + std::string(strerror(errno));
+            return -1;
+        }
+    }
+    if(WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    strOutput += "\n" + vecArgs[0] + " was killed by signal " + std::to_string(WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    return -1;
+}
+
+//First non-empty line of a program's output, for one-line log messages.
+static std::string fFirstLine(const std::string& strText) {
+    std::istringstream iss(strText);
+    std::string strLine;
+    while(std::getline(iss, strLine)) {
+        trim(strLine);
+        if(!strLine.empty()) {
+            return strLine;
+        }
+    }
+    return "(no output)";
 }
 
 std::string fDcmDump(std::string strTemp) {
@@ -541,6 +623,8 @@ int fRecShutdown() {
     return 0;
 }
 
+static std::string fSqlEscape(MYSQL* mconnect, const std::string& strIn);
+
 void fEndReceive() {
     std::string strLogMessage, strQuery, strID, strPUID, strFullPath, strServerName, strRecID, strDateTime, strThisFilename, strTemp3, strRawDCMdump, strSerIUID, strSerDesc, strModality, strSopIUID, strStudyDateTime;
     std::string strQuery2, strRecTimeout, strQuery3, strQuery4, strThisServerName, strProcDir;
@@ -645,7 +729,40 @@ void fEndReceive() {
                     if ((now - newest) > duration) {
                         strLogMessage = strPUID + " RECV  Ending receive";
                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                        strQuery3="UPDATE receive SET complete=1, tendrec=NOW() WHERE puid = \"" + strPUID + "\";";
+                        //Move the study into its own subdirectory of the receiver's processing
+                        //directory: <proc_dir>/<PUID>.  fProcess looks for it there.
+                        bool bMoved = false;
+                        if(strProcDir.empty()) {
+                            strLogMessage = strPUID + " RECV  Receiver " + strRecID + " has no proc_dir configured.  Cannot move study for processing.";
+                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                        } else {
+                            fs::path fsRecPath(strFullPath);
+                            fs::path fsProcPath = fs::path(strProcDir) / strPUID;
+                            try {
+                                fs::create_directories(strProcDir);
+                                fs::rename(fsRecPath, fsProcPath);
+                                bMoved = true;
+                                strLogMessage = strPUID + " RECV  Moved " + fsRecPath.string() + " to " + fsProcPath.string();
+                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                //Keep image.ilocation pointing at the study's current folder.
+                                strQuery3 = "UPDATE image SET ilocation = \"" + fSqlEscape(mconnect, fsProcPath.string()) + "\" WHERE puid = \"" + strPUID
+                                          + "\" AND servername = \"" + fSqlEscape(mconnect, strServerName) + "\";";
+                                mysql_query(mconnect, strQuery3.c_str());
+                                if(*mysql_error(mconnect)) {
+                                    strLogMessage = strPUID + " RECV  SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery3 + "\n";
+                                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                }
+                            } catch (const std::exception& e) {
+                                strLogMessage = strPUID + " RECV  Error moving " + fsRecPath.string() + " to " + fsProcPath.string() + ": " + e.what();
+                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                            }
+                        }
+                        //Only queue the study for processing if it is where fProcess will look.
+                        if(bMoved) {
+                            strQuery3="UPDATE receive SET complete=1, tendrec=NOW() WHERE puid = \"" + strPUID + "\";";
+                        } else {
+                            strQuery3="UPDATE receive SET complete=1, tendrec=NOW(), rerror=1 WHERE puid = \"" + strPUID + "\";";
+                        }
                         mysql_query(mconnect, strQuery3.c_str());
                         if(*mysql_error(mconnect)) {
                             strLogMessage="RECV  SQL Error: ";
@@ -653,21 +770,15 @@ void fEndReceive() {
                             strLogMessage+="\nQuery: " + strQuery3 + "\n";
                             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                         }
-                        strQuery4="INSERT INTO process SET puid=\"" + strPUID + "\", servername=\"" + strServerName + "\", tstartproc=NOW(), complete=0;";
-                        mysql_query(mconnect, strQuery4.c_str());
-                        if(*mysql_error(mconnect)) {
-                            strLogMessage="RECV  SQL Error: ";
-                            strLogMessage+=mysql_error(mconnect);
-                            strLogMessage+="\nQuery: " + strQuery4 + "\n";
-                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                        }
-                        fs::path fsRecPath(strFullPath);
-                        fs::path fsProcPath(strProcDir);
-                        try {
-                            fs::rename(fsRecPath, fsProcPath);
-                        } catch (const std::exception& e) {
-                            strLogMessage = strPUID + " RECV  Error moving directory: " + e.what();
-                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                        if(bMoved) {
+                            strQuery4="INSERT INTO process SET puid=\"" + strPUID + "\", servername=\"" + strServerName + "\", tstartproc=NOW(), complete=0;";
+                            mysql_query(mconnect, strQuery4.c_str());
+                            if(*mysql_error(mconnect)) {
+                                strLogMessage="RECV  SQL Error: ";
+                                strLogMessage+=mysql_error(mconnect);
+                                strLogMessage+="\nQuery: " + strQuery4 + "\n";
+                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                            }
                         }
                     } else {
                         strLogMessage = strPUID + " RECV  Not yet time to end receive.";
@@ -685,6 +796,105 @@ void fEndReceive() {
         std::this_thread::sleep_for(std::chrono::seconds(3));
     }
 }
+
+//User-entered rule patterns run through PCRE2, not std::regex.  std::regex can't bound its work:
+//nested repeats such as "(a+)+b" backtrack exponentially and hang the thread, and long values
+//overflow the stack and segfault.  PCRE2 keeps its backtracking on the heap and stops with an
+//error after PRIM_REGEX_MATCH_LIMIT steps, so a bad rule fails instead of hanging or crashing.
+const uint32_t PRIM_REGEX_MATCH_LIMIT = 1000000;
+
+class PrimRegexError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+//Compiled PCRE2 pattern.  Throws PrimRegexError for an invalid pattern, or when a match or
+//replace hits the match/heap limit.  Not thread-safe: use one instance per thread.
+class PrimRegex {
+public:
+    explicit PrimRegex(const std::string& strPattern) {
+        int intErr = 0;
+        PCRE2_SIZE errOffset = 0;
+        code = pcre2_compile(reinterpret_cast<PCRE2_SPTR>(strPattern.data()), strPattern.size(), 0, &intErr, &errOffset, nullptr);
+        if(!code) {
+            throw PrimRegexError(fErrorText(intErr) + " at offset " + std::to_string(errOffset));
+        }
+        mctx = pcre2_match_context_create(nullptr);
+        mdata = pcre2_match_data_create_from_pattern(code, nullptr);
+        if(!mctx || !mdata) {
+            fFree();
+            throw PrimRegexError("out of memory");
+        }
+        pcre2_set_match_limit(mctx, PRIM_REGEX_MATCH_LIMIT);
+    }
+    ~PrimRegex() { fFree(); }
+    PrimRegex(const PrimRegex&) = delete;
+    PrimRegex& operator=(const PrimRegex&) = delete;
+
+    //True if the pattern matches anywhere in strSubject; optionally returns the matched text and its offset.
+    bool search(const std::string& strSubject, std::string* pstrMatch = nullptr, std::size_t* pPos = nullptr) {
+        int rc = pcre2_match(code, reinterpret_cast<PCRE2_SPTR>(strSubject.data()), strSubject.size(), 0, 0, mdata, mctx);
+        if(rc == PCRE2_ERROR_NOMATCH) {
+            return false;
+        }
+        if(rc < 0) {
+            throw PrimRegexError(fErrorText(rc));
+        }
+        PCRE2_SIZE* ovector = pcre2_get_ovector_pointer(mdata);
+        if(pstrMatch) {
+            *pstrMatch = strSubject.substr(ovector[0], ovector[1] - ovector[0]);
+        }
+        if(pPos) {
+            *pPos = ovector[0];
+        }
+        return true;
+    }
+
+    //Replace every match.  In strReplacement, $1 or ${1} inserts a group, $0 the whole match, $$ a literal $.
+    std::string replace(const std::string& strSubject, const std::string& strReplacement) {
+        PCRE2_SIZE bufLen = strSubject.size() + strReplacement.size() + 64;
+        std::string strOut;
+        for(int intTry = 0; intTry < 2; intTry++) {
+            strOut.resize(bufLen);
+            PCRE2_SIZE outLen = bufLen;
+            int rc = pcre2_substitute(code, reinterpret_cast<PCRE2_SPTR>(strSubject.data()), strSubject.size(), 0,
+                                      PCRE2_SUBSTITUTE_GLOBAL | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH, mdata, mctx,
+                                      reinterpret_cast<PCRE2_SPTR>(strReplacement.data()), strReplacement.size(),
+                                      reinterpret_cast<PCRE2_UCHAR*>(strOut.data()), &outLen);
+            if(rc >= 0) {
+                strOut.resize(outLen);
+                return strOut;
+            }
+            if(rc != PCRE2_ERROR_NOMEMORY) {
+                throw PrimRegexError(fErrorText(rc));
+            }
+            bufLen = outLen;  //Buffer too small: outLen now holds the size needed.
+        }
+        throw PrimRegexError("replacement result did not fit");
+    }
+
+private:
+    pcre2_code* code = nullptr;
+    pcre2_match_context* mctx = nullptr;
+    pcre2_match_data* mdata = nullptr;
+
+    void fFree() {
+        pcre2_match_data_free(mdata);
+        pcre2_match_context_free(mctx);
+        pcre2_code_free(code);
+        mdata = nullptr;
+        mctx = nullptr;
+        code = nullptr;
+    }
+    static std::string fErrorText(int intErr) {
+        PCRE2_UCHAR buffer[256];
+        int len = pcre2_get_error_message(intErr, buffer, sizeof(buffer));
+        if(len < 0) {
+            return "PCRE2 error " + std::to_string(intErr);
+        }
+        return std::string(reinterpret_cast<char*>(buffer), len);
+    }
+};
 
 int fRuleTagTest(int intConf_proc_id) {
     std::string strLogMessage, strQuery, strCondValue, strCondTestValue, strActionValue, strActionTestValue, strCondTestResults, strActionTestResults;
@@ -747,16 +957,33 @@ int fRuleTagTest(int intConf_proc_id) {
         }
     }
 
-    std::regex pattern(strCondValue);
-    std::smatch matches;
-    if(std::regex_search(strCondTestValue, matches, pattern)) {
-        strCondTestResults = matches[0].str() + " at: " + std::to_string(matches.position(0));
-    } else {
-        strCondTestResults = "No match found";
+    //The condition is user-entered.  An invalid pattern, or one that hits the match limit, is
+    //reported back as the test result instead of crashing or hanging the server.
+    std::unique_ptr<PrimRegex> pPattern;
+    try {
+        pPattern = std::make_unique<PrimRegex>(strCondValue);
+    } catch(const PrimRegexError& e) {
+        strCondTestResults = std::string("Invalid condition regex: ") + e.what();
+        strActionTestResults = "Not run (invalid condition regex)";
     }
-
-    //std::regex patternAction(strActionValue);
-    strActionTestResults = std::regex_replace(strCondTestValue, pattern, strActionValue);
+    if(pPattern) {
+        try {
+            std::string strMatched;
+            std::size_t posMatch = 0;
+            if(pPattern->search(strCondTestValue, &strMatched, &posMatch)) {
+                strCondTestResults = strMatched + " at: " + std::to_string(posMatch);
+            } else {
+                strCondTestResults = "No match found";
+            }
+        } catch(const PrimRegexError& e) {
+            strCondTestResults = std::string("Condition regex failed while matching: ") + e.what();
+        }
+        try {
+            strActionTestResults = pPattern->replace(strCondTestValue, strActionValue);
+        } catch(const PrimRegexError& e) {
+            strActionTestResults = std::string("Action failed: ") + e.what();
+        }
+    }
 
     strLogMessage="RECV tag test results for conf_proc_id: " + std::to_string(intConf_proc_id) + "\n";
     strLogMessage+=" condition value to be tested: " + strCondTestValue + "\n";
@@ -765,6 +992,15 @@ int fRuleTagTest(int intConf_proc_id) {
     strLogMessage+=" action rule value: " + strActionValue + "\n";
     strLogMessage+=" action results: " + strActionTestResults + "\n";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+
+    //Escape the results before putting them in SQL: regex error messages and matched text can contain quotes.
+    auto fEscape = [mconnect](const std::string& strIn) {
+        std::string strOut(strIn.size() * 2 + 1, '\0');
+        strOut.resize(mysql_real_escape_string(mconnect, strOut.data(), strIn.c_str(), strIn.size()));
+        return strOut;
+    };
+    strCondTestResults = fEscape(strCondTestResults);
+    strActionTestResults = fEscape(strActionTestResults);
 
     strQuery = "INSERT INTO config SET conf_value = '" + strCondTestResults + "', conf_name = 'test_rule_condition_result' ON DUPLICATE KEY UPDATE conf_value = '" + strCondTestResults + "';";
     mysql_query(mconnect, strQuery.c_str());
@@ -789,373 +1025,839 @@ int fRuleTagTest(int intConf_proc_id) {
     return 0;
 }
 
-int fRuleTag(std::string strPUID, int intConf_proc_id) {
-    std::string strLogMessage, strQuery, strProc_name, strProc_type, strProc_tag, strProc_operator, strProc_cond, strProc_action, strProc_Action_value, strCMD; 
-    std::string strConf_name, strConf_server, strRec_dir, strRec_log_full_path, strRec_log_level, strRec_aet, strProc_dir, strProc_log_full_path, strOut_dir;
-    std::string strOut_log_full_path, strSent_dir, strHold_dir, strError_dir, strDcmdumpOutput, strFilename, strTagLine;
-    int intNumRows, intConf_rec_id, intProc_order, intProc_dest, intProc_active, intRec_type, intRec_port, intRec_time_out, intRec_comp_level, intDupe, intPass_through, intRet_period, intActive;
+//Return column intCol of a MySQL row as a string; SQL NULL becomes "".
+static std::string fRowStr(MYSQL_ROW row, int intCol) {
+    return (row && row[intCol]) ? std::string(row[intCol]) : std::string();
+}
 
-    MYSQL *mconnect;
-    ReadDBConfFile();
+//One processing rule from conf_proc, prepared once per study before the files are looped over.
+struct ProcRule {
+    int intId = 0;
+    std::string strName, strType, strTag, strOperator, strCond, strAction, strActionValue;
+    int intOrder = 0;
+    int intDest = 0;
+    bool bGlobal = false;                   //Belongs to the !Global! receiver.
+    std::string strTagKey;                  //Tag rules: "(gggg,eeee)" in lowercase, as dcmdump prints it.
+    std::unique_ptr<PrimRegex> pRegexCond;  //Tag rules: the compiled condition.
+    bool bUsable = true;                    //False if the rule can't run (no tag, bad regex); logged once.
+};
 
+//Load the active rules for a receiver, plus the active !Global! rules, in the order they run:
+//global rules first, then the receiver's own, each by proc_order.  Tag rules get their tag key and
+//condition regex prepared here, so a bad rule is reported once per study instead of once per file.
+std::vector<ProcRule> fLoadRules(MYSQL* mconnect, const std::string& strRecID, const std::string& strPUID) {
+    std::vector<ProcRule> vecRules;
+    std::string strLogMessage;
+    std::string strQuery = "SELECT p.conf_proc_id, p.proc_name, p.proc_type, p.proc_tag, p.proc_operator, p.proc_cond, "
+                           "p.proc_action, p.proc_action_value, p.proc_order, p.proc_dest, (r.conf_name = '!Global!') "
+                           "FROM conf_proc p JOIN conf_rec r ON r.conf_rec_id = p.conf_rec_id "
+                           "WHERE p.active = 1 AND (p.conf_rec_id = " + strRecID + " OR r.conf_name = '!Global!') "
+                           "ORDER BY (r.conf_name = '!Global!') DESC, p.proc_order, p.conf_proc_id;";
+    mysql_query(mconnect, strQuery.c_str());
+    if(*mysql_error(mconnect)) {
+        strLogMessage = strPUID + " PROC SQL Error: ";
+        strLogMessage += mysql_error(mconnect);
+        strLogMessage += "\nQuery: " + strQuery + "\n";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        return vecRules;
+    }
+    MYSQL_RES* result = mysql_store_result(mconnect);
+    if(!result) {
+        return vecRules;
+    }
     MYSQL_ROW row;
-    MYSQL_RES *result;
-
-    mconnect=mysql_init(NULL);
-    mysql_options(mconnect,MYSQL_OPT_RECONNECT,"1");
-    if (!mconnect) {
-        strLogMessage="RECV  MySQL Initilization failed.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        return 1;
-    }
-    mconnect=mysql_real_connect(mconnect, mainDB.DBHOST.c_str(), mainDB.DBUSER.c_str(), mainDB.DBPASS.c_str(), mainDB.DBNAME.c_str(), mainDB.intDBPORT,NULL,0);
-    if (!mconnect) {
-        strLogMessage="RECV  MySQL connection failed.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        return 1;
-    }
-
-    strQuery = "SELECT * FROM conf_proc WHERE conf_proc_id = " + std::to_string(intConf_proc_id) + " limit 1;";
-    mysql_query(mconnect, strQuery.c_str());
-    if(*mysql_error(mconnect)) {
-        strLogMessage="RECV  SQL Error: ";
-        strLogMessage+=mysql_error(mconnect);
-        strLogMessage+="\nQuery: " + strQuery + "\n";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-    }
-    result = mysql_store_result(mconnect);
-    if(result) {
-        intNumRows=mysql_num_rows(result);
-        if(intNumRows > 0) {
-            while((row = mysql_fetch_row(result))) {
-              	intConf_rec_id = stoi(row[1]);
-            	strProc_name = row[2];
-            	strProc_type = row[3];
-            	strProc_tag = row[4];
-                strProc_operator = row[5];
-                strProc_cond = row[6];
-                strProc_action = row[7];
-                strProc_Action_value = row[8];
-                intProc_order = stoi(row[9]);
-                intProc_dest = stoi(row[10]);
-                intProc_active = stoi(row[11]);
-            }
+    while((row = mysql_fetch_row(result))) {
+        ProcRule rule;
+        try {
+            rule.intId = std::stoi(fRowStr(row, 0));
+            rule.intOrder = std::stoi(fRowStr(row, 8));
+            rule.intDest = fRowStr(row, 9).empty() ? 0 : std::stoi(fRowStr(row, 9));
+        } catch(const std::exception&) {
+            strLogMessage = strPUID + " PROC rule id '" + fRowStr(row, 0) + "' has a non-numeric id, order or destination.  Skipping rule.";
+            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+            continue;
         }
-    }
-    //Let's get conf_rec info
-    strQuery = "SELECT * FROM conf_rec WHERE conf_rec_id = " + std::to_string(intConf_rec_id) + " limit 1;";
-    mysql_query(mconnect, strQuery.c_str());
-    if(*mysql_error(mconnect)) {
-        strLogMessage="RECV  SQL Error: ";
-        strLogMessage+=mysql_error(mconnect);
-        strLogMessage+="\nQuery: " + strQuery + "\n";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-    }
-    result = mysql_store_result(mconnect);
-    if(result) {
-        intNumRows=mysql_num_rows(result);
-        if(intNumRows > 0) {
-            while((row = mysql_fetch_row(result))) {
-                strConf_name = row[1];
-                strConf_server = row[2];
-                intRec_type = stoi(row[3]);
-                intRec_port = stoi(row[4]);
-                strRec_dir = row[5];
-                strRec_log_full_path = row[6];
-                strRec_log_level = row[7];
-                strRec_aet = row[8];
-                intRec_time_out = stoi(row[9]);
-                strProc_dir = row[10];
-                strProc_log_full_path = row[11];
-                strOut_dir = row[12];
-                intRec_comp_level = stoi(row[13]);
-                strOut_log_full_path = row[14];
-                strSent_dir = row[15];
-	            strHold_dir = row[16];
-	            strError_dir = row[17];
-                intDupe = stoi(row[18]);
-                intPass_through = stoi(row[19]);
-                intRet_period = stoi(row[20]);
-                intActive = stoi(row[21]);
-            }
-        }
-    }
-    if(intProc_active != 1) {
-        strLogMessage = strPUID + " PROC " + strProc_name + " is not active.  Skipping.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        mysql_thread_end();
-        return 1;
-    }
-    if(intActive != 1) {
-        strLogMessage = strPUID + " PROC " + strConf_name + " is not active.  Skipping.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        mysql_thread_end();
-        return 1;
-    }
-    trim(strProc_tag);
-    if(strProc_tag.empty() || strProc_tag.empty() || strProc_tag == " "|| strProc_tag == "null") {
-        strLogMessage = strPUID + " PROC " + strProc_name + " does not have a tag specified.  Skipping.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        mysql_thread_end();
-        return 1;
-    }
-    //Now let's find the files
-    fs::path procPath(strProc_dir + "/" + strPUID);
-    if(!fs::exists(procPath)) {
-        strLogMessage = strPUID + " PROC " + strProc_name + " processing directory does not exist.  Skipping.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        mysql_thread_end();
-        return 1;
-    }
-    if(!fs::is_directory(procPath)) {
-        strLogMessage = strPUID + " PROC " + strProc_name + " processing directory is not a directory.  Skipping.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        mysql_thread_end();
-        return 1;
-    }
+        rule.strName = fRowStr(row, 1);
+        rule.strType = fRowStr(row, 2);
+        rule.strTag = fRowStr(row, 3);
+        rule.strOperator = fRowStr(row, 4);
+        rule.strCond = fRowStr(row, 5);
+        rule.strAction = fRowStr(row, 6);
+        rule.strActionValue = fRowStr(row, 7);
+        rule.bGlobal = (fRowStr(row, 10) == "1");
 
-    if(strProc_action == "7") {
-        //We are only working with modifications for now
-        strLogMessage = strPUID + " PROC " + strProc_name + " has an action of " + strProc_action + " which is modify.  Processing.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        //Let's build the command to modify the tag
-        for(const auto& entry : fs::directory_iterator(procPath)) {
-            if(entry.is_regular_file()) {
-                strFilename = entry.path().filename().string();
-                if(strFilename.find(".dcm") != std::string::npos) {
-                    std::regex regexCond(strProc_cond);
-                    std::string strDcmdumpOutput = exec(("/home/dicom/bin/dcmdump " + entry.path().string()).c_str());
-                    strProc_tag = "(" + strProc_tag + ")";
-                    std::regex pattern("^" + strProc_tag + ".*$");
-                    std::smatch match;
-                    if(std::regex_search(strDcmdumpOutput, match, pattern)) {
-                        strTagLine = match.str(0);
-                        if(std::regex_search(strTagLine, match, regexCond)) {
-                            strLogMessage = strPUID + " PROC " + strProc_name + " file " + strFilename + " matches condition.  Processing.";
-                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                        } else {
-                            strLogMessage = strPUID + " PROC " + strProc_name + " file " + strFilename + " does not match condition.  Skipping.";
-                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            continue;
-                        }
-                    } else {
-                        strLogMessage = strPUID + " PROC " + strProc_name + " file " + strFilename + " does not contain the specified tag.  Skipping.";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                        continue;
-                    }
-                    //The real work starts here.  Let's modify the tag.
-                    strCMD = "/home/dicom/bin/dcmodify -nb -m \"" + strProc_tag + "=" + strProc_Action_value + "\" " + entry.path().filename().string() + " >> /var/log/primal/dcmodify.log 2>&1";
-                    exec(strCMD.c_str());
+        if(rule.strType == "tag") {
+            trim(rule.strTag);
+            if(rule.strTag.empty() || rule.strTag == "null") {
+                strLogMessage = strPUID + " PROC " + rule.strName + " does not have a tag specified.  Skipping rule.";
+                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                rule.bUsable = false;
+            } else {
+                rule.strTagKey = "(" + rule.strTag + ")";
+                std::transform(rule.strTagKey.begin(), rule.strTagKey.end(), rule.strTagKey.begin(), [](unsigned char c) { return std::tolower(c); });
+                //An invalid pattern throws PrimRegexError; uncaught, that would end the server.
+                try {
+                    rule.pRegexCond = std::make_unique<PrimRegex>(rule.strCond);
+                } catch(const PrimRegexError& e) {
+                    strLogMessage = strPUID + " PROC " + rule.strName + " has an invalid condition regex '" + rule.strCond + "': " + e.what() + ".  Skipping rule.";
+                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                    rule.bUsable = false;
                 }
             }
         }
+        vecRules.push_back(std::move(rule));
+    }
+    mysql_free_result(result);
+    return vecRules;
+}
 
+//Find a top-level element in dcmdump output and return its value.  Only the first line that
+//starts with strTagKey ("(gggg,eeee)", lowercase) is used; elements nested in sequences are
+//indented by dcmdump and never match.  Returns false if the tag isn't there.
+//  (0010,0010) PN [DOE^JOHN]              #   8, 1 PatientName   -> DOE^JOHN
+//  (0028,0010) US 512                     #   2, 1 Rows          -> 512
+//  (0010,0030) DA (no value available)    #   0, 0 PatientBirthDate -> ""
+bool fGetTopLevelTagValue(const std::string& strDump, const std::string& strTagKey, std::string& strTagValue) {
+    std::istringstream issDump(strDump);
+    std::string strLine, strTagLine;
+    bool bTagFound = false;
+    while(std::getline(issDump, strLine)) {
+        if(!strLine.empty() && strLine.back() == '\r') {
+            strLine.pop_back();
+        }
+        if(strLine.compare(0, strTagKey.size(), strTagKey) == 0) {
+            strTagLine = strLine;
+            bTagFound = true;
+            break;
+        }
+    }
+    strTagValue.clear();
+    if(!bTagFound) {
+        return false;
+    }
+    std::size_t posOpen = strTagLine.find('[');
+    std::size_t posClose = strTagLine.rfind(']');
+    if(posOpen != std::string::npos && posClose != std::string::npos && posClose > posOpen) {
+        strTagValue = strTagLine.substr(posOpen + 1, posClose - posOpen - 1);
     } else {
-        strLogMessage = strPUID + " PROC " + strProc_name + " has an action of " + strProc_action + " which is not supported.  Skipping.";
+        //Unbracketed (numeric/binary) values sit between "(gggg,eeee) VR " and the " #" comment.
+        std::size_t posStart = std::min(strTagKey.size() + 4, strTagLine.size());
+        std::size_t posHash = strTagLine.rfind(" #");
+        if(posHash == std::string::npos || posHash < posStart) {
+            posHash = strTagLine.size();
+        }
+        strTagValue = strTagLine.substr(posStart, posHash - posStart);
+        trim(strTagValue);
+        if(strTagValue == "(no value available)") {
+            strTagValue.clear();
+        }
+    }
+    return true;
+}
+
+//Rule functions work on one file.  They return 1 if they changed the file (so its dcmdump output
+//must be refreshed before the next rule), 0 if not, and -1 on an error.
+
+int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, const std::string& strDump) {
+    std::string strLogMessage, strTagValue;
+    const std::string strFilename = filePath.filename().string();
+
+    if(!fGetTopLevelTagValue(strDump, rule.strTagKey, strTagValue)) {
+        strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " does not contain the specified tag.  Skipping.";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        return 0;
+    }
+    //A valid pattern can still fail while matching (it hit the match or heap limit,
+    //e.g. "(a+)+b"), so treat that as an error for this file.
+    bool bCondMatch = false;
+    try {
+        bCondMatch = rule.pRegexCond->search(strTagValue);
+    } catch(const PrimRegexError& e) {
+        strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " condition regex '" + rule.strCond + "' failed while matching: " + e.what() + ".  Skipping.";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        return -1;
+    }
+    if(!bCondMatch) {
+        strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " value '" + strTagValue + "' does not match condition.  Skipping.";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        return 0;
+    }
+    strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " value '" + strTagValue + "' matches condition.  Processing.";
+    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+
+    if(rule.strAction == "7") {
+        //Modify.  The real work starts here.  Let's modify the tag.  dcmodify is run without a
+        //shell, so the action value reaches it exactly as entered.
+        std::string strOutput;
+        std::vector<std::string> vecArgs = { std::string(PRIM_DCMTK_BIN) + "/dcmodify", "-nb", "-m",
+                                             "(" + rule.strTag + ")=" + rule.strActionValue, filePath.string() };
+        int intExit = fRunCommand(vecArgs, strOutput);
+        if(!strOutput.empty()) {
+            fWriteLog(strPUID + " " + filePath.string() + "\n" + strOutput, "/var/log/primal/dcmodify.log");
+        }
+        if(intExit != 0) {
+            strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " dcmodify failed (exit " + std::to_string(intExit) + "): " + fFirstLine(strOutput);
+            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+            return -1;
+        }
+        strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " set (" + rule.strTag + ") to '" + rule.strActionValue + "'.";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        return 1;
+    }
+    strLogMessage = strPUID + " PROC " + rule.strName + " has an action of " + rule.strAction + " which is not supported.  Skipping.";
+    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+    return 0;
+}
+
+int fRuleDate(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath) {
+    (void) strPUID;
+    (void) rule;
+    (void) filePath;
+    return 0;
+}
+
+int fRuleTime(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath) {
+    (void) strPUID;
+    (void) rule;
+    (void) filePath;
+    return 0;
+}
+
+int fRuleDateTime(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath) {
+    (void) strPUID;
+    (void) rule;
+    (void) filePath;
+    return 0;
+}
+
+int fRuleScript(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath) {
+    (void) strPUID;
+    (void) rule;
+    (void) filePath;
+    return 0;
+}
+
+int fRuleHL7(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath) {
+    (void) strPUID;
+    (void) rule;
+    (void) filePath;
+    return 0;
+}
+
+//Run a query whose result isn't needed, logging any SQL error.
+static void fProcQuery(MYSQL* mconnect, const std::string& strQuery) {
+    mysql_query(mconnect, strQuery.c_str());
+    if(*mysql_error(mconnect)) {
+        std::string strLogMessage = "PROC SQL Error: ";
+        strLogMessage += mysql_error(mconnect);
+        strLogMessage += "\nQuery: " + strQuery + "\n";
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
     }
+}
 
+//The PUID is "<conf_rec_id>_<YYYYMMDD>_<HHMMSSmmm>" (storescp -ss <conf_rec_id>), so the receiver
+//is everything before the first '_'.  Returns "" if the PUID doesn't start with a number.
+static std::string fRecIdFromPUID(const std::string& strPUID) {
+    std::size_t posSep = strPUID.find('_');
+    std::string strRecID = (posSep == std::string::npos) ? std::string() : strPUID.substr(0, posSep);
+    if(strRecID.empty() || !std::all_of(strRecID.begin(), strRecID.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        return std::string();
+    }
+    return strRecID;
+}
+
+//Escape a value for use inside a quoted SQL string.
+static std::string fSqlEscape(MYSQL* mconnect, const std::string& strIn) {
+    std::string strOut(strIn.size() * 2 + 1, '\0');
+    strOut.resize(mysql_real_escape_string(mconnect, strOut.data(), strIn.c_str(), strIn.size()));
+    return strOut;
+}
+
+//A receiver's configured directories and active flag, from conf_rec.
+struct RecDirs {
+    std::string strProcDir;     //Studies being processed (and ones that failed processing).
+    std::string strOutDir;      //Processed studies waiting to be sent.
+    std::string strSentDir;     //Studies whose sends have all finished.
+    std::string strActive;
+};
+
+//Load a receiver's RecDirs.  Returns false (and logs why) if the receiver isn't there or the query fails.
+static bool fGetRecDirs(MYSQL* mconnect, const std::string& strRecID, const std::string& strPUID, const std::string& strPrefix, RecDirs& dirs) {
+    std::string strQuery = "SELECT proc_dir, out_dir, sent_dir, active FROM conf_rec WHERE conf_rec_id = " + strRecID + " LIMIT 1;";
+    mysql_query(mconnect, strQuery.c_str());
+    if(*mysql_error(mconnect)) {
+        fWriteLog(strPUID + " " + strPrefix + " SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
+        return false;
+    }
+    bool bFound = false;
+    MYSQL_RES* result = mysql_store_result(mconnect);
+    if(result) {
+        MYSQL_ROW row = mysql_fetch_row(result);
+        if(row) {
+            bFound = true;
+            dirs.strProcDir = fRowStr(row, 0);
+            dirs.strOutDir = fRowStr(row, 1);
+            dirs.strSentDir = fRowStr(row, 2);
+            dirs.strActive = fRowStr(row, 3);
+            trim(dirs.strProcDir);
+            trim(dirs.strOutDir);
+            trim(dirs.strSentDir);
+        }
+        mysql_free_result(result);
+    }
+    if(!bFound) {
+        fWriteLog(strPUID + " " + strPrefix + " Receiver " + strRecID + " is not in conf_rec.", "/var/log/primal/primal.log");
+    }
+    return bFound;
+}
+
+//Move one directory.  Uses rename(); if source and target are on different filesystems (EXDEV),
+//copies the tree and then removes the source.
+static bool fMoveDir(const fs::path& fromPath, const fs::path& toPath, std::string& strError) {
+    std::error_code ec;
+    fs::rename(fromPath, toPath, ec);
+    if(!ec) {
+        return true;
+    }
+    if(ec != std::errc::cross_device_link) {
+        strError = ec.message();
+        return false;
+    }
+    fs::copy(fromPath, toPath, fs::copy_options::recursive, ec);
+    if(ec) {
+        strError = "copy across filesystems failed: " + ec.message();
+        fs::remove_all(toPath, ec);
+        return false;
+    }
+    fs::remove_all(fromPath, ec);
+    if(ec) {
+        strError = "copied, but could not remove the original: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+//Move a study folder (<PUID>) and any per-destination copies (<PUID>.<dest>) from one directory to
+//another, all or nothing: nothing moves if a target already exists, and if a move fails part way
+//the ones already moved are moved back.  Then point the study's image.ilocation rows at the new
+//<PUID> folder, and any send.slocation that pointed at a moved folder at its new place.
+//Returns false (and logs why) on any failure.
+static bool fMoveStudyDirs(MYSQL* mconnect, const std::string& strPUID, const std::string& strServerName,
+                           const std::string& strFromDir, const std::string& strToDir, const std::string& strPrefix) {
+    std::error_code ec;
+    fs::create_directories(strToDir, ec);
+    if(ec) {
+        fWriteLog(strPUID + " " + strPrefix + " Cannot create " + strToDir + ": " + ec.message(), "/var/log/primal/primal.log");
+        return false;
+    }
+    std::vector<fs::path> vecToMove;
+    for(const auto& entry : fs::directory_iterator(strFromDir, ec)) {
+        const std::string strName = entry.path().filename().string();
+        if(entry.is_directory() && (strName == strPUID || strName.rfind(strPUID + ".", 0) == 0)) {
+            vecToMove.push_back(entry.path());
+        }
+    }
+    if(ec) {
+        fWriteLog(strPUID + " " + strPrefix + " Cannot read " + strFromDir + ": " + ec.message(), "/var/log/primal/primal.log");
+        return false;
+    }
+    if(vecToMove.empty()) {
+        fWriteLog(strPUID + " " + strPrefix + " Nothing to move: no " + strPUID + " folder in " + strFromDir + ".", "/var/log/primal/primal.log");
+        return false;
+    }
+    for(const fs::path& fromPath : vecToMove) {
+        fs::path toPath = fs::path(strToDir) / fromPath.filename();
+        if(fs::exists(toPath)) {
+            fWriteLog(strPUID + " " + strPrefix + " Not moving: " + toPath.string() + " already exists.", "/var/log/primal/primal.log");
+            return false;
+        }
+    }
+    std::vector<std::pair<fs::path, fs::path>> vecMoved;
+    for(const fs::path& fromPath : vecToMove) {
+        fs::path toPath = fs::path(strToDir) / fromPath.filename();
+        std::string strError;
+        if(!fMoveDir(fromPath, toPath, strError)) {
+            fWriteLog(strPUID + " " + strPrefix + " Failed to move " + fromPath.string() + " to " + toPath.string() + ": " + strError, "/var/log/primal/primal.log");
+            for(auto it = vecMoved.rbegin(); it != vecMoved.rend(); ++it) {
+                std::string strUndoError;
+                if(!fMoveDir(it->second, it->first, strUndoError)) {
+                    fWriteLog(strPUID + " " + strPrefix + " Could not move " + it->second.string() + " back: " + strUndoError, "/var/log/primal/primal.log");
+                }
+            }
+            return false;
+        }
+        vecMoved.emplace_back(fromPath, toPath);
+        fWriteLog(strPUID + " " + strPrefix + " Moved " + fromPath.string() + " to " + toPath.string() + ".", "/var/log/primal/primal.log");
+    }
+    //Keep send.slocation pointing at each destination's folder (only rows that pointed at a moved folder).
+    for(const auto& moved : vecMoved) {
+        std::string strSendQuery = "UPDATE send SET slocation = \"" + fSqlEscape(mconnect, moved.second.string()) + "\" WHERE puid = \"" + strPUID
+                                 + "\" AND servername = \"" + fSqlEscape(mconnect, strServerName) + "\" AND slocation = \"" + fSqlEscape(mconnect, moved.first.string()) + "\";";
+        mysql_query(mconnect, strSendQuery.c_str());
+        if(*mysql_error(mconnect)) {
+            fWriteLog(strPUID + " " + strPrefix + " SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strSendQuery + "\n", "/var/log/primal/primal.log");
+        }
+    }
+    //Keep image.ilocation pointing at the study's current folder (copies have no image rows).
+    std::string strNewLocation = (fs::path(strToDir) / strPUID).string();
+    std::string strQuery = "UPDATE image SET ilocation = \"" + fSqlEscape(mconnect, strNewLocation) + "\" WHERE puid = \"" + strPUID
+                         + "\" AND servername = \"" + fSqlEscape(mconnect, strServerName) + "\";";
+    mysql_query(mconnect, strQuery.c_str());
+    if(*mysql_error(mconnect)) {
+        fWriteLog(strPUID + " " + strPrefix + " SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
+    }
+    return true;
+}
+
+//One of a receiver's send destinations (conf_send).
+struct SendDest {
+    int intId = 0;
+    std::string strName;
+    bool bActive = true;
+};
+
+//All of a receiver's destinations, active or not, in send_order.  Returns false on an SQL error.
+static bool fLoadDestinations(MYSQL* mconnect, const std::string& strRecID, const std::string& strPUID, std::vector<SendDest>& vecDests) {
+    vecDests.clear();
+    std::string strQuery = "SELECT conf_send_id, send_name, active FROM conf_send WHERE conf_rec_id = " + strRecID + " ORDER BY send_order, conf_send_id;";
+    mysql_query(mconnect, strQuery.c_str());
+    if(*mysql_error(mconnect)) {
+        fWriteLog(strPUID + " PROC SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
+        return false;
+    }
+    MYSQL_RES* result = mysql_store_result(mconnect);
+    if(result) {
+        MYSQL_ROW row;
+        while((row = mysql_fetch_row(result))) {
+            SendDest dest;
+            try {
+                dest.intId = std::stoi(fRowStr(row, 0));
+            } catch(const std::exception&) {
+                continue;
+            }
+            dest.strName = fRowStr(row, 1);
+            dest.bActive = (fRowStr(row, 2) != "0");   //fSend treats only "0" as inactive.
+            vecDests.push_back(dest);
+        }
+        mysql_free_result(result);
+    }
+    return true;
+}
+
+//The .dcm files in a study folder (storescp writes them with -fe ".dcm"), in a stable order.
+static std::vector<fs::path> fListDcmFiles(const fs::path& dirPath) {
+    std::vector<fs::path> vecFiles;
+    for(const auto& entry : fs::directory_iterator(dirPath)) {
+        if(!entry.is_regular_file()) {
+            continue;
+        }
+        std::string strExt = entry.path().extension().string();
+        std::transform(strExt.begin(), strExt.end(), strExt.begin(), [](unsigned char c) { return std::tolower(c); });
+        if(strExt == ".dcm") {
+            vecFiles.push_back(entry.path());
+        }
+    }
+    std::sort(vecFiles.begin(), vecFiles.end());
+    return vecFiles;
+}
+
+//Run rules, in the order given, on every .dcm file in one folder.  A rule that fails on any file
+//(dcmdump or dcmodify failed, regex hit its limit) makes this return false; the remaining files
+//and rules still run, so every problem is in the log.
+static bool fApplyRules(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules) {
+    std::string strLogMessage;
+    std::vector<fs::path> vecFiles = fListDcmFiles(dirPath);
+    strLogMessage = strPUID + " PROC Applying " + std::to_string(vecRules.size()) + " rule(s) to " + std::to_string(vecFiles.size()) + " file(s) in " + dirPath.string();
+    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+
+    bool bAllOK = true;
+    for(const fs::path& filePath : vecFiles) {
+        const std::string strFilename = filePath.filename().string();
+        //dcmdump each file once, and again only after a rule changes it.
+        std::string strDump;
+        bool bDumpCurrent = false;
+        bool bDumpFailed = false;
+        for(const ProcRule* pRule : vecRules) {
+            const ProcRule& rule = *pRule;
+            if(!rule.bUsable) {
+                continue;
+            }
+            int intReturn = 0;
+            if(rule.strType == "tag") {
+                if(bDumpFailed) {
+                    continue;   //Already logged; tag rules can't run on this file.
+                }
+                if(!bDumpCurrent) {
+                    std::string strOutput;
+                    int intExit = fRunCommand({ std::string(PRIM_DCMTK_BIN) + "/dcmdump", "+L", filePath.string() }, strOutput);
+                    if(intExit != 0) {
+                        strLogMessage = strPUID + " PROC file " + strFilename + " dcmdump failed (exit " + std::to_string(intExit) + "): " + fFirstLine(strOutput) + "  Tag rules skipped for this file.";
+                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                        bDumpFailed = true;
+                        bAllOK = false;
+                        continue;
+                    }
+                    strDump = std::move(strOutput);
+                    bDumpCurrent = true;
+                }
+                intReturn = fRuleTag(strPUID, rule, filePath, strDump);
+            } else if(rule.strType == "date") {
+                intReturn = fRuleDate(strPUID, rule, filePath);
+            } else if(rule.strType == "time") {
+                intReturn = fRuleTime(strPUID, rule, filePath);
+            } else if(rule.strType == "datetime") {
+                intReturn = fRuleDateTime(strPUID, rule, filePath);
+            } else if(rule.strType == "script") {
+                intReturn = fRuleScript(strPUID, rule, filePath);
+            } else if(rule.strType == "hl7") {
+                intReturn = fRuleHL7(strPUID, rule, filePath);
+            } else {
+                strLogMessage = strPUID + " PROC " + rule.strName + " unknown processing type: '" + rule.strType + "'";
+                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+            }
+            if(intReturn == 1) {
+                bDumpCurrent = false;
+            } else if(intReturn < 0) {
+                bAllOK = false;
+            }
+        }
+    }
+    return bAllOK;
+}
+
+//Would any of these rules change a file in this folder?  Checks each Modify (action 7) tag rule's
+//condition against every file as it is now.  This is exact: within a run of rules, the first change
+//to a file must come from a rule that matches the file's current state.  Returns 1 (yes, and logs
+//which rule and file), 0 (no), or -1 on an error (logged).
+//Only tag rules can change files today; other rule types must be added here when they can.
+static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules) {
+    std::vector<const ProcRule*> vecModify;
+    for(const ProcRule* pRule : vecRules) {
+        if(pRule->bUsable && pRule->strType == "tag" && pRule->strAction == "7") {
+            vecModify.push_back(pRule);
+        }
+    }
+    if(vecModify.empty()) {
+        return 0;
+    }
+    for(const fs::path& filePath : fListDcmFiles(dirPath)) {
+        std::string strDump;
+        int intExit = fRunCommand({ std::string(PRIM_DCMTK_BIN) + "/dcmdump", "+L", filePath.string() }, strDump);
+        if(intExit != 0) {
+            fWriteLog(strPUID + " PROC file " + filePath.filename().string() + " dcmdump failed (exit " + std::to_string(intExit) + "): " + fFirstLine(strDump), "/var/log/primal/primal.log");
+            return -1;
+        }
+        for(const ProcRule* pRule : vecModify) {
+            std::string strTagValue;
+            if(!fGetTopLevelTagValue(strDump, pRule->strTagKey, strTagValue)) {
+                continue;
+            }
+            try {
+                if(pRule->pRegexCond->search(strTagValue)) {
+                    fWriteLog(strPUID + " PROC " + pRule->strName + " would change " + filePath.filename().string() + " (value '" + strTagValue + "').", "/var/log/primal/primal.log");
+                    return 1;
+                }
+            } catch(const PrimRegexError& e) {
+                fWriteLog(strPUID + " PROC " + pRule->strName + " file " + filePath.filename().string() + " condition regex '" + pRule->strCond + "' failed while matching: " + e.what(), "/var/log/primal/primal.log");
+                return -1;
+            }
+        }
+    }
     return 0;
 }
 
-int fRuleDate(std::string strPUID, int intConf_proc_id) {
-    (void) strPUID;
-    (void) intConf_proc_id;
-    return 0;
-}
+//Process one study.
+//  1. Find the receiver from the PUID and the study in <proc_dir>/<PUID>.
+//  2. Run every rule with proc_dest = 0 (all destinations) on <proc_dir>/<PUID>, in rule order.
+//  3. For each destination that has its own rules (proc_dest = its conf_send_id): if one of them
+//     would change a file, copy <PUID> to <PUID>.<dest> and run that destination's rules on the
+//     copy.  Destination rules therefore always see the study after every all-destination change.
+//vecDests is filled with the receiver's active destinations, for the send rows, and dirs with its
+//directories, so fProcess can move the study to out_dir.  Returns false if the study couldn't be
+//processed or any rule failed (it is then marked perror, left in proc_dir and not sent).
+bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<SendDest>& vecDests, RecDirs& dirs) {
+    std::string strLogMessage;
+    vecDests.clear();
 
-int fRuleTime(std::string strPUID, int intConf_proc_id) {
-    (void) strPUID;
-    (void) intConf_proc_id;
-    return 0;
-}
+    std::string strRecID = fRecIdFromPUID(strPUID);
+    if(strRecID.empty()) {
+        strLogMessage = strPUID + " PROC PUID does not start with a receiver number.  Cannot process.";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        return false;
+    }
+    if(!fGetRecDirs(mconnect, strRecID, strPUID, "PROC", dirs)) {
+        fWriteLog(strPUID + " PROC Cannot process.", "/var/log/primal/primal.log");
+        return false;
+    }
+    const std::string& strProcDir = dirs.strProcDir;
+    if(strProcDir.empty()) {
+        strLogMessage = strPUID + " PROC Receiver " + strRecID + " has no proc_dir configured.  Cannot process.";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        return false;
+    }
 
-int fRuleDateTime(std::string strPUID, int intConf_proc_id) {
-    (void) strPUID;
-    (void) intConf_proc_id;
-    return 0;
-}
+    //Every study is stored in its own subdirectory named by the PUID.
+    fs::path studyPath = fs::path(strProcDir) / strPUID;
+    if(!fs::is_directory(studyPath)) {
+        strLogMessage = strPUID + " PROC Study directory " + studyPath.string() + (fs::exists(studyPath) ? " is not a directory." : " does not exist.") + "  Cannot process.";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        return false;
+    }
 
-int fRuleScript(std::string strPUID, int intConf_proc_id) {
-    (void) strPUID;
-    (void) intConf_proc_id;
-    return 0;
-}
+    std::vector<SendDest> vecAllDests;
+    if(!fLoadDestinations(mconnect, strRecID, strPUID, vecAllDests)) {
+        return false;
+    }
+    for(const SendDest& dest : vecAllDests) {
+        if(dest.bActive) {
+            vecDests.push_back(dest);
+        }
+    }
 
-int fRuleHL7(std::string strPUID, int intConf_proc_id) {
-    (void) strPUID;
-    (void) intConf_proc_id;
-    return 0;
+    //Rules from an inactive receiver aren't run; the study still moves on to sending, as before.
+    std::vector<ProcRule> vecRules;
+    if(dirs.strActive == "1") {
+        vecRules = fLoadRules(mconnect, strRecID, strPUID);
+    } else {
+        strLogMessage = strPUID + " PROC Receiver " + strRecID + " is not active.  No rules applied.";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+    }
+    if(vecRules.empty()) {
+        strLogMessage = strPUID + " PROC No rules to apply.";
+        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        return true;
+    }
+
+    //Split the rules (already in run order) into all-destination rules and per-destination rules.
+    bool bAllOK = true;
+    std::vector<const ProcRule*> vecShared;
+    std::map<int, std::vector<const ProcRule*>> mapDestRules;
+    for(const ProcRule& rule : vecRules) {
+        if(rule.intDest == 0) {
+            vecShared.push_back(&rule);
+            continue;
+        }
+        auto itDest = std::find_if(vecAllDests.begin(), vecAllDests.end(), [&](const SendDest& d) { return d.intId == rule.intDest; });
+        if(itDest == vecAllDests.end()) {
+            if(rule.bGlobal) {
+                //A !Global! rule for a destination of some other receiver: it doesn't apply here.
+                strLogMessage = strPUID + " PROC " + rule.strName + " is for destination " + std::to_string(rule.intDest) + ", which is not one of receiver " + strRecID + "'s destinations.  Skipping rule.";
+            } else {
+                strLogMessage = strPUID + " PROC " + rule.strName + " is for destination " + std::to_string(rule.intDest) + ", which is not one of receiver " + strRecID + "'s destinations.  Fix the rule's Destination.";
+                bAllOK = false;
+            }
+            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        } else if(!itDest->bActive) {
+            strLogMessage = strPUID + " PROC " + rule.strName + " is for destination " + std::to_string(rule.intDest) + " (" + itDest->strName + "), which is not active.  Skipping rule.";
+            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        } else {
+            mapDestRules[rule.intDest].push_back(&rule);
+        }
+    }
+    if(!bAllOK) {
+        fWriteLog(strPUID + " PROC One or more rules are misconfigured; study not processed.", "/var/log/primal/primal.log");
+        return false;
+    }
+
+    //Step 2: all-destination rules on the study itself.
+    if(!vecShared.empty()) {
+        if(!fApplyRules(strPUID, studyPath, vecShared)) {
+            fWriteLog(strPUID + " PROC One or more rules failed; see the messages above.", "/var/log/primal/primal.log");
+            return false;
+        }
+    }
+
+    //Step 3: a copy per destination, only where that destination's rules change something.
+    for(const auto& destRules : mapDestRules) {
+        const int intDest = destRules.first;
+        const std::string strDestLabel = "destination " + std::to_string(intDest);
+        int intWould = fRulesWouldModify(strPUID, studyPath, destRules.second);
+        if(intWould < 0) {
+            bAllOK = false;
+            continue;
+        }
+        if(intWould == 0) {
+            fWriteLog(strPUID + " PROC No rule for " + strDestLabel + " changes any file; it is sent the shared study.", "/var/log/primal/primal.log");
+            continue;
+        }
+        fs::path copyPath = fs::path(strProcDir) / (strPUID + "." + std::to_string(intDest));
+        if(fs::exists(copyPath)) {
+            fs::remove_all(copyPath);   //Left over from an earlier run of this study.
+        }
+        fs::copy(studyPath, copyPath, fs::copy_options::recursive);
+        fWriteLog(strPUID + " PROC Copied " + studyPath.string() + " to " + copyPath.string() + " for " + strDestLabel + ".", "/var/log/primal/primal.log");
+        if(!fApplyRules(strPUID, copyPath, destRules.second)) {
+            bAllOK = false;
+        }
+    }
+    if(!bAllOK) {
+        fWriteLog(strPUID + " PROC One or more rules failed; see the messages above.", "/var/log/primal/primal.log");
+    }
+    return bAllOK;
 }
 
 void fProcess() {
-    std::string strQuery, strQuery2, strQuery3, strLogMessage, strPUID, strID, strPservername, strTstartproc, strRecID, strConf_proc_id, strConf_rec_id, strProc_name, strProc_type;
-    std::string strProc_tag, strProc_operator, strProc_cond, strProc_action, strProc_order, strProc_dest, strProc_active;
-    int intProc_type, intNumRows, intConf_proc_id;
-    [[maybe_unused]] int intReturn;
+    std::string strQuery, strLogMessage, strPUID, strPservername, strThisServerName;
 
     MYSQL *mconnect;
-    ReadDBConfFile();
+    MYSQL_ROW row;
+    MYSQL_RES *result;
 
-    MYSQL_ROW row, row2, row3;
-    MYSQL_RES *result, *result2, *result3;
-
-    mconnect=mysql_init(NULL);
-    mysql_options(mconnect,MYSQL_OPT_RECONNECT,"1");
+    mconnect = connectMainDB("", "PROC");
     if (!mconnect) {
-        strLogMessage="SEND  MySQL Initilization failed.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
         return;
     }
-    mconnect=mysql_real_connect(mconnect, mainDB.DBHOST.c_str(), mainDB.DBUSER.c_str(), mainDB.DBPASS.c_str(), mainDB.DBNAME.c_str(), mainDB.intDBPORT,NULL,0);
-    if (!mconnect) {
-        strLogMessage="SEND  MySQL connection failed.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        return;
-    }
+
+    strThisServerName = exec("hostname");
+    if (!strThisServerName.empty() && strThisServerName.back() == '\n')
+        strThisServerName.pop_back();
 
     strLogMessage="Starting the processing thread.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
     while(1) {
-        strQuery="SELECT * FROM process WHERE complete = 0;";
+        //Only this server's studies: their files are in this server's proc_dir.
+        strQuery = "SELECT puid, servername FROM process WHERE complete = 0 AND servername = '" + strThisServerName + "';";
         mysql_query(mconnect, strQuery.c_str());
         if(*mysql_error(mconnect)) {
-            strLogMessage="SQL Error: ";
+            strLogMessage="PROC SQL Error: ";
             strLogMessage+=mysql_error(mconnect);
             strLogMessage+="\nQuery: " + strQuery + "\n";
             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
         }
         result = mysql_store_result(mconnect);
         if(result) {
-            intNumRows=mysql_num_rows(result);
-            if(intNumRows > 0) {
-                while((row = mysql_fetch_row(result))) {
-                    strID = row[0];
-                    strPUID = row[1];
-                    strPservername = row[2];
-                    strTstartproc = row[3];
+            //Copy the rows out first: fProcessStudy runs its own queries on this connection.
+            std::vector<std::pair<std::string, std::string>> vecStudies;
+            while((row = mysql_fetch_row(result))) {
+                vecStudies.emplace_back(fRowStr(row, 0), fRowStr(row, 1));
+            }
+            mysql_free_result(result);
+            result = NULL;
 
-                    strLogMessage="Processing PUID: " + strPUID;
-                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+            for(const auto& study : vecStudies) {
+                strPUID = study.first;
+                strPservername = study.second;
+                strLogMessage = strPUID + " PROC Processing PUID: " + strPUID;
+                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
-                    strQuery2="SELECT rec_id FROM receive WHERE puid = '" + strPUID + "';";
-                    mysql_query(mconnect, strQuery2.c_str());
-                    if(*mysql_error(mconnect)) {
-                        strLogMessage="SQL Error: ";
-                        strLogMessage+=mysql_error(mconnect);
-                        strLogMessage+="\nQuery: " + strQuery2 + "\n";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    }
-                    result2 = mysql_store_result(mconnect);
-                    if(result2) {
-                        intNumRows=mysql_num_rows(result2);
-                        if(intNumRows > 0) {
-                            while((row2 = mysql_fetch_row(result2))) {
-                                strRecID = row2[0];
-                            }
-                        }
-                        mysql_free_result(result2);
-                    }
-
-                    strQuery3="SELECT * FROM conf_proc WHERE conf_rec_id = " + strRecID + " ORDER BY proc_order;";
-                    mysql_query(mconnect, strQuery3.c_str());
-                    if(*mysql_error(mconnect)) {
-                        strLogMessage="SQL Error: ";
-                        strLogMessage+=mysql_error(mconnect);
-                        strLogMessage+="\nQuery: " + strQuery3 + "\n";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    }
-                    result3 = mysql_store_result(mconnect);
-                    if(result3) {
-                        intNumRows=mysql_num_rows(result3);
-                        if(intNumRows > 0) {
-                            while((row3 = mysql_fetch_row(result3))) {
-                                strConf_proc_id = row3[0];
-                                intConf_proc_id = stoi(row3[0]);
-                                strConf_rec_id = row3[1];
-                                strProc_name = row3[2];
-                                strProc_type = row3[3];
-                                intProc_type = stoi(strProc_type);
-                                strProc_tag = row3[4];
-                                strProc_operator = row3[5];
-                                strProc_cond = row3[6];
-                                strProc_action = row3[7];
-                                strProc_order = row3[8];
-                                strProc_dest = row3[9];
-                                strProc_active = row3[10];
-
-                                if(intProc_type == 1) {
-                                    //Tag modification
-                                    intReturn = fRuleTag(strPUID, intConf_proc_id);
-                                } else if(intProc_type == 2) {
-                                    //Date
-                                    intReturn = fRuleDate(strPUID, intConf_proc_id);
-                                } else if(intProc_type == 3) {
-                                    //Time
-                                    intReturn = fRuleTime(strPUID, intConf_proc_id);
-                                } else if(intProc_type == 4) {
-                                    //Date-Time
-                                    intReturn = fRuleDateTime(strPUID, intConf_proc_id);
-                                } else if(intProc_type == 5) {
-                                    //Script
-                                    intReturn = fRuleScript(strPUID, intConf_proc_id);
-                                } else if(intProc_type == 6) {
-                                    //HL7
-                                    intReturn = fRuleHL7(strPUID, intConf_proc_id);
-                                }
-                            }
-                            strLogMessage="Processing done, ending processing.";
-                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            strQuery = "UPDATE process SET complete=1, tendproc=NOW() WHERE PUID=\"" + strPUID + "\" limit 1;";
-                            mysql_query(mconnect, strQuery.c_str());
-                            if(*mysql_error(mconnect)) {
-                                strLogMessage="SQL Error: ";
-                                strLogMessage+=mysql_error(mconnect);
-                                strLogMessage+="\nQuery: " + strQuery + "\n";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            }
-                            strQuery = "INSERT INTO send SET puid=\"" + strPUID + "\", servername=\"" + strPservername + "\", tstartsend=NOW(), complete=0;";
-                            mysql_query(mconnect, strQuery.c_str());
-                            if(*mysql_error(mconnect)) {
-                                strLogMessage="SQL Error: ";
-                                strLogMessage+=mysql_error(mconnect);
-                                strLogMessage+="\nQuery: " + strQuery + "\n";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            }    
+                bool bOK = false;
+                std::vector<SendDest> vecDests;
+                RecDirs dirs;
+                try {
+                    bOK = fProcessStudy(mconnect, strPUID, vecDests, dirs);
+                    //Processed: move the study and any per-destination copies to out_dir, where
+                    //fSend picks them up.  If that fails the study stays in proc_dir, unsent.
+                    if(bOK) {
+                        if(dirs.strOutDir.empty()) {
+                            fWriteLog(strPUID + " PROC Receiver has no out_dir configured.  Cannot hand the study to sending.", "/var/log/primal/primal.log");
+                            bOK = false;
                         } else {
-                            strLogMessage="No processing to be done, ending processing.";
-                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            strQuery = "UPDATE process SET complete=1, tendproc=NOW() WHERE PUID=\"" + strPUID + "\" limit 1;";
-                            mysql_query(mconnect, strQuery.c_str());
-                            if(*mysql_error(mconnect)) {
-                                strLogMessage="SQL Error: ";
-                                strLogMessage+=mysql_error(mconnect);
-                                strLogMessage+="\nQuery: " + strQuery + "\n";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            }
-                            strQuery = "INSERT INTO send SET puid=\"" + strPUID + "\", servername=\"" + strPservername + "\", tstartsend=NOW(), complete=0;";
-                            mysql_query(mconnect, strQuery.c_str());
-                            if(*mysql_error(mconnect)) {
-                                strLogMessage="SQL Error: ";
-                                strLogMessage+=mysql_error(mconnect);
-                                strLogMessage+="\nQuery: " + strQuery + "\n";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            }
+                            bOK = fMoveStudyDirs(mconnect, strPUID, strPservername, dirs.strProcDir, dirs.strOutDir, "PROC");
                         }
-                        mysql_free_result(result3);
                     }
+                } catch(const std::exception& e) {
+                    //e.g. a filesystem error while scanning, copying or moving the study directory.
+                    strLogMessage = strPUID + " PROC Error while processing: " + e.what();
+                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                    bOK = false;
+                }
+                if(bOK) {
+                    strLogMessage = strPUID + " PROC Processing done, ending processing.";
+                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                    fProcQuery(mconnect, "UPDATE process SET complete=1, tendproc=NOW() WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
+                    //One send row per active destination of the receiver.  fSend sends each from
+                    //<out_dir>/<PUID>.<dest> if processing made a copy for it, else <out_dir>/<PUID>.
+                    if(vecDests.empty()) {
+                        fWriteLog(strPUID + " PROC Receiver has no active destinations; nothing queued to send.", "/var/log/primal/primal.log");
+                    }
+                    for(const SendDest& dest : vecDests) {
+                        //slocation: the folder this destination gets, i.e. its own copy if processing made one.
+                        fs::path sendPath = fs::path(dirs.strOutDir) / (strPUID + "." + std::to_string(dest.intId));
+                        if(!fs::is_directory(sendPath)) {
+                            sendPath = fs::path(dirs.strOutDir) / strPUID;
+                        }
+                        fProcQuery(mconnect, "INSERT INTO send SET puid=\"" + strPUID + "\", servername=\"" + strPservername + "\", tdestnum=" + std::to_string(dest.intId)
+                                             + ", tdest=\"" + fSqlEscape(mconnect, dest.strName) + "\", slocation=\"" + fSqlEscape(mconnect, sendPath.string())
+                                             + "\", tstartsend=NOW(), complete=0;");
+                        fWriteLog(strPUID + " PROC Queued for sending to destination " + std::to_string(dest.intId) + " (" + dest.strName + ") from " + sendPath.string() + ".", "/var/log/primal/primal.log");
+                    }
+                } else {
+                    //Mark it finished with an error so it isn't retried every second, and don't send it.
+                    strLogMessage = strPUID + " PROC Processing failed; study not sent.";
+                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                    fProcQuery(mconnect, "UPDATE process SET complete=1, perror=1, tendproc=NOW() WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
                 }
             }
         }
         if(do_shutdown) {
-            mysql_library_end();
+            mysql_close(mconnect);
+            mysql_thread_end();
             return;
         }
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
-    mysql_thread_end();
+}
 
+//The folder fSend sends from for one destination: <out_dir>/<PUID>.<dest> if processing made a
+//copy for that destination, otherwise <out_dir>/<PUID>.  Returns "" (and logs why) if neither exists.
+static std::string fSendDir(MYSQL* mconnect, const std::string& strPUID, const std::string& strDestNum) {
+    RecDirs dirs;
+    std::string strRecID = fRecIdFromPUID(strPUID);
+    if(strRecID.empty()) {
+        fWriteLog(strPUID + " SEND  PUID does not start with a receiver number.  Not sending.", "/var/log/primal/primal.log");
+        return std::string();
+    }
+    if(!fGetRecDirs(mconnect, strRecID, strPUID, "SEND ", dirs) || dirs.strOutDir.empty()) {
+        fWriteLog(strPUID + " SEND  No out_dir for receiver " + strRecID + ".  Not sending.", "/var/log/primal/primal.log");
+        return std::string();
+    }
+    fs::path copyPath = fs::path(dirs.strOutDir) / (strPUID + "." + strDestNum);
+    if(fs::is_directory(copyPath)) {
+        return copyPath.string();
+    }
+    fs::path studyPath = fs::path(dirs.strOutDir) / strPUID;
+    if(fs::is_directory(studyPath)) {
+        return studyPath.string();
+    }
+    fWriteLog(strPUID + " SEND  Study directory " + studyPath.string() + " does not exist.  Not sending.", "/var/log/primal/primal.log");
+    return std::string();
+}
+
+//After a send finishes: if it was the study's last pending send, move <out_dir>/<PUID> and any
+//<out_dir>/<PUID>.<dest> copies into the receiver's sent_dir (and update image.ilocation).
+//Otherwise leave them for the remaining sends.
+static void fMoveStudyToSent(MYSQL* mconnect, const std::string& strPUID, const std::string& strServerName) {
+    std::string strQuery = "SELECT COUNT(*) FROM send WHERE puid = \"" + strPUID + "\" AND servername = \"" + strServerName + "\" AND complete = 0;";
+    mysql_query(mconnect, strQuery.c_str());
+    if(*mysql_error(mconnect)) {
+        fWriteLog(strPUID + " SEND  SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
+        return;
+    }
+    long lngPending = 0;
+    MYSQL_RES* result = mysql_store_result(mconnect);
+    if(result) {
+        MYSQL_ROW row = mysql_fetch_row(result);
+        if(row) {
+            lngPending = std::atol(fRowStr(row, 0).c_str());
+        }
+        mysql_free_result(result);
+    }
+    if(lngPending > 0) {
+        fWriteLog(strPUID + " SEND  " + std::to_string(lngPending) + " send(s) still pending; leaving the study in place.", "/var/log/primal/primal.log");
+        return;
+    }
+
+    RecDirs dirs;
+    std::string strRecID = fRecIdFromPUID(strPUID);
+    if(strRecID.empty() || !fGetRecDirs(mconnect, strRecID, strPUID, "SEND ", dirs)) {
+        return;
+    }
+    if(dirs.strOutDir.empty() || dirs.strSentDir.empty()) {
+        fWriteLog(strPUID + " SEND  Receiver " + strRecID + " needs both out_dir and sent_dir to move the study after sending.", "/var/log/primal/primal.log");
+        return;
+    }
+    fMoveStudyDirs(mconnect, strPUID, strServerName, dirs.strOutDir, dirs.strSentDir, "SEND ");
 }
 
 void fSend() {
@@ -1514,7 +2216,7 @@ void fSend() {
             }
         }
         //Regular branch
-        strQuery = "SELECT id, puid, servername, tdestnum, tdest, tstartsend, complete FROM send WHERE complete = 0;";
+        strQuery = "SELECT id, puid, servername, tdestnum, tdest, tstartsend, complete, slocation FROM send WHERE complete = 0;";
         mysql_query(mconnect, strQuery.c_str());
         if(*mysql_error(mconnect)) {
             strLogMessage="SEND  SQL Error: ";
@@ -1630,21 +2332,23 @@ void fSend() {
                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                         continue;
                     }
-                    strQuery3 = "SELECT DISTINCT ilocation FROM image WHERE puid = '" + strPUID + "';";
-                    mysql_query(mconnect, strQuery3.c_str());
-                    if(*mysql_error(mconnect)) {
-                        strLogMessage="SEND  SQL Error: ";
-                        strLogMessage+=mysql_error(mconnect);
-                        strLogMessage+="strQuery3 = " + strQuery3 + ".";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    }
-                    result3 = mysql_store_result(mconnect);
-                    if(result3) {
-                        intNumRows = mysql_num_rows(result3);
-                        if(intNumRows > 0) {
-                            while ((row3 = mysql_fetch_row(result3))) {
-                                strLocation = row3[0];
+                    //Send from the folder recorded for this destination (send.slocation).  Rows without
+                    //one (queued before slocation existed, or by resend.php) use the study's folder in
+                    //out_dir: the copy processing made for this destination (<PUID>.<dest>) if there
+                    //is one, otherwise <PUID>.
+                    {
+                        const std::string strSLocation = fRowStr(row, 7);
+                        if(!strSLocation.empty() && fs::is_directory(strSLocation)) {
+                            strLocation = strSLocation;
+                        } else {
+                            if(!strSLocation.empty()) {
+                                fWriteLog(strPUID + " SEND  slocation " + strSLocation + " does not exist; looking for the study in out_dir.", "/var/log/primal/primal.log");
                             }
+                            strLocation = fSendDir(mconnect, strPUID, strDestNum);
+                        }
+                    }
+                    if(!strLocation.empty()) {
+                        {
                             if(strSendType == "1") {
                                 //Dicom type.  Studies in temporary storage are plaintext .dcm, but a
                                 //study may also contain file_crypto-encrypted files (e.g. retrieved
@@ -1779,36 +2483,12 @@ void fSend() {
                                 strLogMessage+="strQuery3 = " + strQuery4 + ".";
                                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                             }
-                            strQuery = "SELECT sent_directory FROM conf_rec WHERE conf_rec_id = " + strRecId + " limit 1;";
-                            mysql_query(mconnect, strQuery.c_str());
-                            if(*mysql_error(mconnect)) {
-                                strLogMessage="SEND  SQL Error: ";
-                                strLogMessage+=mysql_error(mconnect);
-                                strLogMessage+="strQuery = " + strQuery + ".";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            }
-                            result4 = mysql_store_result(mconnect);
-                            if(result4) {
-                                intNumRows = mysql_num_rows(result4);
-                                if(intNumRows > 0) {
-                                    while ((row4 = mysql_fetch_row(result4))) {
-                                        strDestLocation = row4[0];
-                                        const char* source_dir = strLocation.c_str();
-                                        const char* destination_dir = strDestLocation.c_str();
-                                        if (std::rename(source_dir, destination_dir) != 0) {
-                                            strLogMessage = "Failed to move directory";
-                                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                        } else {
-                                            strLogMessage = "Successfully moved " + std::string(source_dir) + " directory to " + std::string(destination_dir) + ".";
-                                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                        }
-                                    }
-                                }
-                            }
-                            //Need to move study to sent directory
+                            //Move the study (and any per-destination copies) to sent_dir, but only
+                            //once every destination's send for it has finished.
+                            fMoveStudyToSent(mconnect, strPUID, strServerName);
                         }
                     } else {
-                        strLogMessage = strPUID + " SEND  " + strAccn + " No images found.  Not sending.";
+                        strLogMessage = strPUID + " SEND  " + strAccn + " Study folder not found (see above).  Not sending.";
                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                     }
                     strLogMessage = strPUID + " SEND  Send processing complete.";
