@@ -1,0 +1,7 @@
+# Files that run or are read on Linux keep LF line endings, even when checked out on Windows
+# (where core.autocrlf=true would otherwise add CRs that break bash, mysql and cron).
+*.bash              text eol=lf
+*.sh                text eol=lf
+*.sql               text eol=lf
+etc/primal/*        text eol=lf
+var/spool/cron/*    text eol=lf
