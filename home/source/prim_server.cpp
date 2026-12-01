@@ -82,8 +82,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.03.05";
-const std::string strVersionDate = "2026-11-30";
+const std::string strVersionNum = "4.03.06";
+const std::string strVersionDate = "2026-12-01";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -243,9 +243,14 @@ std::string exec(const char* cmd) {
     return result;
 }
 
-//Where dcmdump and dcmodify live.
+//Where DCMTK is installed.  install.bash builds DCMTK and runs its "make install" into /usr/local,
+//so its programs are in /usr/local/bin.  Its .cfg files are in a folder named for the version
+//(/usr/local/etc/dcmtk-3.7.1); install.bash points the /usr/local/etc/dcmtk symlink at it.
 #ifndef PRIM_DCMTK_BIN
-#define PRIM_DCMTK_BIN "/home/dicom/bin"
+#define PRIM_DCMTK_BIN "/usr/local/bin"
+#endif
+#ifndef PRIM_DCMTK_ETC
+#define PRIM_DCMTK_ETC "/usr/local/etc/dcmtk"
 #endif
 
 //Run a program directly, without a shell, wait for it, and return its exit status.  Each argument
@@ -324,7 +329,7 @@ static std::string fFirstLine(const std::string& strText) {
 std::string fDcmDump(std::string strTemp) {
     std::string strCMD, strReturn, strReadLine;
 
-    strCMD="/home/dicom/bin/dcmdump " + strTemp;
+    strCMD=std::string(PRIM_DCMTK_BIN) + "/dcmdump " + strTemp;
     redi::ipstream proc(strCMD, redi::pstreams::pstdout);
     //while (std::getline(proc.err(), strReadLine))
     while (std::getline(proc, strReadLine))
@@ -488,8 +493,11 @@ int fStartReceivers() {
     strLogMessage="Starting the receive process.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
-    //Get list of running storescp processes before we start
-    strCMD = "ps -ef|grep /home/dicom/bin/storescp|grep -v grep|tr -s \" \"|cut -d \" \" -f2";
+    //Get list of running PRIMAL storescp processes before we start.  Ours are the ones that call
+    //rec.bash; any other storescp on the server is ignored.  (The ^ keeps pgrep from matching the
+    //shell that runs it.)
+    const std::string strFindOurSCP = "pgrep -f '^" + std::string(PRIM_DCMTK_BIN) + "/storescp .*rec\\.bash'";
+    strCMD = strFindOurSCP;
     strReturn = exec(strCMD.c_str());
     std::istringstream isLine(strReturn);
     while (std::getline(isLine, strLine)) {
@@ -551,13 +559,13 @@ int fStartReceivers() {
                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                 //Need to start the receive process.
                 if(strType == "1") {
-                    strCMD = "/home/dicom/bin/storescp --fork +cl " + strRecCompLevel + " -aet " + strAET + " -tos " + strTO + " -ll " + strLL + " -od " + strDir;
-                    strCMD += " -ss " + strRecID + " -xf /home/dicom/bin/storescp.cfg Default -fe \".dcm\" -xcr \"/home/dicom/rec.bash \\\"#p " + strRecID + " #a #c #f\\\" >> /var/log/primal/rec.log 2>&1 \" " + strPort + " >> " + strLog + " 2>&1 &";
+                    strCMD = std::string(PRIM_DCMTK_BIN) + "/storescp --fork +cl " + strRecCompLevel + " -aet " + strAET + " -tos " + strTO + " -ll " + strLL + " -od " + strDir;
+                    strCMD += " -ss " + strRecID + " -xf " + PRIM_DCMTK_ETC + "/storescp.cfg Default -fe \".dcm\" -xcr \"/home/dicom/rec.bash \\\"#p " + strRecID + " #a #c #f\\\" >> /var/log/primal/rec.log 2>&1 \" " + strPort + " >> " + strLog + " 2>&1 &";
                     strLogMessage = "SRECV  " + strCMD;
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                     strStatus = exec(strCMD.c_str());
-                    //Get list of running storescp processes now and detect the one(s) we just started.
-                    strCMD = "ps -ef|grep /home/dicom/bin/storescp|grep -v grep|tr -s \" \"|cut -d \" \" -f2";
+                    //Get list of running PRIMAL storescp processes now and detect the one(s) we just started.
+                    strCMD = strFindOurSCP;
                     strReturn = exec(strCMD.c_str());
                     std::istringstream isLine2(strReturn);
                     bool bFoundNew = false;
@@ -2139,7 +2147,7 @@ void fSend() {
                                         strLogMessage = strPUID + " SEND  Sending " + strAccn + " to " + strSendHIP + " at location " + strLocation + ".";
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                         fWriteLog(strLogMessage, "/var/log/primal/prim_server_out.log");
-                                        strCMD = "dcmsend -ll debug -aet " + strSendAET + " -aec " + strSendAEC + " " + strSendHIP + " " + strSendPort + " " + strLocation + "/*.dcm >> /var/log/primal/prim_server_out.log 2>&1";
+                                        strCMD = std::string(PRIM_DCMTK_BIN) + "/dcmsend -ll debug -aet " + strSendAET + " -aec " + strSendAEC + " " + strSendHIP + " " + strSendPort + " " + strLocation + "/*.dcm >> /var/log/primal/prim_server_out.log 2>&1";
                                         //fWriteLog(strCMD, "/var/log/primal/primal.log");
                                         strStatus = exec(strCMD.c_str());
                                         strLogMessage = strPUID + " SEND  Finished sending " + strAccn + " to " + strSendHIP + ".";
@@ -2389,7 +2397,7 @@ void fSend() {
                                     strLogMessage = strPUID + " SEND  Sending " + strAccn + " to " + strSendHIP + " at location " + strLocation + ".";
                                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                     fWriteLog(strLogMessage, "/var/log/primal/prim_server_out.log");
-                                    strCMD = "dcmsend -ll debug -aet " + strSendAET + " -aec " + strSendAEC + " " + strSendHIP + " " + strSendPort + " " + strLocation + "/*.dcm >> /var/log/primal/prim_server_out.log 2>&1";
+                                    strCMD = std::string(PRIM_DCMTK_BIN) + "/dcmsend -ll debug -aet " + strSendAET + " -aec " + strSendAEC + " " + strSendHIP + " " + strSendPort + " " + strLocation + "/*.dcm >> /var/log/primal/prim_server_out.log 2>&1";
                                     strStatus = exec(strCMD.c_str());
                                 } else {
                                     strLogMessage = strPUID + " SEND  ERROR: send aborted; could not decrypt all files (fail closed).";

@@ -1,31 +1,56 @@
 #!/bin/bash
 
 # Should get path, rec_id, aet, aec
-#REV 16
+#REV 18
+#2026-12-01
+
+# Full path to DCMTK's dcmdump (installed by install.bash with "make install" into /usr/local).
+# Not taken from PATH, which differs between callers and could find another dcmtk version.
+DCMDUMP="/usr/local/bin/dcmdump"
 
 FULLPATH=`echo "$1"|cut -d " " -f1`
 RECID=`echo "$1"|cut -d " " -f2`
 SENDERAET=`echo "$1"|cut -d " " -f3`
 CALLINGAET=`echo "$1"|cut -d " " -f4`
 FILENAME=`echo "$1"|cut -d " " -f5`
-SIUID=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0020,000d"|head -1|cut -d "[" -f2|cut -d "]" -f1`
-SERUID=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0020,000e"|head -1|cut -d "[" -f2|cut -d "]" -f1`
-SOPIUID=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0008,0018"|head -1|cut -d "[" -f2|cut -d "]" -f1`
-STUDYDESC=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0008,1030"|head -1|cut -d "[" -f2|cut -d "]" -f1`
-ACCN=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0008,0050"|head -1|cut -d "[" -f2|cut -d "]" -f1`
-PNAME=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0010,0010"|head -1|cut -d "[" -f2|cut -d "]" -f1`
+#Dump the file once and read every tag from that.  +L prints long values in full (dcmdump shortens
+#them otherwise); +Un prints UIDs as numbers instead of names such as =CTImageStorage.
+DUMP=`"$DCMDUMP" +L +Un "$FULLPATH/$FILENAME" 2>/dev/null`
+
+#Value of a top-level tag, e.g. TagValue "0010,0010" -> DOE^JOHN.  Only lines starting at the left
+#edge are used: elements nested inside sequences are indented by dcmdump and are skipped.  The value
+#is everything between the first [ and the last ], so values containing [ ] # stay whole.  Empty
+#values, shown by dcmdump as "(no value available)" with no brackets, give "".  Tags are lowercase
+#hex, as dcmdump prints them.
+TagValue() {
+	local strLine
+	strLine=`printf '%s\n' "$DUMP" | grep -m1 "^($1)"`
+	case "$strLine" in
+		*\[*\]*)
+			strLine="${strLine#*\[}"
+			printf '%s' "${strLine%\]*}"
+			;;
+	esac
+}
+
+SIUID=`TagValue "0020,000d"`
+SERUID=`TagValue "0020,000e"`
+SOPIUID=`TagValue "0008,0018"`
+STUDYDESC=`TagValue "0008,1030"`
+ACCN=`TagValue "0008,0050"`
+PNAME=`TagValue "0010,0010"`
 TEMP1=`echo "$PNAME"|cut -d "^" -f1`
 TEMP2=`echo "$PNAME"|cut -d "^" -f2`
 PNAMESEARCH=`echo "$TEMP1"^"$TEMP2"`
-MRN=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0010,0020"|head -1|cut -d "[" -f2|cut -d "]" -f1`
-DOB=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0010,0030"|head -1|cut -d "[" -f2|cut -d "]" -f1`
+MRN=`TagValue "0010,0020"`
+DOB=`TagValue "0010,0030"`
 TEMP1=`echo "$DOB"|cut -c1-4`
 TEMP2=`echo "$DOB"|cut -c5-6`
 TEMP3=`echo "$DOB"|cut -c7-8`
 DOBSEARCH=`echo "$TEMP1"-"$TEMP2"-"$TEMP3"`
-SERIESDESC=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0008,103e"|head -1|cut -d "[" -f2|cut -d "]" -f1`
-STUDYDATE=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0008,0020"|head -1|cut -d "[" -f2|cut -d "]" -f1`
-STUDYTIME=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0008,0030"|head -1|cut -d "[" -f2|cut -d "]" -f1|cut -d "." -f1`
+SERIESDESC=`TagValue "0008,103e"`
+STUDYDATE=`TagValue "0008,0020"`
+STUDYTIME=`TagValue "0008,0030"|cut -d "." -f1`
 TEMPY=`echo "$STUDYDATE"|cut -c1-4`
 TEMPMO=`echo "$STUDYDATE"|cut -c5-6`
 TEMPD=`echo "$STUDYDATE"|cut -c7-8`
@@ -33,8 +58,8 @@ TEMPH=`echo "$STUDYTIME"|cut -c1-2`
 TEMPM=`echo "$STUDYTIME"|cut -c3-4`
 TEMPS=`echo "$STUDYTIME"|cut -c5-6`
 STUDYDATETIME=`echo "$TEMPY"-"$TEMPMO"-"$TEMPD" "$TEMPH":"$TEMPM":"$TEMPS"`
-MODALITY=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0008,0060"|head -1|cut -d "[" -f2|cut -d "]" -f1`
-ORG=`dcmdump "$FULLPATH/$FILENAME" 2>&1|grep "0008,0050"|head -1|cut -d "[" -f2|cut -d "]" -f1|rev|cut -c 1-3|rev`
+MODALITY=`TagValue "0008,0060"`
+ORG=`printf '%s' "$ACCN"|rev|cut -c 1-3|rev`
 HOSTNAME=`hostname`
 
 PUID=`echo "$FULLPATH"|rev|cut -d '/' -f1|rev`
