@@ -116,16 +116,16 @@
 		}
 	} elseif(strcmp($strAction, "send") == 0) {
 		if(file_exists($THISCONFIG['PRISENT'] . "/" . $strPUID) {
-			system("/home/dicom/bin/primalscu -ll " . $THISCONFIG['PRILL'] . " -aet " . $THISCONFIG['PRIAET'] . 
-				" -xf /home/dicom/bin/storescu.cfg Default -aec " . $_GET['AET'] . " " . $_GET['HIP'] . " " . $_GET['PORT'] . " " . 
+			system("/usr/local/bin/storescu -ll " . $THISCONFIG['PRILL'] . " -aet " . $THISCONFIG['PRIAET'] . 
+				" -xf /usr/local/etc/dcmtk/storescu.cfg Default -aec " . $_GET['AET'] . " " . $_GET['HIP'] . " " . $_GET['PORT'] . " " . 
 				$THISCONFIG['PRISENT'] . "/" . $strPUID . "/*.dcm");
 		} elseif(file_exists($THISCONFIG['PRIHOLD'] . "/" . $strPUID) {
-			system("/home/dicom/bin/primalscu -ll " . $THISCONFIG['PRILL'] . " -aet " . $THISCONFIG['PRIAET'] . 
-				" -xf /home/dicom/bin/storescu.cfg Default -aec " . $_GET['AET'] . " " . $_GET['HIP'] . " " . $_GET['PORT'] . " " . 
+			system("/usr/local/bin/storescu -ll " . $THISCONFIG['PRILL'] . " -aet " . $THISCONFIG['PRIAET'] . 
+				" -xf /usr/local/etc/dcmtk/storescu.cfg Default -aec " . $_GET['AET'] . " " . $_GET['HIP'] . " " . $_GET['PORT'] . " " . 
 				$THISCONFIG['PRIHOLD'] . "/" . $strPUID . "/*.dcm");
 		} elseif(file_exists($THISCONFIG['PRIERROR'] . "/" . $strPUID) {
-			system("/home/dicom/bin/primalscu -ll " . $THISCONFIG['PRILL'] . " -aet " . $THISCONFIG['PRIAET'] . 
-				" -xf /home/dicom/bin/storescu.cfg Default -aec " . $_GET['AET'] . " " . $_GET['HIP'] . " " . $_GET['PORT'] . " " . 
+			system("/usr/local/bin/storescu -ll " . $THISCONFIG['PRILL'] . " -aet " . $THISCONFIG['PRIAET'] . 
+				" -xf /usr/local/etc/dcmtk/storescu.cfg Default -aec " . $_GET['AET'] . " " . $_GET['HIP'] . " " . $_GET['PORT'] . " " . 
 				$THISCONFIG['PRIERROR'] . "/" . $strPUID . "/*.dcm");
 		}
 	}

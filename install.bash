@@ -13,6 +13,10 @@ DCMTK_SHA256="eb8ea1ae79a8423033efec28ebb2306a2bbb9d59bad1c6e529f3d50015276afc"
 DCMTK_URL="https://dicom.offis.de/download/dcmtk/dcmtk${DCMTK_VERSION//./}/dcmtk-${DCMTK_VERSION}.tar.gz"
 DCMTK_SRC="dcmtk-${DCMTK_VERSION}"
 DCMTK_BUILD="dcmtk-${DCMTK_VERSION}-build"
+# DCMTK's "make install" puts everything under this prefix: programs in bin, libraries in lib64,
+# .cfg files in etc/dcmtk-<version> and dictionaries in share/dcmtk-<version>.  prim_server and the
+# web pages use $DCMTK_PREFIX/bin and $DCMTK_PREFIX/etc/dcmtk (a symlink to the current version).
+DCMTK_PREFIX="/usr/local"
 ISNEW=3
 
 clear
@@ -318,6 +322,9 @@ echo "Copying PRIMAL software to /home"
 	fi
 	rm -f /home/dicom/*.bash
 	cp -p home/dicom/*.bash /home/dicom/
+	#rec.bash: storescp (started by prim_server) runs /home/dicom/rec.bash for every received file.
+	cp -p home/source/rec.bash /home/dicom/
+	chmod 755 /home/dicom/rec.bash
 	rm -f /home/dicom/bin/*
 	cp -p home/dicom/bin/* /home/dicom/bin/
 	#rm -fr /home/dicom/share/dcmtk
@@ -359,10 +366,6 @@ echo "Copying PRIMAL software to /home"
 		mkdir /home/dicom/error
 		chown apache.apache -R /home/dicom/error
 	fi
-	mkdir -p /home/dicom/share/dcmtk
-	cp -pvr home/build/share/dcmtk/* /home/dicom/share/dcmtk/
-	mkdir -p /usr/local/share/dcmtk
-	cp -pvr /home/dicom/share/dcmtk/dicom.dic /usr/local/share/dcmtk/dicom.dic
 
 echo "Copying dcm4che to /home"
 	if [ ! -e "/home/dcm4che" ]
@@ -386,9 +389,6 @@ echo "Installing web componet"
 	fi
 	chown apache.apache -R /var/www/html/*
 	chmod 777 -R /var/www/html/*
-
-rm -f home/build/dcmnet/apps/storescp
-rm -f home/build/dcmnet/apps/storescu
 
 echo "Downloading DCMTK ${DCMTK_VERSION}."
 if [ ! -e "${DCMTK_SRC}.tar.gz" ]
@@ -414,7 +414,7 @@ rm -fr "$DCMTK_SRC" "$DCMTK_BUILD"
 tar -xzf "${DCMTK_SRC}.tar.gz"
 mkdir "$DCMTK_BUILD"
 cd "$DCMTK_BUILD"
-cmake -D CMAKE_CXX_STANDARD=20 -D DCMTK_ENABLE_BUILTIN_OFICONV_DATA:BOOL=ON -D DCMTK_ENABLE_PRIVATE_TAGS=ON -D DCMTK_ENABLE_STL=ON -D DCMTK_WITH_PNG=ON -D DCMTK_WITH_TIFF=ON -D DCMTK_WITH_XML=ON -D DCMTK_WITH_OPENSSL=ON -D BUILD_SHARED_LIBS:BOOL=ON "../$DCMTK_SRC"
+cmake -D CMAKE_CXX_STANDARD=20 -D DCMTK_ENABLE_BUILTIN_OFICONV_DATA:BOOL=ON -D DCMTK_ENABLE_PRIVATE_TAGS=ON -D DCMTK_ENABLE_STL=ON -D DCMTK_WITH_PNG=ON -D DCMTK_WITH_TIFF=ON -D DCMTK_WITH_XML=ON -D DCMTK_WITH_OPENSSL=ON -D BUILD_SHARED_LIBS:BOOL=ON -D CMAKE_INSTALL_PREFIX="$DCMTK_PREFIX" "../$DCMTK_SRC"
 if [ $? -ne 0 ]
 then
 	echo "ERROR:  DCMTK cmake configuration failed.  Exiting..."
@@ -428,6 +428,27 @@ then
 fi
 ldconfig
 cd $CURDIR
+
+#Check that the DCMTK programs PRIMAL runs were installed, and point the version-free etc/dcmtk
+#symlink at this version's .cfg files.
+for TOOL in storescp storescu dcmdump dcmodify dcmsend
+do
+	if [ ! -x "$DCMTK_PREFIX/bin/$TOOL" ]
+	then
+		echo "ERROR:  $DCMTK_PREFIX/bin/$TOOL was not installed by DCMTK ${DCMTK_VERSION}.  Exiting..."
+		exit 1
+	fi
+done
+if [ ! -e "$DCMTK_PREFIX/etc/dcmtk-${DCMTK_VERSION}/storescp.cfg" ]
+then
+	echo "ERROR:  $DCMTK_PREFIX/etc/dcmtk-${DCMTK_VERSION}/storescp.cfg was not installed.  Exiting..."
+	exit 1
+fi
+ln -sfn "dcmtk-${DCMTK_VERSION}" "$DCMTK_PREFIX/etc/dcmtk"
+
+#Remove DCMTK copies and old dictionaries that earlier PRIMAL installs put in /home/dicom.
+rm -f /home/dicom/bin/storescp /home/dicom/bin/storescu /home/dicom/bin/primalscu /home/dicom/bin/dcmdump /home/dicom/bin/dcmodify /home/dicom/bin/dcmsend /home/dicom/bin/*.cfg
+rm -fr /home/dicom/share/dcmtk
 
 echo "Compiling PRIMAL services for this platform"
 	cd home/source
@@ -674,21 +695,6 @@ else
 fi
 sleep 5
 
-#Copy the DCMTK tools PRIMAL runs into /home/dicom/bin, from the DCMTK build above.
-for TOOL in storescp storescu dcmdump dcmodify dcmsend
-do
-	rm -f "/home/dicom/bin/$TOOL"
-	if [ ! -e "$DCMTK_BUILD/bin/$TOOL" ]
-	then
-		echo "ERROR:  $TOOL was not built by DCMTK ${DCMTK_VERSION}.  Exiting..."
-		exit 1
-	fi
-	cp "$DCMTK_BUILD/bin/$TOOL" /home/dicom/bin/
-done
-cp "$DCMTK_BUILD/bin/storescu" /home/dicom/bin/primalscu
-
-rm -f /home/dicom/bin/*.cfg
-cp "$DCMTK_SRC"/dcmnet/etc/*.cfg /home/dicom/bin/
 
 ISINPATH=`cat /root/.bashrc|grep /home/dicom/bin|wc -l`
 if [ $ISINPATH -lt 1 ]
