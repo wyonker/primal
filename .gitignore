@@ -1,0 +1,5 @@
+
+# DCMTK downloaded and built by install.bash
+/dcmtk-*.tar.gz
+/dcmtk-*.tar.gz.part
+/dcmtk-*/
