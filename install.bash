@@ -1,10 +1,18 @@
 #!/bin/bash
-#Version 18
-#2026-07-28
+#Version 19
+#2026-12-01
 # Author:  Will Yonker
 # License GPLv3
 
 CURDIR=`pwd`
+
+# DCMTK is downloaded and built by this script.  It is pinned to one tested release; to upgrade,
+# change the version and SHA-256 together, after testing prim_server against the new release.
+DCMTK_VERSION="3.7.1"
+DCMTK_SHA256="eb8ea1ae79a8423033efec28ebb2306a2bbb9d59bad1c6e529f3d50015276afc"
+DCMTK_URL="https://dicom.offis.de/download/dcmtk/dcmtk${DCMTK_VERSION//./}/dcmtk-${DCMTK_VERSION}.tar.gz"
+DCMTK_SRC="dcmtk-${DCMTK_VERSION}"
+DCMTK_BUILD="dcmtk-${DCMTK_VERSION}-build"
 ISNEW=3
 
 clear
@@ -382,40 +390,44 @@ echo "Installing web componet"
 rm -f home/build/dcmnet/apps/storescp
 rm -f home/build/dcmnet/apps/storescu
 
-echo "Searching for the DCMTK package."
-NUMDCMTK=`ls -1 dcmtk*.tar.gz 2>/dev/null|wc -l`
-if [ $NUMDCMTK -lt 1 ]
+echo "Downloading DCMTK ${DCMTK_VERSION}."
+if [ ! -e "${DCMTK_SRC}.tar.gz" ]
 then
-	echo "DCMTK package not found.  Please download it and place it in the primal install directory.  Exiting..."
-	exit 1
-elif [ $NUMDCMTK -gt 1 ]
+	curl -fL --retry 3 -o "${DCMTK_SRC}.tar.gz.part" "$DCMTK_URL" && mv "${DCMTK_SRC}.tar.gz.part" "${DCMTK_SRC}.tar.gz"
+	if [ ! -e "${DCMTK_SRC}.tar.gz" ]
+	then
+		rm -f "${DCMTK_SRC}.tar.gz.part"
+		echo "ERROR:  Could not download DCMTK from $DCMTK_URL.  Exiting..."
+		exit 1
+	fi
+fi
+echo "${DCMTK_SHA256}  ${DCMTK_SRC}.tar.gz" | sha256sum -c --status
+if [ $? -ne 0 ]
 then
-	echo "Multiple DCMTK packages found.  Please remove all but the most current one.  Exiting..."
+	echo "ERROR:  ${DCMTK_SRC}.tar.gz does not match the expected SHA-256 checksum.  It may be corrupt or tampered with."
+	echo "        Delete it and run the install again.  Exiting..."
 	exit 1
 fi
 
-DCMTK=`ls -1 dcmtk*.tar.gz 2>/dev/null|tail -1`
-echo "$DCMTK found.  Do you wish to use this version?."
-read USER_INPUT
-USER_INPUT=`echo "$USER_INPUT"|tr '[:upper:]' '[:lower:]'`
-if [ "$USER_INPUT" == "yes" ]
+echo "Building DCMTK ${DCMTK_VERSION}."
+rm -fr "$DCMTK_SRC" "$DCMTK_BUILD"
+tar -xzf "${DCMTK_SRC}.tar.gz"
+mkdir "$DCMTK_BUILD"
+cd "$DCMTK_BUILD"
+cmake -D CMAKE_CXX_STANDARD=20 -D DCMTK_ENABLE_BUILTIN_OFICONV_DATA:BOOL=ON -D DCMTK_ENABLE_PRIVATE_TAGS=ON -D DCMTK_ENABLE_STL=ON -D DCMTK_WITH_PNG=ON -D DCMTK_WITH_TIFF=ON -D DCMTK_WITH_XML=ON -D DCMTK_WITH_OPENSSL=ON -D BUILD_SHARED_LIBS:BOOL=ON "../$DCMTK_SRC"
+if [ $? -ne 0 ]
 then
-	DCMTK2=`echo $DCMTK|sed 's/.tar.gz//g'`
-	tar -xf $DCMTK
-	if [ -e "$DCMTK2-build" ]
-	then
-		rm -fr "$DCMTK2-build"
-	fi
-	mkdir "$DCMTK2-build"
-	cd "$DCMTK2-build"
-	#cmake -DCMTK_CXX11_FLAGS:STRING=-std=c++17 -DCMTK_ENABLE_STL:STRING=ON -DCMTK_ENABLE_CXX11:STRING=INFERRED -DCMTK_ENABLE_PRIVATE_TAGS:STRING=ON ../dcmtk-3.6.5
-	cmake -D CMAKE_CXX_STANDARD=20 -D DCMTK_ENABLE_BUILTIN_OFICONV_DATA:BOOL=ON -D DCMTK_ENABLE_PRIVATE_TAGS=ON -D DCMTK_ENABLE_STL=ON -D DCMTK_WITH_PNG=ON -D DCMTK_WITH_TIFF=ON -D DCMTK_WITH_XML=ON -D BUILD_SHARED_LIBS:BOOL=ON ../dcmtk-3.6.9
-	make -j4 install
-	cd $CURDIR
-else
-	echo "Please download the DCMTK and make sure it's in the path.  Press any key to continue..."
-	read USER_INPUT
+	echo "ERROR:  DCMTK cmake configuration failed.  Exiting..."
+	exit 1
 fi
+make -j4 install
+if [ $? -ne 0 ]
+then
+	echo "ERROR:  DCMTK build failed.  Exiting..."
+	exit 1
+fi
+ldconfig
+cd $CURDIR
 
 echo "Compiling PRIMAL services for this platform"
 	cd home/source
@@ -662,53 +674,21 @@ else
 fi
 sleep 5
 
-if [ -e "/home/dicom/bin/storescp" ]
-then
-	rm -f /home/dicom/bin/storescp
-fi
-if [ -e "dcmtk-3.6.9-build/bin/storescp" ]
-then
-	cp dcmtk-3.6.9-build/bin/storescp /home/dicom/bin/
-	cp dcmtk-3.6.9/dcmnet/etc/storescp.cfg /home/dicom/bin/
-fi
+#Copy the DCMTK tools PRIMAL runs into /home/dicom/bin, from the DCMTK build above.
+for TOOL in storescp storescu dcmdump dcmodify dcmsend
+do
+	rm -f "/home/dicom/bin/$TOOL"
+	if [ ! -e "$DCMTK_BUILD/bin/$TOOL" ]
+	then
+		echo "ERROR:  $TOOL was not built by DCMTK ${DCMTK_VERSION}.  Exiting..."
+		exit 1
+	fi
+	cp "$DCMTK_BUILD/bin/$TOOL" /home/dicom/bin/
+done
+cp "$DCMTK_BUILD/bin/storescu" /home/dicom/bin/primalscu
 
-STORESCP=`which storescp 2>/dev/null`
-if [ "$STORESCP" == "" ]
-then
-	echo "Error:  storescp is not found but was detected.  Exiting..."
-	exit 1
-fi
-
-if [ -e "/home/dicom/bin/dcmdump" ]
-then
-	rm -f /home/dicom/bin/dcmdump
-fi
-DCMDUMP=`which dcmdump 2>/dev/null`
-if [ "$DCMDUMP" != "" ]
-then
-	cp $DCMDUMP /home/dicom/bin/
-fi
-
-if [ -e "dcmtk-3.6.9-build/bin/dcmdump" ]
-then
-	cp dcmtk-3.6.9-build/bin/dcmdump /home/dicom/bin/
-fi
-
-STORESCU=`which storescu 2>/dev/null`
-if [ "$STORESCU" != "" ]
-then
-	cp $STORESCU /home/dicom/bin/
-fi
-
-if [ -e "dcmtk-3.6.9-build/bin/storescu" ]
-then
-	cp dcmtk-3.6.9-build/bin/storescu /home/dicom/bin/primalscu
-	cp dcmtk-3.6.9-build/bin/storescu /home/dicom/bin/
-	cp dcmtk-3.6.9/dcmnet/etc/storescu.cfg /home/dicom/bin/
-fi
-
-rm /home/dicom/bin/*.cfg
-cp dcmtk-3.6.9/dcmnet/etc/*.cfg /home/dicom/bin/
+rm -f /home/dicom/bin/*.cfg
+cp "$DCMTK_SRC"/dcmnet/etc/*.cfg /home/dicom/bin/
 
 ISINPATH=`cat /root/.bashrc|grep /home/dicom/bin|wc -l`
 if [ $ISINPATH -lt 1 ]
