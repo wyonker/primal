@@ -18,6 +18,3 @@ chmod 755 prim_qr_server
 echo "Building qr_poll_server"
 g++ -g -Wall -Wextra -std=c++17 -pthread -lstdc++fs -I/usr/include/mysql -I/usr/include/mysql++ -L/usr/lib64/mysql -Bstatic -lmysqlpp -lmysqlclient -o prim_qr_poll_server prim_qr_poll_server.cpp -lstdc++fs -lrt -lcrypto
 chmod 755 prim_qr_server
-echo "Building store_server"
-g++ -g -Wall -Wextra -std=c++17 -pthread -lstdc++fs -I/usr/include/mysql -I/usr/include/mysql++ -L/usr/lib64/mysql -Bstatic -lmysqlpp -lmysqlclient -o prim_store_server prim_store_server.cpp -lstdc++fs -lrt -lcrypto
-chmod 755 prim_store_server

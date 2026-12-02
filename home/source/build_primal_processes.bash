@@ -15,6 +15,3 @@ chmod 755 prim_send_worker
 echo "Building qr_server"
 $1 -Wall -Wextra -std=c++17 -pthread -lstdc++fs -I/usr/include/mysql -I/usr/include/mysql++ -L/usr/lib64/mysql -Bstatic -lmysqlclient -o prim_qr_server prim_qr_server.cpp -lstdc++fs -lrt -lcrypto
 chmod 755 prim_qr_server
-echo "Building store_server"
-$1 -Wall -Wextra -std=c++17 -pthread -lstdc++fs -I/usr/include/mysql -I/usr/include/mysql++ -L/usr/lib64/mysql -Bstatic -lmysqlclient -o prim_store_server prim_store_server.cpp -lstdc++fs -lrt -lcrypto
-chmod 755 prim_store_server

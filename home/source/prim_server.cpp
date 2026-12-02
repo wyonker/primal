@@ -25,6 +25,8 @@ With a large chunck of stuff now being in the DB, let work needs to be done here
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <set>
+#include <tuple>
 #include <glob.h>
 #include <list>
 #include <vector>
@@ -34,7 +36,9 @@ With a large chunck of stuff now being in the DB, let work needs to be done here
 #include <sstream>
 #include <filesystem>
 #include <chrono>
-#include <pstreams/pstream.h>
+// DCMTK's dcmdata library: prim_server reads DICOM files directly (no dcmdump).
+#include "dcmtk/config/osconfig.h"
+#include "dcmtk/dcmdata/dctk.h"
 //#include <mysql/my_global.h>
 #include <mysql/mysql.h>
 #include <thread>
@@ -57,6 +61,7 @@ With a large chunck of stuff now being in the DB, let work needs to be done here
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <poll.h>
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 #include <stdexcept>
@@ -82,8 +87,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.03.06";
-const std::string strVersionDate = "2026-12-01";
+const std::string strVersionNum = "4.03.07";
+const std::string strVersionDate = "2026-12-02";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -123,6 +128,7 @@ struct my_msgbuf {
 struct DataBase {
     std::string DBTYPE, DBNAME, DBUSER, DBPASS, DBHOST;
     int intDBPORT;
+    std::string SERVERNAME;     //This server's name in the shared database (optional; see fServerName).
 } mainDB;
 
 struct PatientData {
@@ -253,11 +259,17 @@ std::string exec(const char* cmd) {
 #define PRIM_DCMTK_ETC "/usr/local/etc/dcmtk"
 #endif
 
+int fRunCommand(const std::vector<std::string>& vecArgs, std::string& strOutput, int intTimeoutSeconds = 0,
+                const std::string& strWorkDir = "", const std::vector<std::string>& vecEnv = {});
+
 //Run a program directly, without a shell, wait for it, and return its exit status.  Each argument
 //reaches the program exactly as given, so quotes, $, backticks and backslashes in rule values are
 //never interpreted.  stdout and stderr are both captured in strOutput.  Returns -1 if the program
 //couldn't be started or didn't exit normally (strOutput then says why).
-int fRunCommand(const std::vector<std::string>& vecArgs, std::string& strOutput) {
+//Optional: intTimeoutSeconds > 0 kills the program (and anything it started) if it runs longer;
+//strWorkDir runs it in that folder; vecEnv adds or replaces environment variables ("NAME=value").
+int fRunCommand(const std::vector<std::string>& vecArgs, std::string& strOutput, int intTimeoutSeconds,
+                const std::string& strWorkDir, const std::vector<std::string>& vecEnv) {
     strOutput.clear();
     if(vecArgs.empty()) {
         strOutput = "no command given";
@@ -273,38 +285,96 @@ int fRunCommand(const std::vector<std::string>& vecArgs, std::string& strOutput)
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
     posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+    if(!strWorkDir.empty()) {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
+        posix_spawn_file_actions_addchdir_np(&actions, strWorkDir.c_str());
+#else
+        posix_spawn_file_actions_destroy(&actions);
+        close(fds[0]);
+        close(fds[1]);
+        strOutput = "running a program in a given folder is not supported on this system";
+        return -1;
+#endif
+    }
+    //Its own process group, so a timeout can stop everything it started.
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attr, 0);
     std::vector<char*> vecArgv;
     for(const std::string& strArg : vecArgs) {
         vecArgv.push_back(const_cast<char*>(strArg.c_str()));
     }
     vecArgv.push_back(nullptr);
+    //Environment: ours, with vecEnv's variables added or replaced.
+    std::vector<std::string> vecEnvAll;
+    for(char** pp = environ; pp && *pp; pp++) {
+        std::string strVar(*pp);
+        const std::string strName = strVar.substr(0, strVar.find('=') + 1);
+        if(std::none_of(vecEnv.begin(), vecEnv.end(), [&](const std::string& s) { return s.compare(0, strName.size(), strName) == 0; })) {
+            vecEnvAll.push_back(strVar);
+        }
+    }
+    vecEnvAll.insert(vecEnvAll.end(), vecEnv.begin(), vecEnv.end());
+    std::vector<char*> vecEnvp;
+    for(std::string& s : vecEnvAll) {
+        vecEnvp.push_back(s.data());
+    }
+    vecEnvp.push_back(nullptr);
     pid_t pid = 0;
-    int rc = posix_spawn(&pid, vecArgv[0], &actions, nullptr, vecArgv.data(), environ);
+    int rc = posix_spawn(&pid, vecArgv[0], &actions, &attr, vecArgv.data(), vecEnvp.data());
     posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
     close(fds[1]);
     if(rc != 0) {
         close(fds[0]);
         strOutput = "could not start " + vecArgs[0] + ": " + strerror(rc);
         return -1;
     }
+    const auto tpDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(intTimeoutSeconds);
+    bool bTimedOut = false;
     char buffer[4096];
     while(true) {
+        int intWaitMs = -1;
+        if(intTimeoutSeconds > 0) {
+            auto msLeft = std::chrono::duration_cast<std::chrono::milliseconds>(tpDeadline - std::chrono::steady_clock::now()).count();
+            if(msLeft <= 0) {
+                bTimedOut = true;
+                break;
+            }
+            intWaitMs = static_cast<int>(std::min<long long>(msLeft, 1000));
+        }
+        struct pollfd pfd = { fds[0], POLLIN, 0 };
+        int intReady = poll(&pfd, 1, intWaitMs);
+        if(intReady < 0 && errno == EINTR) {
+            continue;
+        }
+        if(intReady == 0) {
+            continue;   //Nothing yet; check the deadline again.
+        }
         ssize_t n = read(fds[0], buffer, sizeof(buffer));
         if(n > 0) {
             strOutput.append(buffer, n);
         } else if(n < 0 && errno == EINTR) {
             continue;
         } else {
-            break;
+            break;      //End of output (or a read error).
         }
     }
     close(fds[0]);
+    if(bTimedOut) {
+        kill(-pid, SIGKILL);
+    }
     int status = 0;
     while(waitpid(pid, &status, 0) < 0) {
         if(errno != EINTR) {
             strOutput += "\nwaitpid failed: " + std::string(strerror(errno));
             return -1;
         }
+    }
+    if(bTimedOut) {
+        strOutput += "\n" + vecArgs[0] + " was stopped after running longer than " + std::to_string(intTimeoutSeconds) + " seconds";
+        return -1;
     }
     if(WIFEXITED(status)) {
         return WEXITSTATUS(status);
@@ -326,17 +396,6 @@ static std::string fFirstLine(const std::string& strText) {
     return "(no output)";
 }
 
-std::string fDcmDump(std::string strTemp) {
-    std::string strCMD, strReturn, strReadLine;
-
-    strCMD=std::string(PRIM_DCMTK_BIN) + "/dcmdump " + strTemp;
-    redi::ipstream proc(strCMD, redi::pstreams::pstdout);
-    //while (std::getline(proc.err(), strReadLine))
-    while (std::getline(proc, strReadLine))
-        strReturn.append(strReadLine + "\n");
-    return strReturn;
-}
-
 std::size_t fWriteLog(std::string strLogMessage, std::string strLogFile) {
     std::ofstream fpLogFile;
     std::string strLogDate=GetDate();
@@ -348,55 +407,9 @@ std::size_t fWriteLog(std::string strLogMessage, std::string strLogFile) {
     return 0;
 }
 
-std::string fGetTagValue(std::string strTagID, std::string strDcmDump, std::size_t intType, std::size_t intOrder){
-    std::size_t intFound, intEOL, intBracket, intBracketClose;
-    std::string strReturn, strTemp, strTagType;
-
-    if(intOrder == 1) {
-        intFound = strDcmDump.find_last_of(strTagID);
-    } else {
-        intFound = strDcmDump.find(strTagID);
-    }
-    if(intFound != std::string::npos) {
-        intEOL = strDcmDump.find("\n", intFound);
-        strTemp = strDcmDump.substr(intFound, intEOL-intFound);
-        //Need to determine tag type
-        strTagType = strDcmDump.substr(intFound + 11, 2);
-        intFound = strTemp.find("(no value available)");
-        if(intFound == std::string::npos) {
-            //std::cout << "Searching for " << strTagID << " found at " << intFound << " newline at " << intEOL << std::endl;
-            //std::cout << strTagID << " : " << strTagType << std::endl;
-            intBracket = strTemp.find("[");
-            if(intBracket != std::string::npos) {
-                //Use brackets to capture just the value
-                strTemp = strTemp.substr(intBracket);
-                intBracketClose = strTemp.find("]");
-                strTemp = strTemp.substr(1, intBracketClose - 1);
-                strReturn = strTemp;
-            } else {
-                //No brackets so gotta guess with spaces
-                intBracketClose = strTemp.find_first_of(" ", 14);
-                strTemp = strTemp.substr(14, intBracketClose - 14);
-                strReturn = strTemp;
-            }
-            if(strTagType == "DA" && intType != 1) {
-                //This is a date
-                strTemp = strReturn.substr(0, 4) + "-" + strReturn.substr(4, 2) + "-" + strReturn.substr(6,2);
-                strReturn = strTemp;
-            } else if (strTagType == "TM" && intType != 1) {
-                //This is a time
-                strTemp = strReturn.substr(0,2) + ":" + strReturn.substr(2,2) + ":" + strReturn.substr(4,2);
-                strReturn = strTemp;
-            }
-            //std::cout << "Returning "  << strReturn << std::endl;
-        } else {
-            strReturn="null";
-        }
-    } else {
-        strReturn="null";
-    }
-    return strReturn;
-}
+//Files this server reads its identity from.  (Variables, so tests can point them elsewhere.)
+std::string g_strDBConfFile = "/etc/primal/primal.db";   //Database settings and SERVERNAME.
+std::string g_strMachineIdFile = "/etc/machine-id";        //This machine's unique ID (systemd).
 
 int ReadDBConfFile() {
     // Load the DB config exactly once. The connection parameters do not change
@@ -408,7 +421,7 @@ int ReadDBConfFile() {
     std::call_once(onceFlag, []() {
     std::string strLine, strKey, strValue;
     std::size_t intPOS, intStartPOS, intEndConf=0;
-    std::ifstream infile("/etc/primal/primal.db", std::ifstream::in);
+    std::ifstream infile(g_strDBConfFile, std::ifstream::in);
 
     while(!infile.eof() && intEndConf != 1)
     {
@@ -442,6 +455,8 @@ int ReadDBConfFile() {
                 mainDB.DBHOST=strValue;
             } else if (strKey.compare("DBPORT") == 0) {
                 mainDB.intDBPORT=atoi(strValue.c_str());
+            } else if (strKey.compare("SERVERNAME") == 0) {
+                mainDB.SERVERNAME=strValue;
             }
         }
     }
@@ -449,6 +464,74 @@ int ReadDBConfFile() {
     });
 
     return 0;
+}
+
+//True if /etc/primal/primal.db sets SERVERNAME (multi-server mode).
+bool fServerNameConfigured() {
+    ReadDBConfFile();
+    std::string strName = mainDB.SERVERNAME;
+    trim(strName);
+    return !strName.empty();
+}
+
+//This server's name: the servername stored on its receive, process and send rows, and matched against
+//conf_rec.conf_server to decide which receivers it runs.  Several servers can share one database, so
+//each needs its own name: set SERVERNAME= in /etc/primal/primal.db.  Without it, the OS hostname is
+//used (single-server mode).
+const std::string& fServerName() {
+    static const std::string strServerName = []() {
+        std::string strName;
+        if(fServerNameConfigured()) {
+            strName = mainDB.SERVERNAME;
+            trim(strName);
+        } else {
+            strName = exec("hostname");
+            trim(strName);
+        }
+        return strName;
+    }();
+    return strServerName;
+}
+
+//Check the server name at startup.  Returns false (and logs why) if prim_server must not start.
+//A usable server name: 1 to 64 letters, digits, dots, hyphens or underscores, and not localhost...
+//(not unique; also what a fresh install's hostname often is).  strError says why not.
+bool fValidServerName(const std::string& strName, std::string& strError) {
+    if(strName.empty() || strName.size() > 64) {
+        strError = "a server name must be 1 to 64 characters";
+        return false;
+    }
+    if(!std::all_of(strName.begin(), strName.end(), [](unsigned char c) { return std::isalnum(c) || c == '.' || c == '-' || c == '_'; })) {
+        strError = "a server name may only contain letters, digits, '.', '-' and '_'";
+        return false;
+    }
+    std::string strLower = strName;
+    std::transform(strLower.begin(), strLower.end(), strLower.begin(), [](unsigned char c) { return std::tolower(c); });
+    if(strLower.rfind("localhost", 0) == 0) {
+        strError = "'" + strName + "' is not unique; each server needs its own name";
+        return false;
+    }
+    return true;
+}
+
+//Check the server name at startup.  Returns false (and logs why) if prim_server must not start.
+bool fCheckServerName() {
+    const std::string& strName = fServerName();
+    std::string strError;
+    if(!fValidServerName(strName, strError)) {
+        if(fServerNameConfigured()) {
+            fWriteLog("ERROR: SERVERNAME=" + strName + " in " + g_strDBConfFile + ": " + strError + ".", "/var/log/primal/primal.log");
+        } else {
+            fWriteLog("ERROR: SERVERNAME is not set in " + g_strDBConfFile + " and this machine's hostname ('" + strName + "') can't be used: " + strError + ".  Set SERVERNAME= there (install.bash asks for it).", "/var/log/primal/primal.log");
+        }
+        return false;
+    }
+    if(fServerNameConfigured()) {
+        fWriteLog("This server's name is " + strName + " (SERVERNAME in " + g_strDBConfFile + ").", "/var/log/primal/primal.log");
+    } else {
+        fWriteLog("This server's name is " + strName + " (from hostname; SERVERNAME is not set in " + g_strDBConfFile + " yet).", "/var/log/primal/primal.log");
+    }
+    return true;
 }
 
 // Centralized DB connection. Loads config (once), inits the handle, enables
@@ -474,11 +557,310 @@ MYSQL* connectMainDB(const std::string& strSchema, const std::string& strLogPref
     return conn;
 }
 
+static std::string fRowStr(MYSQL_ROW row, int intCol);
+static std::string fSqlEscape(MYSQL* mconnect, const std::string& strIn);
+
+//---------------------------------------------------------------------------------------------------
+//Server registration.  Every PRIMAL server sharing the database has a row in the server table: its
+//name (SERVERNAME in primal.db) and the machine it runs on (/etc/machine-id).  The name is how a server
+//finds its own work (receivers, receive/process/send rows), so it must be unique and must not change
+//while the server is in use; renaming is a deliberate step (prim_server -rename).
+//---------------------------------------------------------------------------------------------------
+
+//This machine's unique ID (from systemd's /etc/machine-id, or D-Bus's copy); "" if there is none.
+static std::string fMachineId() {
+    for(const std::string& strPath : { g_strMachineIdFile, std::string("/var/lib/dbus/machine-id") }) {
+        std::ifstream in(strPath);
+        std::string strId;
+        if(in && std::getline(in, strId)) {
+            trim(strId);
+            if(!strId.empty()) {
+                return strId;
+            }
+        }
+    }
+    return "";
+}
+
+//Set SERVERNAME=<name> in primal.db: replaces an existing SERVERNAME line, or adds one.  The file is
+//rewritten through a temporary file with the same permissions.  Returns false with the reason.
+static bool fPinServerName(const std::string& strName, std::string& strError) {
+    std::ifstream in(g_strDBConfFile);
+    if(!in) {
+        strError = "cannot read " + g_strDBConfFile;
+        return false;
+    }
+    std::vector<std::string> vecLines;
+    std::string strLine;
+    bool bReplaced = false;
+    while(std::getline(in, strLine)) {
+        std::string strKey = strLine.substr(0, strLine.find('='));
+        trim(strKey);
+        if(strLine.find('=') != std::string::npos && strKey == "SERVERNAME") {
+            if(!bReplaced) {
+                vecLines.push_back("SERVERNAME=" + strName);
+                bReplaced = true;
+            }
+            continue;
+        }
+        vecLines.push_back(strLine);
+    }
+    in.close();
+    if(!bReplaced) {
+        vecLines.push_back("");
+        vecLines.push_back("#This server's name in the PRIMAL database.  Set once; to change it use prim_server -rename.");
+        vecLines.push_back("SERVERNAME=" + strName);
+    }
+    const std::string strTmp = g_strDBConfFile + ".primaltmp";
+    {
+        std::ofstream out(strTmp, std::ios::trunc);
+        if(!out) {
+            strError = "cannot write " + strTmp;
+            return false;
+        }
+        for(const std::string& s : vecLines) {
+            out << s << "\n";
+        }
+        if(!out.good()) {
+            strError = "cannot write " + strTmp;
+            return false;
+        }
+    }
+    std::error_code ec;
+    fs::permissions(strTmp, fs::status(g_strDBConfFile, ec).permissions(), ec);
+    fs::rename(strTmp, g_strDBConfFile, ec);
+    if(ec) {
+        fs::remove(strTmp, ec);
+        strError = "cannot replace " + g_strDBConfFile + ": " + ec.message();
+        return false;
+    }
+    mainDB.SERVERNAME = strName;
+    return true;
+}
+
+//Register this server in the server table, or check its registration.  Returns false (and logs why)
+//if prim_server must not start:
+//  - the name is registered to another machine (e.g. a cloned VM, or two servers given one name),
+//  - this machine is registered under a different name (primal.db was edited; use prim_server -rename),
+//  - the server has been retired (active = 0), or the database/table can't be reached.
+//First registration of a server: if SERVERNAME isn't set, the name (the hostname) is written into
+//primal.db so it can't drift if the hostname changes; and if this is the only server registered,
+//receivers still assigned to "localhost" or blank are assigned to it (an existing install upgrading).
+bool fRegisterServer() {
+    const std::string& strName = fServerName();
+    const std::string strMachineId = fMachineId();
+    if(strMachineId.empty()) {
+        fWriteLog("ERROR: Cannot read this machine's ID (" + g_strMachineIdFile + "); it is needed to register the server.", "/var/log/primal/primal.log");
+        return false;
+    }
+    MYSQL* mconnect = connectMainDB("", "SRV");
+    if(!mconnect) {
+        return false;
+    }
+    std::string strHost = exec("hostname");
+    trim(strHost);
+    const std::string strNameSql = "'" + fSqlEscape(mconnect, strName) + "'";
+    const std::string strIdSql = "'" + fSqlEscape(mconnect, strMachineId) + "'";
+    bool bOK = true;
+    std::string strQuery = "SELECT servername, machine_id, active FROM server WHERE servername=" + strNameSql + " OR machine_id=" + strIdSql + ";";
+    if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+        if(mysql_errno(mconnect) == 1146) {
+            fWriteLog("ERROR: The database has no server table.  Run home/dicom/install/upgrade_server_table.sql, then start prim_server again.", "/var/log/primal/primal.log");
+        } else {
+            fWriteLog("ERROR: Cannot check this server's registration: " + std::string(mysql_error(mconnect)), "/var/log/primal/primal.log");
+        }
+        mysql_close(mconnect);
+        return false;
+    }
+    bool bRegistered = false;
+    MYSQL_RES* result = mysql_store_result(mconnect);
+    if(result) {
+        MYSQL_ROW row;
+        while((row = mysql_fetch_row(result))) {
+            const std::string strRowName = fRowStr(row, 0), strRowId = fRowStr(row, 1), strActive = fRowStr(row, 2);
+            if(strRowName == strName && strRowId != strMachineId) {
+                fWriteLog("ERROR: Server name " + strName + " is already registered to another machine (machine-id " + strRowId + "; this one is " + strMachineId + ").  "
+                          "Each server needs its own name: set a different SERVERNAME in " + g_strDBConfFile + ".", "/var/log/primal/primal.log");
+                bOK = false;
+            } else if(strRowName != strName) {
+                fWriteLog("ERROR: This machine is registered as server " + strRowName + ", but its name is now " + strName + ".  A server's name must not change "
+                          "while it is in use; to rename it, stop prim_server and run: prim_server -rename " + strRowName + " " + strName, "/var/log/primal/primal.log");
+                bOK = false;
+            } else if(strActive == "0") {
+                fWriteLog("ERROR: Server " + strName + " has been retired (server.active = 0) and will not start.", "/var/log/primal/primal.log");
+                bOK = false;
+            } else {
+                bRegistered = true;
+            }
+        }
+        mysql_free_result(result);
+    }
+    if(bOK && !bRegistered) {
+        strQuery = "INSERT INTO server SET servername=" + strNameSql + ", machine_id=" + strIdSql + ", hostname='" + fSqlEscape(mconnect, strHost) + "', version='"
+                 + fSqlEscape(mconnect, strVersionNum) + "', first_seen=NOW(), last_seen=NOW();";
+        if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+            fWriteLog("ERROR: Cannot register server " + strName + ": " + std::string(mysql_error(mconnect)), "/var/log/primal/primal.log");
+            bOK = false;
+        } else {
+            fWriteLog("Registered this server as " + strName + " (machine-id " + strMachineId + ").", "/var/log/primal/primal.log");
+            //An existing single-server install upgrading: its receivers are still "localhost" or blank.
+            strQuery = "SELECT COUNT(*) FROM server;";
+            if(mysql_query(mconnect, strQuery.c_str()) == 0) {
+                MYSQL_RES* resCount = mysql_store_result(mconnect);
+                MYSQL_ROW rowCount = resCount ? mysql_fetch_row(resCount) : nullptr;
+                const bool bOnlyServer = rowCount && fRowStr(rowCount, 0) == "1";
+                if(resCount) {
+                    mysql_free_result(resCount);
+                }
+                if(bOnlyServer) {
+                    strQuery = "UPDATE conf_rec SET conf_server=" + strNameSql + " WHERE conf_name NOT LIKE '!%' AND (conf_server IS NULL OR TRIM(conf_server) IN ('', 'localhost'));";
+                    if(mysql_query(mconnect, strQuery.c_str()) == 0 && mysql_affected_rows(mconnect) > 0) {
+                        fWriteLog("Assigned " + std::to_string(mysql_affected_rows(mconnect)) + " receiver(s) that had Server 'localhost' or blank to " + strName + ".", "/var/log/primal/primal.log");
+                    }
+                }
+            }
+        }
+    } else if(bOK) {
+        strQuery = "UPDATE server SET hostname='" + fSqlEscape(mconnect, strHost) + "', version='" + fSqlEscape(mconnect, strVersionNum) + "', last_seen=NOW() WHERE servername=" + strNameSql + ";";
+        mysql_query(mconnect, strQuery.c_str());
+    }
+    mysql_close(mconnect);
+    if(bOK && !fServerNameConfigured()) {
+        std::string strError;
+        if(fPinServerName(strName, strError)) {
+            fWriteLog("Wrote SERVERNAME=" + strName + " into " + g_strDBConfFile + ", so the name stays fixed.", "/var/log/primal/primal.log");
+        } else {
+            fWriteLog("WARN: Could not write SERVERNAME=" + strName + " into " + g_strDBConfFile + " (" + strError + ").  Set it there yourself, or the name will change if the hostname does.", "/var/log/primal/primal.log");
+        }
+    }
+    return bOK;
+}
+
+//Update this server's last_seen in the server table, at most once a minute.  Called from fEndReceive.
+void fServerHeartbeat(MYSQL* mconnect) {
+    static std::chrono::steady_clock::time_point tpLast;
+    auto tpNow = std::chrono::steady_clock::now();
+    if(tpLast != std::chrono::steady_clock::time_point() && tpNow - tpLast < std::chrono::seconds(60)) {
+        return;
+    }
+    tpLast = tpNow;
+    std::string strQuery = "UPDATE server SET last_seen=NOW() WHERE servername='" + fSqlEscape(mconnect, fServerName()) + "';";
+    mysql_query(mconnect, strQuery.c_str());
+}
+
+//prim_server -rename <old> <new>: rename this server, deliberately.  Must be run on the server being
+//renamed, with prim_server stopped.  In one transaction it renames the server row, the receivers
+//assigned to it (conf_rec.conf_server) and the servername on its receive, process, send, image and
+//study rows; then it sets SERVERNAME in primal.db.  Returns the exit code (0 = renamed).
+int fRenameServer(const std::string& strOld, const std::string& strNew) {
+    auto fail = [](const std::string& strMessage) {
+        std::cerr << "ERROR: " << strMessage << std::endl;
+        fWriteLog("RENAME ERROR: " + strMessage, "/var/log/primal/primal.log");
+        return 1;
+    };
+    std::string strError;
+    if(!fValidServerName(strNew, strError)) {
+        return fail("New name " + strNew + ": " + strError + ".");
+    }
+    //prim_server must be stopped: a running one would carry on under the old name.
+    std::string strPids;
+    fRunCommand({ "/usr/bin/pgrep", "-x", "prim_server" }, strPids);
+    std::istringstream issPids(strPids);
+    for(std::string strPid; std::getline(issPids, strPid); ) {
+        trim(strPid);
+        if(!strPid.empty() && atoi(strPid.c_str()) != getpid()) {
+            return fail("prim_server is running (PID " + strPid + "); stop it first.");
+        }
+    }
+    const std::string strMachineId = fMachineId();
+    MYSQL* mconnect = connectMainDB("", "RENAME");
+    if(!mconnect) {
+        return fail("cannot connect to the database.");
+    }
+    const std::string strOldSql = "'" + fSqlEscape(mconnect, strOld) + "'", strNewSql = "'" + fSqlEscape(mconnect, strNew) + "'";
+    auto scalar = [&](const std::string& strQuery, std::string& strValue) {
+        strValue.clear();
+        if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+            return false;
+        }
+        MYSQL_RES* result = mysql_store_result(mconnect);
+        MYSQL_ROW row = result ? mysql_fetch_row(result) : nullptr;
+        bool bFound = row != nullptr;
+        if(row) {
+            strValue = fRowStr(row, 0);
+        }
+        if(result) {
+            mysql_free_result(result);
+        }
+        return bFound;
+    };
+    std::string strValue;
+    if(!scalar("SELECT machine_id FROM server WHERE servername=" + strOldSql + ";", strValue)) {
+        mysql_close(mconnect);
+        return fail("no server named " + strOld + " is registered.");
+    }
+    if(strValue != strMachineId) {
+        mysql_close(mconnect);
+        return fail("server " + strOld + " is registered to another machine; run the rename on that server.");
+    }
+    if(scalar("SELECT servername FROM server WHERE servername=" + strNewSql + ";", strValue)) {
+        mysql_close(mconnect);
+        return fail("a server named " + strNew + " is already registered.");
+    }
+    const std::vector<std::pair<std::string, std::string>> vecUpdates = {
+        { "server",   "UPDATE server SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
+        { "receivers", "UPDATE conf_rec SET conf_server=" + strNewSql + " WHERE conf_server=" + strOldSql + ";" },
+        { "receive",  "UPDATE receive SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
+        { "process",  "UPDATE process SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
+        { "send",     "UPDATE send SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
+        { "image",    "UPDATE image SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
+        { "study",    "UPDATE study SET ServerName=" + strNewSql + " WHERE ServerName=" + strOldSql + ";" } };
+    mysql_query(mconnect, "START TRANSACTION;");
+    std::string strSummary;
+    for(const auto& update : vecUpdates) {
+        if(mysql_query(mconnect, update.second.c_str()) != 0) {
+            std::string strSqlError = mysql_error(mconnect);
+            mysql_query(mconnect, "ROLLBACK;");
+            mysql_close(mconnect);
+            return fail("renaming " + update.first + " rows failed (" + strSqlError + "); nothing was changed.");
+        }
+        strSummary += (strSummary.empty() ? "" : ", ") + update.first + " " + std::to_string(mysql_affected_rows(mconnect));
+    }
+    //primal.db last, before committing: if it can't be written, the database isn't changed either.
+    if(!fPinServerName(strNew, strError)) {
+        mysql_query(mconnect, "ROLLBACK;");
+        mysql_close(mconnect);
+        return fail(strError + "; nothing was changed.");
+    }
+    if(mysql_query(mconnect, "COMMIT;") != 0) {
+        std::string strSqlError = mysql_error(mconnect);
+        std::string strUndoError;
+        fPinServerName(strOld, strUndoError);
+        mysql_close(mconnect);
+        return fail("commit failed (" + strSqlError + "); nothing was changed.");
+    }
+    mysql_close(mconnect);
+    std::string strMessage = "Renamed server " + strOld + " to " + strNew + " (rows changed: " + strSummary + ") and set SERVERNAME=" + strNew + " in " + g_strDBConfFile + ".";
+    std::cout << strMessage << std::endl;
+    fWriteLog(strMessage, "/var/log/primal/primal.log");
+    return 0;
+}
+
+//SQL condition matching this server's receivers in conf_rec: those whose Server (conf_server) is this
+//server's name.  In single-server mode (no SERVERNAME in primal.db) receivers left at the default
+//"localhost", or blank, are this server's too.
+static std::string fThisServerRecCondition(MYSQL* mconnect) {
+    std::string strCond = "conf_server = '" + fSqlEscape(mconnect, fServerName()) + "'";
+    if(!fServerNameConfigured()) {
+        strCond = "(" + strCond + " OR conf_server IS NULL OR TRIM(conf_server) IN ('', 'localhost'))";
+    }
+    return strCond;
+}
+
 int fStartReceivers() {
     std::string strLogMessage, strQuery, strRecID, strRecNum, strServer, strType, strPort, strDir, strLog, strLL, strAET, strTO, strProcDir, strProcLog, strOutDir, strRecCompLevel, strOutLog, strSentDir;
     std::string strHoldDir, strErrorDir, strDupe, strPassThr, strRetry, strCMD, strStatus, strReturn, strLine;
     int intNumRows;
-    std::vector<int> vecTemp;
 
     MYSQL *mconnect;
 
@@ -493,20 +875,24 @@ int fStartReceivers() {
     strLogMessage="Starting the receive process.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
-    //Get list of running PRIMAL storescp processes before we start.  Ours are the ones that call
-    //rec.bash; any other storescp on the server is ignored.  (The ^ keeps pgrep from matching the
-    //shell that runs it.)
-    const std::string strFindOurSCP = "pgrep -f '^" + std::string(PRIM_DCMTK_BIN) + "/storescp .*rec\\.bash'";
-    strCMD = strFindOurSCP;
-    strReturn = exec(strCMD.c_str());
-    std::istringstream isLine(strReturn);
-    while (std::getline(isLine, strLine)) {
-        if(!strLine.empty()) {
-            vecTemp.push_back(atoi(strLine.c_str()));
+    //Start only this server's receivers (see fThisServerRecCondition).  With SERVERNAME set, receivers
+    //left at "localhost" or blank belong to no server, so warn about them.
+    const std::string strServerMatch = fThisServerRecCondition(mconnect);
+    if(fServerNameConfigured()) {
+        strQuery = "SELECT conf_rec_id, conf_name FROM conf_rec WHERE active = 1 AND conf_name NOT LIKE '!%' AND (conf_server IS NULL OR TRIM(conf_server) IN ('', 'localhost'));";
+        mysql_query(mconnect, strQuery.c_str());
+        MYSQL_RES* resUnassigned = mysql_store_result(mconnect);
+        if(resUnassigned) {
+            MYSQL_ROW rowUnassigned;
+            while((rowUnassigned = mysql_fetch_row(resUnassigned))) {
+                fWriteLog("SRECV  WARN receiver " + fRowStr(rowUnassigned, 0) + " (" + fRowStr(rowUnassigned, 1) + ") is active but its Server is 'localhost' or blank, so no server starts it.  Set its Server to the name of the server that should run it.", "/var/log/primal/primal.log");
+            }
+            mysql_free_result(resUnassigned);
         }
     }
-
-    strQuery="SELECT * FROM conf_rec WHERE active = 1 AND conf_name NOT LIKE '!%';";
+    strQuery="SELECT * FROM conf_rec WHERE active = 1 AND conf_name NOT LIKE '!%' AND " + strServerMatch + ";";
+    strLogMessage = "SRECV  Starting receivers for server " + fServerName() + ".";
+    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
     mysql_query(mconnect, strQuery.c_str());
     if(*mysql_error(mconnect)) {
         strLogMessage="SRECV SQL Error: ";
@@ -559,35 +945,38 @@ int fStartReceivers() {
                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                 //Need to start the receive process.
                 if(strType == "1") {
+                    //storescp only writes the files, into <rec_dir>/<PUID>/ (-ss names each study folder
+                    //<rec_id>_<YYYYMMDD>_<HHMMSSmmm>).  prim_server finds and records them itself
+                    //(fIndexReceivers), so there is no per-file hook.  "echo $!" returns storescp's PID.
+                    std::error_code ecDir;
+                    fs::create_directories(strDir, ecDir);
                     strCMD = std::string(PRIM_DCMTK_BIN) + "/storescp --fork +cl " + strRecCompLevel + " -aet " + strAET + " -tos " + strTO + " -ll " + strLL + " -od " + strDir;
-                    strCMD += " -ss " + strRecID + " -xf " + PRIM_DCMTK_ETC + "/storescp.cfg Default -fe \".dcm\" -xcr \"/home/dicom/rec.bash \\\"#p " + strRecID + " #a #c #f\\\" >> /var/log/primal/rec.log 2>&1 \" " + strPort + " >> " + strLog + " 2>&1 &";
+                    strCMD += " -ss " + strRecID + " -xf " + PRIM_DCMTK_ETC + "/storescp.cfg Default -fe \".dcm\" " + strPort + " >> " + strLog + " 2>&1 & echo $!";
                     strLogMessage = "SRECV  " + strCMD;
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    strStatus = exec(strCMD.c_str());
-                    //Get list of running PRIMAL storescp processes now and detect the one(s) we just started.
-                    strCMD = strFindOurSCP;
                     strReturn = exec(strCMD.c_str());
-                    std::istringstream isLine2(strReturn);
-                    bool bFoundNew = false;
-                    while (std::getline(isLine2, strLine)) {
-                        strLine.erase(std::remove(strLine.begin(), strLine.end(), ' '), strLine.end());
-                        if(!strLine.empty()) {
-                            int intPID = atoi(strLine.c_str());
-                            //A PID not in our known set is one we just started.  Record it AND add
-                            //it to vecTemp so the next receiver in this loop doesn't re-detect it.
-                            if(std::find(vecTemp.begin(), vecTemp.end(), intPID) == vecTemp.end()) {
-                                vecPIDs.push_back(intPID);
-                                vecTemp.push_back(intPID);
-                                bFoundNew = true;
-                                strLogMessage = "SRECV  Started new storescp process with PID: " + strLine;
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            }
+                    trim(strReturn);
+                    int intPID = atoi(strReturn.c_str());
+                    if(intPID > 0) {
+                        vecPIDs.push_back(intPID);
+                        //storescp exits at once if it can't start (port in use, bad folder): check it's still running.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                        if(kill(intPID, 0) == 0) {
+                            strLogMessage = "SRECV  Started storescp for receiver " + strRecID + " on port " + strPort + " with PID " + std::to_string(intPID) + ".";
+                        } else {
+                            strLogMessage = "SRECV  ERROR storescp for receiver " + strRecID + " on port " + strPort + " exited at once; see " + strLog + ".";
                         }
+                    } else {
+                        strLogMessage = "SRECV  ERROR could not start storescp for receiver " + strRecID + ".";
                     }
-                    if(!bFoundNew) {
-                        strLogMessage = "SRECV  WARN did not find a new PID for " + strRecNum + ".";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    }
+                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                } else if(strType == "2") {
+                    //Directory receiver: files are copied into rec_dir (FTP, SCP, SMB...); no listener to
+                    //start.  fIndexReceivers picks them up.
+                    std::error_code ecDir;
+                    fs::create_directories(strDir, ecDir);
+                    strLogMessage = "SRECV  Receiver " + strRecID + " is a directory receiver watching " + strDir + ".";
+                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                 }
             }
         }
@@ -632,6 +1021,8 @@ int fRecShutdown() {
 }
 
 static std::string fSqlEscape(MYSQL* mconnect, const std::string& strIn);
+void fIndexReceivers(MYSQL* mconnect);
+void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath);
 
 void fEndReceive() {
     std::string strLogMessage, strQuery, strID, strPUID, strFullPath, strServerName, strRecID, strDateTime, strThisFilename, strTemp3, strRawDCMdump, strSerIUID, strSerDesc, strModality, strSopIUID, strStudyDateTime;
@@ -650,15 +1041,17 @@ void fEndReceive() {
         return;
     }
 
-    strThisServerName = exec("hostname");
-    //Strip a trailing newline if present (guard against empty output).
-    if (!strThisServerName.empty() && strThisServerName.back() == '\n')
-        strThisServerName.pop_back();
+    strThisServerName = fServerName();
 
     strLogMessage="Starting the end receive process.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
     while(1) {
+        //First find and record any files that arrived since the last pass (this creates and counts up
+        //the receive rows); then end the receives that have gone quiet.
+        fServerHeartbeat(mconnect);
+        fIndexReceivers(mconnect);
+
         strQuery = "SELECT id, puid, fullpath, servername, rec_id, tstartrec FROM receive WHERE complete = 0 AND servername = '" + strThisServerName + "';";
         mysql_query(mconnect, strQuery.c_str());
         if(*mysql_error(mconnect)) {
@@ -746,6 +1139,7 @@ void fEndReceive() {
                         } else {
                             fs::path fsRecPath(strFullPath);
                             fs::path fsProcPath = fs::path(strProcDir) / strPUID;
+                            fApplyPackageConf(mconnect, strPUID, fsRecPath);
                             try {
                                 fs::create_directories(strProcDir);
                                 fs::rename(fsRecPath, fsProcPath);
@@ -1038,6 +1432,8 @@ static std::string fRowStr(MYSQL_ROW row, int intCol) {
     return (row && row[intCol]) ? std::string(row[intCol]) : std::string();
 }
 
+bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey);
+
 //One processing rule from conf_proc, prepared once per study before the files are looped over.
 struct ProcRule {
     int intId = 0;
@@ -1045,7 +1441,7 @@ struct ProcRule {
     int intOrder = 0;
     int intDest = 0;
     bool bGlobal = false;                   //Belongs to the !Global! receiver.
-    std::string strTagKey;                  //Tag rules: "(gggg,eeee)" in lowercase, as dcmdump prints it.
+    DcmTagKey tagKey;                       //Tag rules: the tag, parsed from strTag.
     std::unique_ptr<PrimRegex> pRegexCond;  //Tag rules: the compiled condition.
     bool bUsable = true;                    //False if the rule can't run (no tag, bad regex); logged once.
 };
@@ -1100,9 +1496,11 @@ std::vector<ProcRule> fLoadRules(MYSQL* mconnect, const std::string& strRecID, c
                 strLogMessage = strPUID + " PROC " + rule.strName + " does not have a tag specified.  Skipping rule.";
                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                 rule.bUsable = false;
+            } else if(!fParseTagKey(rule.strTag, rule.tagKey)) {
+                strLogMessage = strPUID + " PROC " + rule.strName + " has tag '" + rule.strTag + "', which is not in the form gggg,eeee.  Skipping rule.";
+                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                rule.bUsable = false;
             } else {
-                rule.strTagKey = "(" + rule.strTag + ")";
-                std::transform(rule.strTagKey.begin(), rule.strTagKey.end(), rule.strTagKey.begin(), [](unsigned char c) { return std::tolower(c); });
                 //An invalid pattern throws PrimRegexError; uncaught, that would end the server.
                 try {
                     rule.pRegexCond = std::make_unique<PrimRegex>(rule.strCond);
@@ -1119,58 +1517,65 @@ std::vector<ProcRule> fLoadRules(MYSQL* mconnect, const std::string& strRecID, c
     return vecRules;
 }
 
-//Find a top-level element in dcmdump output and return its value.  Only the first line that
-//starts with strTagKey ("(gggg,eeee)", lowercase) is used; elements nested in sequences are
-//indented by dcmdump and never match.  Returns false if the tag isn't there.
-//  (0010,0010) PN [DOE^JOHN]              #   8, 1 PatientName   -> DOE^JOHN
-//  (0028,0010) US 512                     #   2, 1 Rows          -> 512
-//  (0010,0030) DA (no value available)    #   0, 0 PatientBirthDate -> ""
-bool fGetTopLevelTagValue(const std::string& strDump, const std::string& strTagKey, std::string& strTagValue) {
-    std::istringstream issDump(strDump);
-    std::string strLine, strTagLine;
-    bool bTagFound = false;
-    while(std::getline(issDump, strLine)) {
-        if(!strLine.empty() && strLine.back() == '\r') {
-            strLine.pop_back();
-        }
-        if(strLine.compare(0, strTagKey.size(), strTagKey) == 0) {
-            strTagLine = strLine;
-            bTagFound = true;
-            break;
-        }
-    }
-    strTagValue.clear();
-    if(!bTagFound) {
+//Load a DICOM file with DCMTK's dcmdata library.  Values over 4 KB (pixel data and other large
+//elements) aren't read into memory unless asked for, so this is quick even for large images.  Files
+//without a meta header (a bare data set) are accepted too.  Returns false with the reason if the file
+//can't be read as DICOM.
+bool fLoadDcmFile(const fs::path& filePath, DcmFileFormat& fileFormat, std::string& strError) {
+    OFCondition cond = fileFormat.loadFile(OFFilename(filePath.c_str()), EXS_Unknown, EGL_noChange, 4096, ERM_autoDetect);
+    if(cond.bad()) {
+        strError = std::string("cannot read DICOM file: ") + cond.text();
         return false;
-    }
-    std::size_t posOpen = strTagLine.find('[');
-    std::size_t posClose = strTagLine.rfind(']');
-    if(posOpen != std::string::npos && posClose != std::string::npos && posClose > posOpen) {
-        strTagValue = strTagLine.substr(posOpen + 1, posClose - posOpen - 1);
-    } else {
-        //Unbracketed (numeric/binary) values sit between "(gggg,eeee) VR " and the " #" comment.
-        std::size_t posStart = std::min(strTagKey.size() + 4, strTagLine.size());
-        std::size_t posHash = strTagLine.rfind(" #");
-        if(posHash == std::string::npos || posHash < posStart) {
-            posHash = strTagLine.size();
-        }
-        strTagValue = strTagLine.substr(posStart, posHash - posStart);
-        trim(strTagValue);
-        if(strTagValue == "(no value available)") {
-            strTagValue.clear();
-        }
     }
     return true;
 }
 
-//Rule functions work on one file.  They return 1 if they changed the file (so its dcmdump output
-//must be refreshed before the next rule), 0 if not, and -1 on an error.
+//Value of a top-level element of an item (a data set or the meta header): elements nested inside
+//sequences are not searched.  Multiple values are joined with \, numbers are given in decimal and
+//UIDs as numbers; an element that is present but empty gives "".  Returns false if it isn't there.
+bool fGetDcmValue(DcmItem* pItem, const DcmTagKey& tagKey, std::string& strValue) {
+    strValue.clear();
+    DcmElement* pElement = nullptr;
+    if(pItem == nullptr || pItem->findAndGetElement(tagKey, pElement, OFFalse).bad() || pElement == nullptr) {
+        return false;
+    }
+    OFString ofsValue;
+    if(pElement->getOFStringArray(ofsValue).good()) {
+        strValue = ofsValue.c_str();
+    }
+    return true;
+}
 
-int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, const std::string& strDump) {
+//Parse a rule's tag, "gggg,eeee" (hex, either case, brackets and spaces allowed).  Returns false if
+//it isn't one.
+bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey) {
+    std::string strHex;
+    for(char c : strTag) {
+        if(!std::isspace(static_cast<unsigned char>(c)) && c != '(' && c != ')') {
+            strHex += c;
+        }
+    }
+    std::size_t posComma = strHex.find(',');
+    if(posComma != 4 || strHex.size() != 9) {
+        return false;
+    }
+    auto isHex4 = [](const std::string& s) { return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c); }); };
+    std::string strGroup = strHex.substr(0, 4), strElement = strHex.substr(5, 4);
+    if(!isHex4(strGroup) || !isHex4(strElement)) {
+        return false;
+    }
+    tagKey = DcmTagKey(static_cast<Uint16>(std::stoul(strGroup, nullptr, 16)), static_cast<Uint16>(std::stoul(strElement, nullptr, 16)));
+    return true;
+}
+
+//Rule functions work on one file.  They return 1 if they changed the file (so it must be read again
+//before the next rule), 0 if not, and -1 on an error.
+
+int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, DcmDataset* pDataset) {
     std::string strLogMessage, strTagValue;
     const std::string strFilename = filePath.filename().string();
 
-    if(!fGetTopLevelTagValue(strDump, rule.strTagKey, strTagValue)) {
+    if(!fGetDcmValue(pDataset, rule.tagKey, strTagValue)) {
         strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " does not contain the specified tag.  Skipping.";
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
         return 0;
@@ -1238,11 +1643,60 @@ int fRuleDateTime(const std::string& strPUID, const ProcRule& rule, const fs::pa
     return 0;
 }
 
-int fRuleScript(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath) {
-    (void) strPUID;
-    (void) rule;
-    (void) filePath;
-    return 0;
+//Script rules run a program from this folder; the rule's Tag is its file name.
+#ifndef PRIM_SCRIPT_DIR
+#define PRIM_SCRIPT_DIR "/usr/local/scripts"
+#endif
+//How long a script may run before it is stopped (and the rule fails).
+#ifndef PRIM_SCRIPT_TIMEOUT
+#define PRIM_SCRIPT_TIMEOUT 600
+#endif
+
+//A script rule's script name is usable: a plain file name, not a path.
+static bool fValidScriptName(const std::string& strName) {
+    return !strName.empty() && strName != "." && strName != ".." && strName.find('/') == std::string::npos && strName.find('\0') == std::string::npos;
+}
+
+//Script rule: run /usr/local/scripts/<Tag> once for a study folder, at the rule's place in rule order:
+//    <script> <study folder> <PUID> [<Action Value>]
+//run directly (no shell), from inside the study folder, with PRIMAL_PUID, PRIMAL_STUDY_DIR,
+//PRIMAL_DEST (0 for the shared study, else the destination's number) and PRIMAL_RULE set in its
+//environment.  The script may change, add or remove files in the folder; later rules and the send see
+//the folder as it leaves it.  Exit code 0 is success; anything else, or running longer than
+//PRIM_SCRIPT_TIMEOUT seconds (it is then stopped), fails the rule.  Its output goes to
+///var/log/primal/script.log.  Returns 1 (ran; files may have changed) or -1 (failed).
+int fRuleScript(const std::string& strPUID, const ProcRule& rule, const fs::path& dirPath, int intDest) {
+    std::string strScript = rule.strTag;
+    trim(strScript);
+    if(!fValidScriptName(strScript)) {
+        fWriteLog(strPUID + " PROC " + rule.strName + " script '" + strScript + "' is not a file name in " + PRIM_SCRIPT_DIR + ".", "/var/log/primal/primal.log");
+        return -1;
+    }
+    const fs::path scriptPath = fs::path(PRIM_SCRIPT_DIR) / strScript;
+    if(access(scriptPath.c_str(), X_OK) != 0) {
+        fWriteLog(strPUID + " PROC " + rule.strName + " script " + scriptPath.string() + " does not exist or is not executable.", "/var/log/primal/primal.log");
+        return -1;
+    }
+    std::vector<std::string> vecArgs = { scriptPath.string(), dirPath.string(), strPUID };
+    if(!rule.strActionValue.empty()) {
+        vecArgs.push_back(rule.strActionValue);
+    }
+    const std::vector<std::string> vecEnv = { "PRIMAL_PUID=" + strPUID, "PRIMAL_STUDY_DIR=" + dirPath.string(),
+                                              "PRIMAL_DEST=" + std::to_string(intDest), "PRIMAL_RULE=" + rule.strName };
+    fWriteLog(strPUID + " PROC " + rule.strName + " running " + scriptPath.string() + " on " + dirPath.string() + ".", "/var/log/primal/primal.log");
+    auto tpStart = std::chrono::steady_clock::now();
+    std::string strOutput;
+    int intExit = fRunCommand(vecArgs, strOutput, PRIM_SCRIPT_TIMEOUT, dirPath.string(), vecEnv);
+    long long lngSeconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - tpStart).count();
+    fWriteLog(strPUID + " " + rule.strName + " " + scriptPath.string() + " exit " + std::to_string(intExit) + " after " + std::to_string(lngSeconds) + "s\n" + strOutput,
+              "/var/log/primal/script.log");
+    if(intExit != 0) {
+        fWriteLog(strPUID + " PROC " + rule.strName + " script " + strScript + " failed (exit " + std::to_string(intExit) + "): " + fFirstLine(strOutput)
+                  + "  See /var/log/primal/script.log.", "/var/log/primal/primal.log");
+        return -1;
+    }
+    fWriteLog(strPUID + " PROC " + rule.strName + " script " + strScript + " finished in " + std::to_string(lngSeconds) + "s.", "/var/log/primal/primal.log");
+    return 1;
 }
 
 int fRuleHL7(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath) {
@@ -1469,10 +1923,10 @@ static std::vector<fs::path> fListDcmFiles(const fs::path& dirPath) {
     return vecFiles;
 }
 
-//Run rules, in the order given, on every .dcm file in one folder.  A rule that fails on any file
-//(dcmdump or dcmodify failed, regex hit its limit) makes this return false; the remaining files
-//and rules still run, so every problem is in the log.
-static bool fApplyRules(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules) {
+//Run per-file rules (tag, date...), in the order given, on every .dcm file in one folder.  A rule that
+//fails on any file (file unreadable, dcmodify failed, regex hit its limit) makes this return false; the
+//remaining files and rules still run, so every problem is in the log.
+static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules) {
     std::string strLogMessage;
     std::vector<fs::path> vecFiles = fListDcmFiles(dirPath);
     strLogMessage = strPUID + " PROC Applying " + std::to_string(vecRules.size()) + " rule(s) to " + std::to_string(vecFiles.size()) + " file(s) in " + dirPath.string();
@@ -1481,10 +1935,9 @@ static bool fApplyRules(const std::string& strPUID, const fs::path& dirPath, con
     bool bAllOK = true;
     for(const fs::path& filePath : vecFiles) {
         const std::string strFilename = filePath.filename().string();
-        //dcmdump each file once, and again only after a rule changes it.
-        std::string strDump;
-        bool bDumpCurrent = false;
-        bool bDumpFailed = false;
+        //Read each file once, and again only after a rule changes it.
+        std::unique_ptr<DcmFileFormat> pFile;
+        bool bReadFailed = false;
         for(const ProcRule* pRule : vecRules) {
             const ProcRule& rule = *pRule;
             if(!rule.bUsable) {
@@ -1492,31 +1945,28 @@ static bool fApplyRules(const std::string& strPUID, const fs::path& dirPath, con
             }
             int intReturn = 0;
             if(rule.strType == "tag") {
-                if(bDumpFailed) {
+                if(bReadFailed) {
                     continue;   //Already logged; tag rules can't run on this file.
                 }
-                if(!bDumpCurrent) {
-                    std::string strOutput;
-                    int intExit = fRunCommand({ std::string(PRIM_DCMTK_BIN) + "/dcmdump", "+L", filePath.string() }, strOutput);
-                    if(intExit != 0) {
-                        strLogMessage = strPUID + " PROC file " + strFilename + " dcmdump failed (exit " + std::to_string(intExit) + "): " + fFirstLine(strOutput) + "  Tag rules skipped for this file.";
+                if(!pFile) {
+                    pFile = std::make_unique<DcmFileFormat>();
+                    std::string strError;
+                    if(!fLoadDcmFile(filePath, *pFile, strError)) {
+                        strLogMessage = strPUID + " PROC file " + strFilename + " " + strError + "  Tag rules skipped for this file.";
                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                        bDumpFailed = true;
+                        pFile.reset();
+                        bReadFailed = true;
                         bAllOK = false;
                         continue;
                     }
-                    strDump = std::move(strOutput);
-                    bDumpCurrent = true;
                 }
-                intReturn = fRuleTag(strPUID, rule, filePath, strDump);
+                intReturn = fRuleTag(strPUID, rule, filePath, pFile->getDataset());
             } else if(rule.strType == "date") {
                 intReturn = fRuleDate(strPUID, rule, filePath);
             } else if(rule.strType == "time") {
                 intReturn = fRuleTime(strPUID, rule, filePath);
             } else if(rule.strType == "datetime") {
                 intReturn = fRuleDateTime(strPUID, rule, filePath);
-            } else if(rule.strType == "script") {
-                intReturn = fRuleScript(strPUID, rule, filePath);
             } else if(rule.strType == "hl7") {
                 intReturn = fRuleHL7(strPUID, rule, filePath);
             } else {
@@ -1524,7 +1974,7 @@ static bool fApplyRules(const std::string& strPUID, const fs::path& dirPath, con
                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
             }
             if(intReturn == 1) {
-                bDumpCurrent = false;
+                pFile.reset();      //The file changed: read it again for the next rule.
             } else if(intReturn < 0) {
                 bAllOK = false;
             }
@@ -1533,12 +1983,54 @@ static bool fApplyRules(const std::string& strPUID, const fs::path& dirPath, con
     return bAllOK;
 }
 
+static void fRecordNewFiles(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath);
+
+//Run rules, in the order given, on one folder (the study, or a destination's copy of it): each run of
+//per-file rules goes through every .dcm file (fApplyFileRules), and each script rule runs once for the
+//folder at its place in the order (fRuleScript), so later rules see what the script did.  intDest is 0
+//for the shared study, else the destination.  If a script ran on the shared study, any DICOM files it
+//added are recorded in the database.  Returns false if any rule failed (all rules still run).
+static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, int intDest) {
+    bool bAllOK = true, bScriptRan = false;
+    std::vector<const ProcRule*> vecFileRules;
+    auto runFileRules = [&]() {
+        if(!vecFileRules.empty()) {
+            bAllOK = fApplyFileRules(strPUID, dirPath, vecFileRules) && bAllOK;
+            vecFileRules.clear();
+        }
+    };
+    for(const ProcRule* pRule : vecRules) {
+        if(pRule->strType == "script") {
+            runFileRules();
+            if(fRuleScript(strPUID, *pRule, dirPath, intDest) < 0) {
+                bAllOK = false;
+            } else {
+                bScriptRan = true;
+            }
+        } else {
+            vecFileRules.push_back(pRule);
+        }
+    }
+    runFileRules();
+    if(bScriptRan && intDest == 0 && mconnect) {
+        fRecordNewFiles(mconnect, strPUID, dirPath);
+    }
+    return bAllOK;
+}
+
 //Would any of these rules change a file in this folder?  Checks each Modify (action 7) tag rule's
 //condition against every file as it is now.  This is exact: within a run of rules, the first change
 //to a file must come from a rule that matches the file's current state.  Returns 1 (yes, and logs
 //which rule and file), 0 (no), or -1 on an error (logged).
-//Only tag rules can change files today; other rule types must be added here when they can.
+//A script rule may change anything, so it always counts as a change.  Other rule types that can
+//change files must be added here when they are implemented.
 static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules) {
+    for(const ProcRule* pRule : vecRules) {
+        if(pRule->strType == "script") {
+            fWriteLog(strPUID + " PROC " + pRule->strName + " is a script rule, which may change files.", "/var/log/primal/primal.log");
+            return 1;
+        }
+    }
     std::vector<const ProcRule*> vecModify;
     for(const ProcRule* pRule : vecRules) {
         if(pRule->bUsable && pRule->strType == "tag" && pRule->strAction == "7") {
@@ -1549,15 +2041,15 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
         return 0;
     }
     for(const fs::path& filePath : fListDcmFiles(dirPath)) {
-        std::string strDump;
-        int intExit = fRunCommand({ std::string(PRIM_DCMTK_BIN) + "/dcmdump", "+L", filePath.string() }, strDump);
-        if(intExit != 0) {
-            fWriteLog(strPUID + " PROC file " + filePath.filename().string() + " dcmdump failed (exit " + std::to_string(intExit) + "): " + fFirstLine(strDump), "/var/log/primal/primal.log");
+        DcmFileFormat fileFormat;
+        std::string strError;
+        if(!fLoadDcmFile(filePath, fileFormat, strError)) {
+            fWriteLog(strPUID + " PROC file " + filePath.filename().string() + " " + strError, "/var/log/primal/primal.log");
             return -1;
         }
         for(const ProcRule* pRule : vecModify) {
             std::string strTagValue;
-            if(!fGetTopLevelTagValue(strDump, pRule->strTagKey, strTagValue)) {
+            if(!fGetDcmValue(fileFormat.getDataset(), pRule->tagKey, strTagValue)) {
                 continue;
             }
             try {
@@ -1572,6 +2064,1084 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
         }
     }
     return 0;
+}
+
+//---------------------------------------------------------------------------------------------------
+//Finding and recording received files.  prim_server does this itself, for every kind of receiver:
+//  - DICOM receivers (rec_type 1): storescp writes each study into <rec_dir>/<PUID>/.
+//  - Directory receivers (rec_type 2): files are copied into rec_dir by FTP, SCP, SMB or anything
+//    else, with any names and in any subfolders.  Once a file has stopped changing it is moved into
+//    a study folder <rec_dir>/<PUID>/<SOPInstanceUID>.dcm, grouped by Study Instance UID.
+//Every pass, files in study folders that aren't in the image table yet are read with dcmdata and
+//recorded in the patient, study, study_puid, series, image and receive tables.  fEndReceive then ends
+//the receive once no file has arrived for rec_time_out seconds, as before.
+//---------------------------------------------------------------------------------------------------
+
+//One of this server's active receivers.
+struct RecvConf {
+    std::string strId, strType, strRecDir, strErrorDir, strAET;
+    int intTimeout = 10;
+};
+
+//Values read from one received DICOM file.
+struct DcmInfo {
+    std::string strSIUID, strSERUID, strSOPIUID, strStudyDesc, strAccn, strPName, strMRN, strDOB;
+    std::string strSeriesDesc, strStudyDate, strStudyTime, strModality, strSourceAET, strXfer;
+};
+
+//Log a message only the first time its key is seen (for problems that repeat every pass).
+static void fLogOnce(const std::string& strKey, const std::string& strMessage) {
+    static std::set<std::string> setSeen;
+    if(setSeen.insert(strKey).second) {
+        fWriteLog(strMessage, "/var/log/primal/primal.log");
+    }
+}
+
+//Cut a value to a column's size so strict SQL mode doesn't reject the row.
+static std::string fTrunc(const std::string& strIn, std::size_t intMax) {
+    return strIn.size() > intMax ? strIn.substr(0, intMax) : strIn;
+}
+
+//Quoted, escaped SQL string value, cut to intMax characters.
+static std::string fSqlStr(MYSQL* mconnect, const std::string& strIn, std::size_t intMax) {
+    return "'" + fSqlEscape(mconnect, fTrunc(strIn, intMax)) + "'";
+}
+
+//Run a statement for the indexer; logs and returns false on an SQL error.
+static bool fIndexQuery(MYSQL* mconnect, const std::string& strPUID, const std::string& strQuery) {
+    if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+        fWriteLog(strPUID + " RECV  SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
+        return false;
+    }
+    return true;
+}
+
+//This server's active receivers (the same ones fStartReceivers starts).
+static std::vector<RecvConf> fLoadThisServerReceivers(MYSQL* mconnect) {
+    std::vector<RecvConf> vecRecs;
+    std::string strQuery = "SELECT conf_rec_id, rec_type, rec_dir, error_dir, rec_aet, rec_time_out FROM conf_rec WHERE active = 1 AND conf_name NOT LIKE '!%' AND "
+                         + fThisServerRecCondition(mconnect) + ";";
+    if(!fIndexQuery(mconnect, "", strQuery)) {
+        return vecRecs;
+    }
+    MYSQL_RES* result = mysql_store_result(mconnect);
+    if(result) {
+        MYSQL_ROW row;
+        while((row = mysql_fetch_row(result))) {
+            RecvConf rec;
+            rec.strId = fRowStr(row, 0);
+            rec.strType = fRowStr(row, 1);
+            rec.strRecDir = fRowStr(row, 2);
+            rec.strErrorDir = fRowStr(row, 3);
+            rec.strAET = fRowStr(row, 4);
+            trim(rec.strRecDir);
+            trim(rec.strErrorDir);
+            rec.intTimeout = std::max(1, atoi(fRowStr(row, 5).c_str()));
+            vecRecs.push_back(rec);
+        }
+        mysql_free_result(result);
+    }
+    return vecRecs;
+}
+
+//True for a study folder name: <rec_id>_<YYYYMMDD>_<HHMMSSmmm>.
+static bool fIsPUIDFolderName(const std::string& strName, const std::string& strRecId) {
+    const std::string strPrefix = strRecId + "_";
+    if(strName.size() != strPrefix.size() + 18 || strName.compare(0, strPrefix.size(), strPrefix) != 0) {
+        return false;
+    }
+    for(std::size_t i = strPrefix.size(); i < strName.size(); i++) {
+        bool bSep = (i == strPrefix.size() + 8);
+        if(bSep ? strName[i] != '_' : !std::isdigit(static_cast<unsigned char>(strName[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+//A new PUID, in the same form storescp uses: <rec_id>_<YYYYMMDD>_<HHMMSSmmm>.
+static std::string fNewPUID(const std::string& strRecId) {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    int intMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+    std::tm tmNow;
+    localtime_r(&t, &tmNow);
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%04d%02d%02d_%02d%02d%02d%03d", tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,
+                  tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec, intMs);
+    return strRecId + "_" + buffer;
+}
+
+//Seconds since a file was last modified (a large number if it can't be read).
+static long long fFileAgeSeconds(const fs::path& filePath) {
+    std::error_code ec;
+    auto ft = fs::last_write_time(filePath, ec);
+    if(ec) {
+        return 1LL << 40;
+    }
+    return std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - ft).count();
+}
+
+//Read the values PRIMAL records from a DICOM file, with DCMTK's dcmdata library.  Returns false (with
+//the reason) if it can't be read as DICOM or has no Study or SOP Instance UID.
+static bool fReadDcmInfo(const fs::path& filePath, DcmInfo& info, std::string& strError) {
+    DcmFileFormat fileFormat;
+    if(!fLoadDcmFile(filePath, fileFormat, strError)) {
+        return false;
+    }
+    DcmDataset* pDataset = fileFormat.getDataset();
+    DcmMetaInfo* pMeta = fileFormat.getMetaInfo();
+    auto get = [](DcmItem* pItem, const DcmTagKey& tagKey) {
+        std::string strValue;
+        fGetDcmValue(pItem, tagKey, strValue);
+        trim(strValue);
+        return strValue;
+    };
+    info.strSIUID = get(pDataset, DCM_StudyInstanceUID);
+    info.strSERUID = get(pDataset, DCM_SeriesInstanceUID);
+    info.strSOPIUID = get(pDataset, DCM_SOPInstanceUID);
+    info.strStudyDesc = get(pDataset, DCM_StudyDescription);
+    info.strAccn = get(pDataset, DCM_AccessionNumber);
+    info.strPName = get(pDataset, DCM_PatientName);
+    info.strMRN = get(pDataset, DCM_PatientID);
+    info.strDOB = get(pDataset, DCM_PatientBirthDate);
+    info.strSeriesDesc = get(pDataset, DCM_SeriesDescription);
+    info.strStudyDate = get(pDataset, DCM_StudyDate);
+    info.strStudyTime = get(pDataset, DCM_StudyTime);
+    info.strModality = get(pDataset, DCM_Modality);
+    info.strSourceAET = get(pMeta, DCM_SourceApplicationEntityTitle);   //Sending AE title; storescp writes it into the meta header.
+    info.strXfer = get(pMeta, DCM_TransferSyntaxUID);
+    if(info.strXfer.empty()) {
+        //A bare data set has no meta header: use the transfer syntax it was read in.
+        info.strXfer = DcmXfer(pDataset->getOriginalXfer()).getXferID();
+    }
+    if(info.strSIUID.empty() || info.strSOPIUID.empty()) {
+        strError = "no StudyInstanceUID or SOPInstanceUID";
+        return false;
+    }
+    return true;
+}
+
+//Record one received file.  All of a file's rows are written in one transaction: if anything fails
+//nothing is kept, and the file is tried again on the next pass.  A SOP Instance UID already recorded
+//for this study (a resent image) only updates the image row, so the counts aren't increased twice.
+static bool fRecordImage(MYSQL* mconnect, const RecvConf& rec, const std::string& strPUID, const fs::path& dirPath,
+                         const std::string& strFilename, const DcmInfo& d) {
+    const std::string strServer = fSqlStr(mconnect, fServerName(), 64);
+    const std::string strPUIDSql = fSqlStr(mconnect, strPUID, 32);
+    const std::string strLocation = fSqlStr(mconnect, dirPath.string(), 256);
+    //Organization: the last 3 characters of the accession number.
+    const std::string strOrg = d.strAccn.size() > 3 ? d.strAccn.substr(d.strAccn.size() - 3) : d.strAccn;
+    //Patient name as stored: family^given (the first two components).
+    std::string strFamily = d.strPName, strGiven;
+    std::size_t posCaret = d.strPName.find('^');
+    if(posCaret != std::string::npos) {
+        strFamily = d.strPName.substr(0, posCaret);
+        strGiven = d.strPName.substr(posCaret + 1);
+        strGiven = strGiven.substr(0, strGiven.find('^'));
+    }
+    const std::string strPNameKey = strFamily + "^" + strGiven;
+    //Dates: DICOM YYYYMMDD.  patient.dob is part of the primary key and can't be empty, so an empty or
+    //invalid date of birth is stored as 1900-01-01, a date no living patient has (dob is a DATE column).
+    auto isDate = [](const std::string& s) {
+        return s.size() == 8 && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
+    };
+    const std::string strDOB = isDate(d.strDOB) ? d.strDOB.substr(0, 4) + "-" + d.strDOB.substr(4, 2) + "-" + d.strDOB.substr(6, 2) : "1900-01-01";
+    std::string strStudyDate = "NULL";
+    if(isDate(d.strStudyDate)) {
+        std::string strTime = "00:00:00";
+        if(d.strStudyTime.size() >= 6 && std::all_of(d.strStudyTime.begin(), d.strStudyTime.begin() + 6, [](unsigned char c) { return std::isdigit(c); })) {
+            strTime = d.strStudyTime.substr(0, 2) + ":" + d.strStudyTime.substr(2, 2) + ":" + d.strStudyTime.substr(4, 2);
+        }
+        strStudyDate = "'" + d.strStudyDate.substr(0, 4) + "-" + d.strStudyDate.substr(4, 2) + "-" + d.strStudyDate.substr(6, 2) + " " + strTime + "'";
+    }
+
+    if(!fIndexQuery(mconnect, strPUID, "START TRANSACTION;")) {
+        return false;
+    }
+    auto fail = [&]() {
+        mysql_query(mconnect, "ROLLBACK;");
+        return false;
+    };
+
+    //Image first: a duplicate tells us not to count this file again.
+    if(!fIndexQuery(mconnect, strPUID, "INSERT INTO image SET SOPIUID=" + fSqlStr(mconnect, d.strSOPIUID, 68) + ", SERIUID=" + fSqlStr(mconnect, d.strSERUID, 68)
+                    + ", puid=" + strPUIDSql + ", servername=" + strServer + ", ifilename=" + fSqlStr(mconnect, strFilename, 128) + ", idate=NOW(), ilocation=" + strLocation
+                    + ", TransferSyntaxUID=" + fSqlStr(mconnect, d.strXfer, 64)
+                    + " ON DUPLICATE KEY UPDATE ifilename=VALUES(ifilename), ilocation=VALUES(ilocation), idate=NOW();")) {
+        return fail();
+    }
+    if(mysql_affected_rows(mconnect) != 1) {
+        fWriteLog(strPUID + " RECV  " + strFilename + " repeats SOP Instance UID " + d.strSOPIUID + ", already recorded for this study.", "/var/log/primal/primal.log");
+        return fIndexQuery(mconnect, strPUID, "COMMIT;") || fail();
+    }
+
+    //Patient: an existing row matching name (family^given, as a prefix), date of birth, ID and organization.
+    std::string strLike = strPNameKey;
+    std::string strLikeEsc;
+    for(char c : strLike) {
+        if(c == '\\' || c == '%' || c == '_') {
+            strLikeEsc += '\\';
+        }
+        strLikeEsc += c;
+    }
+    const std::string strPatientMatch = "dob='" + strDOB + "' AND pid=" + fSqlStr(mconnect, d.strMRN, 64) + " AND org=" + fSqlStr(mconnect, strOrg, 5);
+    if(!fIndexQuery(mconnect, strPUID, "SELECT id FROM patient WHERE pname LIKE '" + fSqlEscape(mconnect, fTrunc(strLikeEsc, 193)) + "%' AND " + strPatientMatch + " LIMIT 1;")) {
+        return fail();
+    }
+    std::string strUPID;
+    MYSQL_RES* result = mysql_store_result(mconnect);
+    if(result) {
+        MYSQL_ROW row = mysql_fetch_row(result);
+        if(row) {
+            strUPID = fRowStr(row, 0);
+        }
+        mysql_free_result(result);
+    }
+    if(strUPID.empty()) {
+        if(!fIndexQuery(mconnect, strPUID, "INSERT INTO patient SET pname=" + fSqlStr(mconnect, strPNameKey, 194) + ", org=" + fSqlStr(mconnect, strOrg, 5)
+                        + ", pid=" + fSqlStr(mconnect, d.strMRN, 64) + ", dob='" + strDOB + "' ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id);")) {
+            return fail();
+        }
+        strUPID = std::to_string(mysql_insert_id(mconnect));
+    }
+
+    //Study (one row per organization and Study Instance UID), and its link to this PUID.
+    if(!fIndexQuery(mconnect, strPUID, "INSERT INTO study SET SIUID=" + fSqlStr(mconnect, d.strSIUID, 68) + ", upid=" + strUPID + ", ServerName=" + strServer
+                    + ", StudyDesc=" + fSqlStr(mconnect, d.strStudyDesc, 256) + ", StudyNumImg=1, AccessionNum=" + fSqlStr(mconnect, d.strAccn, 32)
+                    + ", StudyDate=" + strStudyDate + ", StudyModType=" + fSqlStr(mconnect, d.strModality, 16) + ", org=" + fSqlStr(mconnect, strOrg, 16)
+                    + " ON DUPLICATE KEY UPDATE StudyNumImg=StudyNumImg+1, ID=LAST_INSERT_ID(ID), upid=VALUES(upid), StudyDesc=VALUES(StudyDesc), AccessionNum=VALUES(AccessionNum), StudyDate=VALUES(StudyDate), StudyModType=VALUES(StudyModType);")) {
+        return fail();
+    }
+    const std::string strStudyID = std::to_string(mysql_insert_id(mconnect));
+    if(!fIndexQuery(mconnect, strPUID, "INSERT IGNORE INTO study_puid SET studyID=" + strStudyID + ", puid=" + strPUIDSql + ";")) {
+        return fail();
+    }
+
+    //Series.
+    if(!fIndexQuery(mconnect, strPUID, "INSERT INTO series SET SIUID=" + fSqlStr(mconnect, d.strSIUID, 68) + ", SERIUID=" + fSqlStr(mconnect, d.strSERUID, 68)
+                    + ", puid=" + strPUIDSql + ", SeriesDesc=" + fSqlStr(mconnect, d.strSeriesDesc, 256) + ", Modality=" + fSqlStr(mconnect, d.strModality, 16)
+                    + ", SeriesNumImg=1 ON DUPLICATE KEY UPDATE SeriesNumImg=SeriesNumImg+1, SIUID=VALUES(SIUID), SeriesDesc=VALUES(SeriesDesc), Modality=VALUES(Modality);")) {
+        return fail();
+    }
+
+    //Receive: created by the study's first file, counted up by the rest.  fEndReceive ends it.
+    if(!fIndexQuery(mconnect, strPUID, "INSERT INTO receive SET puid=" + strPUIDSql + ", fullpath=" + strLocation + ", servername=" + strServer
+                    + ", SIUID=" + fSqlStr(mconnect, d.strSIUID, 68) + ", upid=" + strUPID + ", studyID=" + strStudyID + ", rec_id=" + fSqlStr(mconnect, rec.strId, 20)
+                    + ", tstartrec=NOW(), senderAET=" + fSqlStr(mconnect, d.strSourceAET, 128) + ", callingAET=" + fSqlStr(mconnect, rec.strAET, 32)
+                    + ", rec_images=1 ON DUPLICATE KEY UPDATE rec_images=rec_images+1, studyID=VALUES(studyID), upid=VALUES(upid), SIUID=VALUES(SIUID);")) {
+        return fail();
+    }
+    return fIndexQuery(mconnect, strPUID, "COMMIT;") || fail();
+}
+
+//Record the files in one study folder that aren't recorded yet.  Files modified in the last 2
+//seconds may still be being written and are left for the next pass.
+static void fIndexStudyFolder(MYSQL* mconnect, const RecvConf& rec, const fs::path& dirPath) {
+    const std::string strPUID = dirPath.filename().string();
+    std::vector<fs::path> vecFiles = fListDcmFiles(dirPath);
+    if(vecFiles.empty()) {
+        return;
+    }
+    std::set<std::string> setRecorded;
+    if(!fIndexQuery(mconnect, strPUID, "SELECT ifilename FROM image WHERE puid=" + fSqlStr(mconnect, strPUID, 32) + " AND servername=" + fSqlStr(mconnect, fServerName(), 64) + ";")) {
+        return;
+    }
+    MYSQL_RES* result = mysql_store_result(mconnect);
+    if(result) {
+        MYSQL_ROW row;
+        while((row = mysql_fetch_row(result))) {
+            setRecorded.insert(fRowStr(row, 0));
+        }
+        mysql_free_result(result);
+    }
+    int intRecorded = 0;
+    for(const fs::path& filePath : vecFiles) {
+        const std::string strFilename = filePath.filename().string();
+        if(setRecorded.count(strFilename) || fFileAgeSeconds(filePath) < 2) {
+            continue;
+        }
+        DcmInfo info;
+        std::string strError;
+        if(!fReadDcmInfo(filePath, info, strError)) {
+            fLogOnce("read:" + filePath.string(), strPUID + " RECV  Cannot read " + filePath.string() + ": " + strError + "  It is not recorded (will keep trying until the study ends).");
+            continue;
+        }
+        if(fRecordImage(mconnect, rec, strPUID, dirPath, strFilename, info)) {
+            intRecorded++;
+        }
+    }
+    if(intRecorded > 0) {
+        fWriteLog(strPUID + " RECV  Recorded " + std::to_string(intRecorded) + " new file(s) in " + dirPath.string() + ".", "/var/log/primal/primal.log");
+    }
+}
+
+//Names of files that are still being copied (partial uploads) or hidden.
+static bool fIsTempFileName(const std::string& strName) {
+    if(strName.empty() || strName[0] == '.' || strName.rfind("~$", 0) == 0 || strName.back() == '~') {
+        return true;
+    }
+    std::string strLower = strName;
+    std::transform(strLower.begin(), strLower.end(), strLower.begin(), [](unsigned char c) { return std::tolower(c); });
+    for(const char* strSuffix : { ".part", ".partial", ".tmp", ".temp", ".filepart", ".crdownload", ".lock" }) {
+        std::string s(strSuffix);
+        if(strLower.size() > s.size() && strLower.compare(strLower.size() - s.size(), s.size(), s) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+//Move one file; across filesystems (EXDEV, e.g. an SMB or NFS mount) copy it and remove the original.
+static bool fMoveFile(const fs::path& fromPath, const fs::path& toPath, std::string& strError) {
+    std::error_code ec;
+    fs::rename(fromPath, toPath, ec);
+    if(!ec) {
+        return true;
+    }
+    if(ec != std::errc::cross_device_link) {
+        strError = ec.message();
+        return false;
+    }
+    fs::copy_file(fromPath, toPath, fs::copy_options::none, ec);
+    if(ec) {
+        strError = "copy across filesystems failed: " + ec.message();
+        fs::remove(toPath, ec);
+        return false;
+    }
+    fs::remove(fromPath, ec);
+    return true;
+}
+
+//A target path in dirPath that doesn't exist yet: strName, or strName with _1, _2 ... before the extension.
+static fs::path fUniquePath(const fs::path& dirPath, const std::string& strName) {
+    fs::path target = dirPath / strName;
+    std::string strStem = fs::path(strName).stem().string(), strExt = fs::path(strName).extension().string();
+    for(int i = 1; fs::exists(target); i++) {
+        target = dirPath / (strStem + "_" + std::to_string(i) + strExt);
+    }
+    return target;
+}
+
+//Kind of archive a dropped file is, from its name: "zip", "tar" (also compressed .tar.gz/.tgz/.tar.bz2/
+//.tar.xz), "gz" (a single gzipped file), or "" if it isn't one.
+static std::string fArchiveKind(const fs::path& filePath) {
+    std::string strName = filePath.filename().string();
+    std::transform(strName.begin(), strName.end(), strName.begin(), [](unsigned char c) { return std::tolower(c); });
+    auto endsWith = [&](const char* s) {
+        std::string strSuffix(s);
+        return strName.size() > strSuffix.size() && strName.compare(strName.size() - strSuffix.size(), strSuffix.size(), strSuffix) == 0;
+    };
+    if(endsWith(".zip")) {
+        return "zip";
+    }
+    for(const char* s : { ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz" }) {
+        if(endsWith(s)) {
+            return "tar";
+        }
+    }
+    if(endsWith(".gz")) {
+        return "gz";
+    }
+    return "";
+}
+
+//Move a dropped file that can't be used into <error_dir>/<rec_id>_unreadable/, logging why.
+static void fMoveToErrorDir(const RecvConf& rec, const fs::path& filePath, const std::string& strReason) {
+    if(rec.strErrorDir.empty()) {
+        fLogOnce("unreadable:" + filePath.string(), rec.strId + " RECV  " + filePath.string() + ": " + strReason + ".  Receiver " + rec.strId + " has no error_dir; leaving it.");
+        return;
+    }
+    std::error_code ec;
+    fs::path errDir = fs::path(rec.strErrorDir) / (rec.strId + "_unreadable");
+    fs::create_directories(errDir, ec);
+    fs::path target = fUniquePath(errDir, filePath.filename().string());
+    std::string strMoveError;
+    if(fMoveFile(filePath, target, strMoveError)) {
+        fWriteLog(rec.strId + " RECV  " + filePath.string() + ": " + strReason + "; moved to " + target.string() + ".", "/var/log/primal/primal.log");
+    } else {
+        fLogOnce("unreadable:" + filePath.string(), rec.strId + " RECV  Cannot move " + filePath.string() + " to " + target.string() + ": " + strMoveError);
+    }
+}
+
+//Unpack a dropped archive into a new folder beside it, "<archive name>.unpacked", and remove the archive.
+//Its contents are then picked up like any dropped files (so an archive of reports dropped with a
+//study's images still goes with them).  The unpacking tools run without a shell.  Symlinks and
+//special files that come out of an archive are deleted, so an archive can't point prim_server at
+//other files on the server.  An archive that can't be unpacked goes to the error folder.
+static void fUnpackArchive(const RecvConf& rec, const fs::path& archivePath) {
+    const std::string strKind = fArchiveKind(archivePath);
+    std::error_code ec;
+    fs::path destDir = archivePath.parent_path() / (archivePath.filename().string() + ".unpacked");
+    for(int i = 1; fs::exists(destDir); i++) {
+        destDir = archivePath.parent_path() / (archivePath.filename().string() + ".unpacked_" + std::to_string(i));
+    }
+    fs::create_directories(destDir, ec);
+    if(ec) {
+        fLogOnce("unpack:" + archivePath.string(), rec.strId + " RECV  Cannot create " + destDir.string() + ": " + ec.message());
+        return;
+    }
+    std::string strOutput;
+    int intExit = -1;
+    if(strKind == "zip") {
+        intExit = fRunCommand({ "/usr/bin/unzip", "-q", "-n", archivePath.string(), "-d", destDir.string() }, strOutput);
+    } else if(strKind == "tar") {
+        intExit = fRunCommand({ "/usr/bin/tar", "-xf", archivePath.string(), "-C", destDir.string(), "--no-same-owner", "--no-same-permissions" }, strOutput);
+    } else if(strKind == "gz") {
+        fs::path copyPath = destDir / archivePath.filename();
+        fs::copy_file(archivePath, copyPath, ec);
+        intExit = ec ? -1 : fRunCommand({ "/usr/bin/gzip", "-d", copyPath.string() }, strOutput);
+        if(ec) {
+            strOutput = ec.message();
+        }
+    }
+    if(intExit != 0) {
+        fs::remove_all(destDir, ec);
+        fMoveToErrorDir(rec, archivePath, "cannot unpack " + strKind + " archive (exit " + std::to_string(intExit) + "): " + fFirstLine(strOutput));
+        return;
+    }
+    //Keep only plain files and folders from the archive.
+    int intRemoved = 0, intFiles = 0;
+    std::vector<fs::path> vecRemove;
+    for(auto it = fs::recursive_directory_iterator(destDir, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if(it->is_symlink() || (!it->is_regular_file() && !it->is_directory())) {
+            vecRemove.push_back(it->path());
+            if(it->is_directory()) {
+                it.disable_recursion_pending();
+            }
+        } else if(it->is_regular_file()) {
+            intFiles++;
+        }
+    }
+    for(const fs::path& p : vecRemove) {
+        fs::remove(p, ec);
+        intRemoved++;
+    }
+    fs::remove(archivePath, ec);
+    fWriteLog(rec.strId + " RECV  Unpacked " + archivePath.string() + " (" + std::to_string(intFiles) + " file(s)) into " + destDir.string() + "."
+              + (intRemoved ? "  Removed " + std::to_string(intRemoved) + " link(s) or special file(s) from it." : ""), "/var/log/primal/primal.log");
+}
+
+//Directory receivers: remove subfolders of rec_dir that are empty and haven't changed for lngSettle
+//seconds (a sender may create a folder before copying into it).  Kept: rec_dir itself, study folders,
+//the error folder, symlinks, and folders on another filesystem (mount points).  A folder that must
+//stay, such as a fixed upload folder, can hold a hidden file (e.g. .keep), which the intake ignores.
+//A parent left empty goes on a later pass, once it too has been unchanged that long.
+static void fRemoveEmptyDropFolders(const RecvConf& rec, long long lngSettle) {
+    const fs::path recDir(rec.strRecDir);
+    struct stat stRecDir;
+    if(stat(recDir.c_str(), &stRecDir) != 0) {
+        return;
+    }
+    std::vector<fs::path> vecDirs;
+    std::error_code ec;
+    for(auto it = fs::recursive_directory_iterator(recDir, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const fs::path& p = it->path();
+        if(it->is_symlink() || !it->is_directory()) {
+            continue;
+        }
+        struct stat stDir;
+        if((it.depth() == 0 && fIsPUIDFolderName(p.filename().string(), rec.strId))
+           || (!rec.strErrorDir.empty() && p.string().rfind(rec.strErrorDir, 0) == 0)
+           || lstat(p.c_str(), &stDir) != 0 || stDir.st_dev != stRecDir.st_dev) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        vecDirs.push_back(p);
+    }
+    //Deepest first, so a folder's empty subfolders are checked before it.
+    std::sort(vecDirs.begin(), vecDirs.end(), [](const fs::path& a, const fs::path& b) { return a.string().size() > b.string().size(); });
+    std::vector<std::string> vecRemoved;
+    for(const fs::path& dirPath : vecDirs) {
+        if(fs::is_empty(dirPath, ec) && !ec && fFileAgeSeconds(dirPath) >= lngSettle && fs::remove(dirPath, ec) && !ec) {
+            vecRemoved.push_back(dirPath.lexically_relative(recDir).string());
+        }
+    }
+    if(!vecRemoved.empty()) {
+        std::string strList;
+        for(const std::string& strDir : vecRemoved) {
+            strList += (strList.empty() ? "" : ", ") + strDir;
+        }
+        fWriteLog(rec.strId + " RECV  Removed " + std::to_string(vecRemoved.size()) + " empty folder(s) from " + recDir.string() + ": " + strList + ".", "/var/log/primal/primal.log");
+    }
+}
+
+//Directory receivers: move files that have finished arriving in rec_dir (or any subfolder of it) into
+//study folders.  A file is finished when it hasn't changed for rec_time_out seconds (at least 5).
+//  - DICOM files are grouped by Study Instance UID: into the folder of that study's receive if it is
+//    still open, otherwise into a new <PUID> folder, and named <SOPInstanceUID>.dcm.
+//  - Other files (a readme, a PDF report...) travel with the DICOM files they were dropped with: they
+//    go into the study folder of the DICOM files in the same folder, or else in a folder below it
+//    (unpacked archives), or else in the nearest parent folder below rec_dir (files in a subfolder
+//    never join unrelated drops in rec_dir itself).  If that held more than one study, each gets a copy.  They keep
+//    their names; one ending in .dcm gets .notdicom added, since every .dcm file is treated as an image.
+//    While anything in their folder is still arriving they wait.  A file with no DICOM files to go
+//    with goes to <error_dir>/<rec_id>_unreadable/.
+//  - Archives (.zip, .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz, .gz) are unpacked first (fUnpackArchive).
+//  - Symlinks are ignored.
+//Moved files have their time set to now, so fEndReceive waits rec_time_out from the last file added.
+static void fIntakeDropFiles(MYSQL* mconnect, const RecvConf& rec) {
+    const long long lngSettle = std::max(rec.intTimeout, 5);
+    const fs::path recDir(rec.strRecDir);
+    const std::string strErrorDir = rec.strErrorDir;
+    std::error_code ec;
+
+    //Which study folders each drop folder's DICOM files went into ("<rec_id>|<folder>" -> PUIDs), kept
+    //across passes so a non-DICOM file arriving after its images can still join them.  Studies whose
+    //folder has left rec_dir (the receive ended) are dropped.
+    static std::map<std::string, std::set<std::string>> mapDirStudies;
+    for(auto it = mapDirStudies.begin(); it != mapDirStudies.end(); ) {
+        if(it->first.rfind(rec.strId + "|", 0) == 0) {
+            for(auto itPUID = it->second.begin(); itPUID != it->second.end(); ) {
+                itPUID = fs::is_directory(recDir / *itPUID) ? std::next(itPUID) : it->second.erase(itPUID);
+            }
+        }
+        it = it->second.empty() ? mapDirStudies.erase(it) : std::next(it);
+    }
+    auto dirKey = [&](const fs::path& dirPath) { return rec.strId + "|" + dirPath.string(); };
+
+    //Collect finished files, skipping the study folders themselves.  Folders with a file still arriving
+    //(and their parent folders) are "busy": their non-DICOM files wait.
+    std::vector<fs::path> vecReady;
+    std::set<std::string> setBusyDirs;
+    for(auto it = fs::recursive_directory_iterator(recDir, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const fs::path& p = it->path();
+        if(it.depth() == 0 && it->is_directory() && fIsPUIDFolderName(p.filename().string(), rec.strId)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if(!strErrorDir.empty() && p.string().rfind(strErrorDir, 0) == 0) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if(it->is_symlink() || !it->is_regular_file()) {
+            continue;   //Links are never followed or moved.
+        }
+        if(fIsTempFileName(p.filename().string()) || fFileAgeSeconds(p) < lngSettle) {
+            for(fs::path d = p.parent_path(); ; d = d.parent_path()) {
+                setBusyDirs.insert(d.string());
+                if(d == recDir || !d.has_parent_path() || d == d.parent_path() || d.string().size() < recDir.string().size()) {
+                    break;
+                }
+            }
+        } else {
+            vecReady.push_back(p);
+        }
+    }
+    if(ec) {
+        fLogOnce("scan:" + recDir.string(), rec.strId + " RECV  Cannot scan " + recDir.string() + ": " + ec.message());
+    }
+    std::sort(vecReady.begin(), vecReady.end());
+
+    //Unpack archives first; their contents are picked up on the next pass.
+    std::vector<fs::path> vecNotArchives;
+    for(const fs::path& filePath : vecReady) {
+        if(fArchiveKind(filePath).empty()) {
+            vecNotArchives.push_back(filePath);
+        } else {
+            fUnpackArchive(rec, filePath);
+            //Its contents arrive next pass: until then the files beside it (a package.conf, say) wait.
+            setBusyDirs.insert(filePath.parent_path().string());
+        }
+    }
+    vecReady.swap(vecNotArchives);
+
+    //Sort the finished files into DICOM and other files.
+    std::vector<std::pair<fs::path, DcmInfo>> vecDicom;
+    std::vector<std::pair<fs::path, std::string>> vecOther;    //File, and why it isn't DICOM.
+    for(const fs::path& filePath : vecReady) {
+        DcmInfo info;
+        std::string strError;
+        if(fReadDcmInfo(filePath, info, strError)) {
+            vecDicom.emplace_back(filePath, info);
+        } else {
+            vecOther.emplace_back(filePath, strError);
+        }
+    }
+
+    //DICOM files first.
+    std::map<std::string, std::string> mapStudyPUID;   //Study Instance UID -> PUID, for this pass.
+    std::map<std::string, int> mapAdded;               //PUID -> files added this pass.
+    for(const auto& dicom : vecDicom) {
+        const fs::path& filePath = dicom.first;
+        const DcmInfo& info = dicom.second;
+
+        //The study's folder: from this pass, else its open receive, else a new one.
+        std::string strPUID;
+        auto itStudy = mapStudyPUID.find(info.strSIUID);
+        if(itStudy != mapStudyPUID.end()) {
+            strPUID = itStudy->second;
+        } else {
+            if(fIndexQuery(mconnect, "", "SELECT puid FROM receive WHERE rec_id=" + fSqlStr(mconnect, rec.strId, 20) + " AND servername=" + fSqlStr(mconnect, fServerName(), 64)
+                           + " AND SIUID=" + fSqlStr(mconnect, info.strSIUID, 68) + " AND complete=0 ORDER BY tstartrec DESC LIMIT 1;")) {
+                MYSQL_RES* result = mysql_store_result(mconnect);
+                if(result) {
+                    MYSQL_ROW row = mysql_fetch_row(result);
+                    if(row && fs::is_directory(recDir / fRowStr(row, 0))) {
+                        strPUID = fRowStr(row, 0);
+                    }
+                    mysql_free_result(result);
+                }
+            }
+            if(strPUID.empty()) {
+                do {
+                    strPUID = fNewPUID(rec.strId);
+                    if(fs::exists(recDir / strPUID)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                } while(fs::exists(recDir / strPUID));
+                fs::create_directories(recDir / strPUID, ec);
+                if(ec) {
+                    fWriteLog(strPUID + " RECV  Cannot create " + (recDir / strPUID).string() + ": " + ec.message(), "/var/log/primal/primal.log");
+                    continue;
+                }
+                fWriteLog(strPUID + " RECV  New study " + info.strSIUID + " from files in " + recDir.string() + ".", "/var/log/primal/primal.log");
+            }
+            mapStudyPUID[info.strSIUID] = strPUID;
+        }
+
+        //<SOPInstanceUID>.dcm (UIDs are digits and dots; anything else becomes _).
+        std::string strName = info.strSOPIUID;
+        for(char& c : strName) {
+            if(!std::isalnum(static_cast<unsigned char>(c)) && c != '.') {
+                c = '_';
+            }
+        }
+        fs::path target = fUniquePath(recDir / strPUID, strName + ".dcm");
+        std::string strMoveError;
+        if(!fMoveFile(filePath, target, strMoveError)) {
+            fLogOnce("move:" + filePath.string(), strPUID + " RECV  Cannot move " + filePath.string() + " to " + target.string() + ": " + strMoveError);
+            continue;
+        }
+        fs::last_write_time(target, fs::file_time_type::clock::now(), ec);
+        mapDirStudies[dirKey(filePath.parent_path())].insert(strPUID);
+        mapAdded[strPUID]++;
+    }
+
+    //Then the other files: with the DICOM files of their folder, or the nearest parent folder that had some.
+    for(const auto& other : vecOther) {
+        const fs::path& filePath = other.first;
+        //Its studies: those of the DICOM files in its own folder.  Otherwise, once its folder has
+        //settled: those in folders below it (e.g. a package.conf beside the _DICOM.tar.gz whose images
+        //were unpacked into a subfolder), else in the nearest folder above it.  The search never goes
+        //up to rec_dir itself, which unrelated drops share; files directly in rec_dir only go with
+        //DICOM files directly in rec_dir.
+        std::set<std::string> setPUIDs;
+        const fs::path ownDir = filePath.parent_path();
+        auto itOwn = mapDirStudies.find(dirKey(ownDir));
+        if(itOwn != mapDirStudies.end()) {
+            setPUIDs = itOwn->second;
+        }
+        if(setPUIDs.empty() && setBusyDirs.count(ownDir.string())) {
+            continue;   //Its folder is still arriving (or an archive in it is being unpacked); wait.
+        }
+        if(setPUIDs.empty() && ownDir != recDir) {
+            const std::string strPrefix = dirKey(ownDir) + "/";
+            for(auto itDir = mapDirStudies.lower_bound(strPrefix); itDir != mapDirStudies.end() && itDir->first.compare(0, strPrefix.size(), strPrefix) == 0; ++itDir) {
+                setPUIDs.insert(itDir->second.begin(), itDir->second.end());
+            }
+        }
+        for(fs::path d = ownDir.parent_path(); setPUIDs.empty() && ownDir != recDir && d != recDir && d.string().size() > recDir.string().size(); d = d.parent_path()) {
+            auto itDir = mapDirStudies.find(dirKey(d));
+            if(itDir != mapDirStudies.end()) {
+                setPUIDs = itDir->second;
+            }
+            if(!d.has_parent_path() || d == d.parent_path()) {
+                break;
+            }
+        }
+        if(setPUIDs.empty()) {
+            if(strErrorDir.empty()) {
+                fLogOnce("unreadable:" + filePath.string(), rec.strId + " RECV  " + filePath.string() + " is not a DICOM file (" + other.second + "), no DICOM files came with it, and receiver " + rec.strId + " has no error_dir; leaving it.");
+                continue;
+            }
+            fs::path errDir = fs::path(strErrorDir) / (rec.strId + "_unreadable");
+            fs::create_directories(errDir, ec);
+            fs::path target = fUniquePath(errDir, filePath.filename().string());
+            std::string strMoveError;
+            if(fMoveFile(filePath, target, strMoveError)) {
+                fWriteLog(rec.strId + " RECV  " + filePath.string() + " is not a DICOM file (" + other.second + ") and no DICOM files came with it; moved to " + target.string() + ".", "/var/log/primal/primal.log");
+            } else {
+                fLogOnce("unreadable:" + filePath.string(), rec.strId + " RECV  Cannot move " + filePath.string() + " to " + target.string() + ": " + strMoveError);
+            }
+            continue;
+        }
+
+        //Keep its name, except that a .dcm name would be taken for an image.
+        std::string strName = filePath.filename().string();
+        std::string strExt = filePath.extension().string();
+        std::transform(strExt.begin(), strExt.end(), strExt.begin(), [](unsigned char c) { return std::tolower(c); });
+        if(strExt == ".dcm") {
+            strName += ".notdicom";
+        }
+        //Copy it into every study but the first, then move it into the first.
+        bool bOK = true;
+        std::vector<std::string> vecPUIDs(setPUIDs.begin(), setPUIDs.end());
+        for(std::size_t i = 1; i < vecPUIDs.size(); i++) {
+            fs::path target = fUniquePath(recDir / vecPUIDs[i], strName);
+            fs::copy_file(filePath, target, fs::copy_options::none, ec);
+            if(ec) {
+                fLogOnce("copy:" + filePath.string() + vecPUIDs[i], vecPUIDs[i] + " RECV  Cannot copy " + filePath.string() + " to " + target.string() + ": " + ec.message());
+                bOK = false;
+                continue;
+            }
+            fs::last_write_time(target, fs::file_time_type::clock::now(), ec);
+            mapAdded[vecPUIDs[i]]++;
+        }
+        fs::path target = fUniquePath(recDir / vecPUIDs[0], strName);
+        std::string strMoveError;
+        if(!bOK || !fMoveFile(filePath, target, strMoveError)) {
+            if(bOK) {
+                fLogOnce("move:" + filePath.string(), vecPUIDs[0] + " RECV  Cannot move " + filePath.string() + " to " + target.string() + ": " + strMoveError);
+            }
+            continue;
+        }
+        fs::last_write_time(target, fs::file_time_type::clock::now(), ec);
+        mapAdded[vecPUIDs[0]]++;
+        std::string strStudies;
+        for(const std::string& strPUID : vecPUIDs) {
+            strStudies += (strStudies.empty() ? "" : ", ") + strPUID;
+        }
+        fWriteLog(vecPUIDs[0] + " RECV  Non-DICOM file " + filePath.string() + " kept with study " + strStudies + " as " + strName + ".", "/var/log/primal/primal.log");
+    }
+
+    for(const auto& added : mapAdded) {
+        fWriteLog(added.first + " RECV  Moved " + std::to_string(added.second) + " file(s) from " + recDir.string() + " into " + (recDir / added.first).string() + ".", "/var/log/primal/primal.log");
+    }
+
+    fRemoveEmptyDropFolders(rec, lngSettle);
+}
+
+//Set or create top-level tags in one DICOM file, then save it (to a temporary file first, swapped in
+//only once written, so a failure never leaves a half-written image).  Private tags (odd group,
+//element gggg,bbxx with bb >= 0x10) get their private creator (gggg,00bb) added if the file has none:
+//mapCreators gives the creator for a block if package.conf set one, otherwise "PRIMAL" is used.
+//Private values are stored as LO, since the dictionary doesn't know them.  Returns false (with the
+//reason) if the file can't be read, a value can't be set, or it can't be saved.
+static bool fSetDicomTags(const fs::path& filePath, const std::vector<std::pair<DcmTagKey, std::string>>& vecTags,
+                          const std::map<DcmTagKey, std::string>& mapCreators, std::string& strError) {
+    DcmFileFormat fileFormat;
+    if(!fLoadDcmFile(filePath, fileFormat, strError)) {
+        return false;
+    }
+    DcmDataset* pDataset = fileFormat.getDataset();
+    //Everything must be in memory: the file is about to be replaced.
+    OFCondition cond = pDataset->loadAllDataIntoMemory();
+    if(cond.bad()) {
+        strError = std::string("cannot read the whole file: ") + cond.text();
+        return false;
+    }
+    for(const auto& tagValue : vecTags) {
+        const DcmTagKey& key = tagValue.first;
+        DcmTag tag(key);
+        if(key.isPrivate() && key.getElement() >= 0x1000) {
+            DcmTagKey creatorKey(key.getGroup(), key.getElement() >> 8);
+            if(!pDataset->tagExists(creatorKey)) {
+                auto itCreator = mapCreators.find(creatorKey);
+                const std::string strCreator = itCreator != mapCreators.end() ? itCreator->second : "PRIMAL";
+                DcmTag creatorTag(creatorKey, EVR_LO);
+                cond = pDataset->putAndInsertString(creatorTag, strCreator.c_str(), OFTrue);
+                if(cond.bad()) {
+                    strError = "cannot add private creator " + std::string(creatorKey.toString().c_str()) + ": " + cond.text();
+                    return false;
+                }
+            }
+            tag.setVR(EVR_LO);
+        } else if(tag.getEVR() == EVR_UNKNOWN || tag.getEVR() == EVR_UN) {
+            tag.setVR(EVR_LO);
+        }
+        cond = pDataset->putAndInsertString(tag, tagValue.second.c_str(), OFTrue);
+        if(cond.bad()) {
+            strError = "cannot set " + std::string(key.toString().c_str()) + " to '" + tagValue.second + "': " + cond.text();
+            return false;
+        }
+    }
+    const fs::path tmpPath = filePath.string() + ".primaltmp";
+    cond = fileFormat.saveFile(OFFilename(tmpPath.c_str()), EXS_Unknown);
+    std::error_code ec;
+    if(cond.bad()) {
+        fs::remove(tmpPath, ec);
+        strError = std::string("cannot save: ") + cond.text();
+        return false;
+    }
+    fs::rename(tmpPath, filePath, ec);
+    if(ec) {
+        fs::remove(tmpPath, ec);
+        strError = "cannot replace the file: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+//Record a study's images again from its files, after package.conf tags changed them, so the database
+//matches the images.  This receive's image, series and study_puid rows are removed, its images are
+//taken off the study's image count (a study row no other receive links to is removed), rec_images is
+//reset, and then every image is recorded again by fRecordImage.  Patient rows are shared and kept;
+//the study and receive point at whichever patient the updated images match.  Returns false if the
+//rows couldn't be removed or an image couldn't be recorded (logged).
+static bool fReRecordStudy(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath) {
+    const std::string strPUIDSql = fSqlStr(mconnect, strPUID, 32);
+    const std::string strServer = fSqlStr(mconnect, fServerName(), 64);
+    auto queryRows = [&](const std::string& strQuery, std::vector<std::vector<std::string>>& vecRows) {
+        vecRows.clear();
+        if(!fIndexQuery(mconnect, strPUID, strQuery)) {
+            return false;
+        }
+        MYSQL_RES* result = mysql_store_result(mconnect);
+        if(result) {
+            MYSQL_ROW row;
+            unsigned int intFields = mysql_num_fields(result);
+            while((row = mysql_fetch_row(result))) {
+                std::vector<std::string> vecRow;
+                for(unsigned int i = 0; i < intFields; i++) {
+                    vecRow.push_back(fRowStr(row, i));
+                }
+                vecRows.push_back(vecRow);
+            }
+            mysql_free_result(result);
+        }
+        return true;
+    };
+
+    //The receiver and AE title fRecordImage needs, from the receive row.
+    std::vector<std::vector<std::string>> vecRows;
+    if(!queryRows("SELECT rec_id, callingAET FROM receive WHERE puid=" + strPUIDSql + " AND servername=" + strServer + " LIMIT 1;", vecRows) || vecRows.empty()) {
+        fWriteLog(strPUID + " RECV  Cannot re-record the study: no receive row.", "/var/log/primal/primal.log");
+        return false;
+    }
+    RecvConf rec;
+    rec.strId = vecRows[0][0];
+    rec.strAET = vecRows[0][1];
+    if(!queryRows("SELECT COUNT(*) FROM image WHERE puid=" + strPUIDSql + " AND servername=" + strServer + ";", vecRows) || vecRows.empty()) {
+        return false;
+    }
+    const std::string strImages = vecRows[0][0];
+    std::vector<std::vector<std::string>> vecStudies;
+    if(!queryRows("SELECT studyID FROM study_puid WHERE puid=" + strPUIDSql + ";", vecStudies)) {
+        return false;
+    }
+
+    //Remove this receive's rows, all or nothing.
+    if(!fIndexQuery(mconnect, strPUID, "START TRANSACTION;")) {
+        return false;
+    }
+    bool bOK = true;
+    for(const auto& study : vecStudies) {
+        bOK = bOK && fIndexQuery(mconnect, strPUID, "UPDATE study SET StudyNumImg=GREATEST(StudyNumImg-" + strImages + ", 0) WHERE ID=" + study[0] + ";");
+    }
+    bOK = bOK && fIndexQuery(mconnect, strPUID, "DELETE FROM study_puid WHERE puid=" + strPUIDSql + ";");
+    for(const auto& study : vecStudies) {
+        bOK = bOK && fIndexQuery(mconnect, strPUID, "DELETE FROM study WHERE ID=" + study[0] + " AND NOT EXISTS (SELECT 1 FROM study_puid WHERE studyID=" + study[0] + ");");
+    }
+    bOK = bOK && fIndexQuery(mconnect, strPUID, "DELETE FROM series WHERE puid=" + strPUIDSql + ";");
+    bOK = bOK && fIndexQuery(mconnect, strPUID, "DELETE FROM image WHERE puid=" + strPUIDSql + " AND servername=" + strServer + ";");
+    bOK = bOK && fIndexQuery(mconnect, strPUID, "UPDATE receive SET rec_images=0 WHERE puid=" + strPUIDSql + " AND servername=" + strServer + ";");
+    if(!bOK || !fIndexQuery(mconnect, strPUID, "COMMIT;")) {
+        mysql_query(mconnect, "ROLLBACK;");
+        fWriteLog(strPUID + " RECV  Cannot re-record the study: its old rows couldn't be removed; the database still has the values from before package.conf.", "/var/log/primal/primal.log");
+        return false;
+    }
+
+    //Record every image again from the updated files.
+    int intRecorded = 0, intFailed = 0;
+    for(const fs::path& filePath : fListDcmFiles(dirPath)) {
+        DcmInfo info;
+        std::string strError;
+        if(fReadDcmInfo(filePath, info, strError) && fRecordImage(mconnect, rec, strPUID, dirPath, filePath.filename().string(), info)) {
+            intRecorded++;
+        } else {
+            intFailed++;
+            fWriteLog(strPUID + " RECV  Cannot re-record " + filePath.filename().string() + (strError.empty() ? "" : ": " + strError), "/var/log/primal/primal.log");
+        }
+    }
+    fWriteLog(strPUID + " RECV  Re-recorded " + std::to_string(intRecorded) + " image(s) after package.conf changed them" + (intFailed ? "; " + std::to_string(intFailed) + " failed" : "") + ".", "/var/log/primal/primal.log");
+    return intFailed == 0;
+}
+
+//Record the DICOM files in a study folder that aren't in the image table yet, e.g. a key image a script
+//rule added during processing.  They are recorded like received images (fRecordImage), counted on the
+//study's receive.  Files that aren't DICOM are left unrecorded, as they are when received.
+static void fRecordNewFiles(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath) {
+    const std::string strPUIDSql = fSqlStr(mconnect, strPUID, 32);
+    const std::string strServer = fSqlStr(mconnect, fServerName(), 64);
+    RecvConf rec;
+    if(!fIndexQuery(mconnect, strPUID, "SELECT rec_id, callingAET FROM receive WHERE puid=" + strPUIDSql + " AND servername=" + strServer + " LIMIT 1;")) {
+        return;
+    }
+    MYSQL_RES* result = mysql_store_result(mconnect);
+    MYSQL_ROW row = result ? mysql_fetch_row(result) : nullptr;
+    if(row) {
+        rec.strId = fRowStr(row, 0);
+        rec.strAET = fRowStr(row, 1);
+    }
+    if(result) {
+        mysql_free_result(result);
+    }
+    if(rec.strId.empty()) {
+        fWriteLog(strPUID + " PROC Cannot record files added by a script: the study has no receive row.", "/var/log/primal/primal.log");
+        return;
+    }
+    std::set<std::string> setRecorded;
+    if(!fIndexQuery(mconnect, strPUID, "SELECT ifilename FROM image WHERE puid=" + strPUIDSql + " AND servername=" + strServer + ";")) {
+        return;
+    }
+    result = mysql_store_result(mconnect);
+    if(result) {
+        while((row = mysql_fetch_row(result))) {
+            setRecorded.insert(fRowStr(row, 0));
+        }
+        mysql_free_result(result);
+    }
+    int intRecorded = 0;
+    for(const fs::path& filePath : fListDcmFiles(dirPath)) {
+        const std::string strFilename = filePath.filename().string();
+        if(setRecorded.count(strFilename)) {
+            continue;
+        }
+        DcmInfo info;
+        std::string strError;
+        if(!fReadDcmInfo(filePath, info, strError)) {
+            fWriteLog(strPUID + " PROC New file " + strFilename + " is not recorded: " + strError, "/var/log/primal/primal.log");
+            continue;
+        }
+        if(fRecordImage(mconnect, rec, strPUID, dirPath, strFilename, info)) {
+            intRecorded++;
+        }
+    }
+    if(intRecorded > 0) {
+        fWriteLog(strPUID + " PROC Recorded " + std::to_string(intRecorded) + " DICOM file(s) added during processing.", "/var/log/primal/primal.log");
+    }
+}
+
+//package.conf: a settings file a sender can drop with a study (prim_process_server writes them), in
+//INI form: [section] lines, then "KEY = value" lines; keys in any case, blank lines and lines starting
+//with # or ; are ignored.  Used here:
+//    CASEID -> study.sCaseID        ID -> study.sClientID        NAME -> study.sClientName
+//    [replace.create]  gggg,eeee = value   set (or create) that tag in every image of the study.
+//    A (gggg,00bb) line there is a private creator: used for that private block if an image has none.
+//Called once per study, by fEndReceive just before the study moves to processing, so rules can match
+//on the new tag values.  After the tags are set the study is re-recorded (fReRecordStudy), so the
+//database matches the updated images; CASEID, ID and NAME are applied after that, to the final row.
+//The file itself stays in the study folder (resend.php shows it).
+void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath) {
+    const fs::path confPath = dirPath / "package.conf";
+    if(!fs::is_regular_file(confPath)) {
+        return;
+    }
+    std::ifstream in(confPath);
+    std::string strLine, strSection;
+    std::map<std::string, std::string> mapValues;                     //Keys outside [replace.create].
+    std::vector<std::pair<DcmTagKey, std::string>> vecTags;           //[replace.create] tags, in order.
+    std::map<DcmTagKey, std::string> mapCreators;                     //[replace.create] private creators.
+    while(std::getline(in, strLine)) {
+        if(!strLine.empty() && strLine.back() == '\r') {
+            strLine.pop_back();
+        }
+        trim(strLine);
+        if(strLine.empty() || strLine[0] == '#' || strLine[0] == ';') {
+            continue;
+        }
+        if(strLine.front() == '[' && strLine.back() == ']') {
+            strSection = strLine.substr(1, strLine.size() - 2);
+            trim(strSection);
+            std::transform(strSection.begin(), strSection.end(), strSection.begin(), [](unsigned char c) { return std::tolower(c); });
+            continue;
+        }
+        std::size_t posEq = strLine.find('=');
+        if(posEq == std::string::npos) {
+            continue;
+        }
+        std::string strKey = strLine.substr(0, posEq), strValue = strLine.substr(posEq + 1);
+        trim(strKey);
+        trim(strValue);
+        if(strSection == "replace.create") {
+            DcmTagKey key;
+            if(!fParseTagKey(strKey, key)) {
+                fWriteLog(strPUID + " RECV  package.conf [replace.create] '" + strKey + "' is not a tag (gggg,eeee); ignored.", "/var/log/primal/primal.log");
+            } else if(key.getGroup() == 0x0002 || key.getElement() == 0x0000 || key == DCM_PixelData) {
+                fWriteLog(strPUID + " RECV  package.conf [replace.create] " + strKey + " can't be set (file meta, group length or pixel data); ignored.", "/var/log/primal/primal.log");
+            } else if(key.isPrivate() && key.getElement() >= 0x0010 && key.getElement() <= 0x00FF) {
+                mapCreators[key] = strValue;    //A private creator: used where an image has none.
+            } else {
+                vecTags.emplace_back(key, strValue);
+            }
+            continue;
+        }
+        std::transform(strKey.begin(), strKey.end(), strKey.begin(), [](unsigned char c) { return std::toupper(c); });
+        mapValues[strKey] = strValue;
+    }
+
+    //[replace.create] tags, in every image.
+    if(!vecTags.empty()) {
+        std::string strTagList;
+        for(const auto& tagValue : vecTags) {
+            strTagList += (strTagList.empty() ? "" : ", ") + std::string(tagValue.first.toString().c_str()) + "=" + tagValue.second;
+        }
+        int intDone = 0, intFailed = 0;
+        for(const fs::path& filePath : fListDcmFiles(dirPath)) {
+            std::string strError;
+            if(fSetDicomTags(filePath, vecTags, mapCreators, strError)) {
+                intDone++;
+            } else {
+                intFailed++;
+                fWriteLog(strPUID + " RECV  package.conf tags not set in " + filePath.filename().string() + ": " + strError, "/var/log/primal/primal.log");
+            }
+        }
+        fWriteLog(strPUID + " RECV  package.conf [replace.create] set " + strTagList + " in " + std::to_string(intDone) + " image(s)"
+                  + (intFailed ? ", failed in " + std::to_string(intFailed) : "") + ".", "/var/log/primal/primal.log");
+        //The database was recorded from the images as received: record them again, so it matches.
+        if(intDone > 0) {
+            fReRecordStudy(mconnect, strPUID, dirPath);
+        }
+    }
+
+    //Study fields.  Column, and its size, for each key.
+    const std::vector<std::tuple<std::string, std::string, std::size_t>> vecFields = {
+        { "CASEID", "sCaseID", 64 }, { "ID", "sClientID", 64 }, { "NAME", "sClientName", 256 } };
+    std::string strSet, strApplied;
+    for(const auto& field : vecFields) {
+        auto it = mapValues.find(std::get<0>(field));
+        if(it == mapValues.end()) {
+            continue;
+        }
+        if(it->second.size() > std::get<2>(field)) {
+            fWriteLog(strPUID + " RECV  package.conf " + std::get<0>(field) + " is longer than " + std::to_string(std::get<2>(field)) + " characters; cut to fit " + std::get<1>(field) + ".", "/var/log/primal/primal.log");
+        }
+        strSet += (strSet.empty() ? "" : ", ") + std::get<1>(field) + "=" + fSqlStr(mconnect, it->second, std::get<2>(field));
+        strApplied += (strApplied.empty() ? "" : ", ") + std::get<0>(field) + "=" + fTrunc(it->second, std::get<2>(field));
+    }
+    if(!strSet.empty()) {
+        if(fIndexQuery(mconnect, strPUID, "UPDATE study SET " + strSet + " WHERE ID IN (SELECT studyID FROM study_puid WHERE puid=" + fSqlStr(mconnect, strPUID, 32) + ");")) {
+            fWriteLog(strPUID + " RECV  package.conf recorded on the study: " + strApplied + " (" + std::to_string(mysql_affected_rows(mconnect)) + " study row(s) updated).", "/var/log/primal/primal.log");
+        }
+    }
+
+    if(strSet.empty() && vecTags.empty()) {
+        fWriteLog(strPUID + " RECV  package.conf has no CASEID, ID, NAME or [replace.create] tags; nothing to apply.", "/var/log/primal/primal.log");
+    }
+}
+
+//One pass over this server's receivers: move finished drop files into study folders (directory
+//receivers), then record every new file in every study folder.  Called by fEndReceive each loop.
+void fIndexReceivers(MYSQL* mconnect) {
+    for(const RecvConf& rec : fLoadThisServerReceivers(mconnect)) {
+        if(rec.strRecDir.empty() || !fs::is_directory(rec.strRecDir)) {
+            fLogOnce("recdir:" + rec.strId + ":" + rec.strRecDir, rec.strId + " RECV  Receiver " + rec.strId + "'s rec_dir '" + rec.strRecDir + "' does not exist.");
+            continue;
+        }
+        try {
+            if(rec.strType == "2") {
+                fIntakeDropFiles(mconnect, rec);
+            }
+            for(const auto& entry : fs::directory_iterator(rec.strRecDir)) {
+                if(entry.is_directory() && fIsPUIDFolderName(entry.path().filename().string(), rec.strId)) {
+                    fIndexStudyFolder(mconnect, rec, entry.path());
+                }
+            }
+        } catch(const std::exception& e) {
+            fWriteLog(rec.strId + " RECV  Error while looking for received files in " + rec.strRecDir + ": " + e.what(), "/var/log/primal/primal.log");
+        }
+    }
 }
 
 //Process one study.
@@ -1669,7 +3239,7 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
 
     //Step 2: all-destination rules on the study itself.
     if(!vecShared.empty()) {
-        if(!fApplyRules(strPUID, studyPath, vecShared)) {
+        if(!fApplyRules(mconnect, strPUID, studyPath, vecShared, 0)) {
             fWriteLog(strPUID + " PROC One or more rules failed; see the messages above.", "/var/log/primal/primal.log");
             return false;
         }
@@ -1694,7 +3264,7 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
         }
         fs::copy(studyPath, copyPath, fs::copy_options::recursive);
         fWriteLog(strPUID + " PROC Copied " + studyPath.string() + " to " + copyPath.string() + " for " + strDestLabel + ".", "/var/log/primal/primal.log");
-        if(!fApplyRules(strPUID, copyPath, destRules.second)) {
+        if(!fApplyRules(mconnect, strPUID, copyPath, destRules.second, intDest)) {
             bAllOK = false;
         }
     }
@@ -1716,9 +3286,7 @@ void fProcess() {
         return;
     }
 
-    strThisServerName = exec("hostname");
-    if (!strThisServerName.empty() && strThisServerName.back() == '\n')
-        strThisServerName.pop_back();
+    strThisServerName = fServerName();
 
     strLogMessage="Starting the processing thread.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -1786,7 +3354,7 @@ void fProcess() {
                             sendPath = fs::path(dirs.strOutDir) / strPUID;
                         }
                         fProcQuery(mconnect, "INSERT INTO send SET puid=\"" + strPUID + "\", servername=\"" + strPservername + "\", tdestnum=" + std::to_string(dest.intId)
-                                             + ", tdest=\"" + fSqlEscape(mconnect, dest.strName) + "\", slocation=\"" + fSqlEscape(mconnect, sendPath.string())
+                                             + ", tdest=\"" + fSqlEscape(mconnect, fTrunc(dest.strName, 64)) + "\", slocation=\"" + fSqlEscape(mconnect, sendPath.string())
                                              + "\", tstartsend=NOW(), complete=0;");
                         fWriteLog(strPUID + " PROC Queued for sending to destination " + std::to_string(dest.intId) + " (" + dest.strName + ") from " + sendPath.string() + ".", "/var/log/primal/primal.log");
                     }
@@ -1955,7 +3523,8 @@ void fSend() {
     intLC=1;
     while (1) {
         //HL7 branch
-        strQuery = "SELECT send.id, send.puid, send.servername, send.tdestnum, send.tdest, send.tstartsend, send.complete FROM send WHERE send.complete > 4;";
+        //Only this server's send rows: the study's files are on the server that received it.
+        strQuery = "SELECT send.id, send.puid, send.servername, send.tdestnum, send.tdest, send.tstartsend, send.complete FROM send WHERE send.complete > 4 AND send.servername = '" + fSqlEscape(mconnect, fServerName()) + "';";
         mysql_query(mconnect, strQuery.c_str());
         if(*mysql_error(mconnect)) {
             strLogMessage="SEND  SQL Error: ";
@@ -2224,7 +3793,8 @@ void fSend() {
             }
         }
         //Regular branch
-        strQuery = "SELECT id, puid, servername, tdestnum, tdest, tstartsend, complete, slocation FROM send WHERE complete = 0;";
+        //Only this server's send rows: the study's files are on the server that received it.
+        strQuery = "SELECT id, puid, servername, tdestnum, tdest, tstartsend, complete, slocation FROM send WHERE complete = 0 AND servername = '" + fSqlEscape(mconnect, fServerName()) + "';";
         mysql_query(mconnect, strQuery.c_str());
         if(*mysql_error(mconnect)) {
             strLogMessage="SEND  SQL Error: ";
@@ -2590,13 +4160,34 @@ int main(int argc, char* argv[]) {
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
         return 0;
+    } else if(argc > 1 && std::string(argv[1]) == "-rename") {
+        if(argc != 4) {
+            std::cerr << "USAGE: " << argv[0] << " -rename <current server name> <new server name>" << std::endl
+                      << "       Run on the server being renamed, with prim_server stopped." << std::endl;
+            return 1;
+        }
+        mysql_library_init(0, NULL, NULL);
+        int intExit = fRenameServer(argv[2], argv[3]);
+        mysql_library_end();
+        return intExit;
     } else {
         strLogMessage = "Starting prim_server version " + strVersionNum + ".";
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
     }
 
     mysql_library_init(0, NULL, NULL);
-    
+
+    //Every receive, process and send row is tagged with this server's name; refuse to run without a
+    //usable one, or if it clashes with another server's registration.
+    if(!fCheckServerName() || !fRegisterServer()) {
+        return 1;
+    }
+    //dcmdata needs its data dictionary (installed with DCMTK) to read files.
+    if(!dcmDataDict.isDictionaryLoaded()) {
+        fWriteLog("ERROR: DCMTK's data dictionary could not be loaded (" + std::string(DCM_DICT_DEFAULT_PATH) + ").  Check the DCMTK install, or set DCMDICTPATH.", "/var/log/primal/primal.log");
+        return 1;
+    }
+
     fStartReceivers();
     //DCMTK will get the DICOM, just need to start working on it when it's done.
     std::thread receive(fEndReceive);

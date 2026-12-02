@@ -1,7 +1,7 @@
 #!/bin/bash
-# Version 3.30.03
-# Build 8
-# 2022-07-13
+# Version 3.30.04
+# Build 9
+# 2026-12-02
 # License GPLv3
 
 re='^[0-9]+$'
@@ -41,22 +41,16 @@ do
 	#then
 	#	/home/dicom/check_inbound.bash $1 $$ & >> $PRILOGDIR/$PRILFIN 2>&1
 	#fi
+	#Only DICOM receivers have a listener to start.  (Files arriving by FTP and similar are handled
+	#by prim_server's directory receivers.)
+	ISSCPRUNNING=1
 	if [ "$PRIRECTYPE" == "DICOM" ]
 	then
 		ISSCPRUNNING=`ps -ef|grep storescp|grep -e "-ss $1"|grep -v grep|wc -l`
-	elif [ "$PRIRECTYPE" == "FTP" ]
-	then
-		ISSCPRUNNING=`ps -ef|grep prim_store_server|grep -e "-ss $1"|grep -v grep|wc -l`
 	fi
 	if [ $ISSCPRUNNING -lt 1 ]
 	then
-		if [ "$PRIRECTYPE" == "DICOM" ]
-		then
         	/home/dicom/bin/storescp --fork +cl $PRICL -aet $PRIAET -tos $PRIRECTO -ll $PRILL -od $PRIIF -ss $1 -xf /home/dicom/bin/storescp.cfg Default -fe ".dcm" -xcr "/usr/local/bin/mq -n send /prim_receive \"#p 1 #a #c\"" $PRIPORT >> $PRILOGDIR/$PRILFIN 2>&1 &
-		elif [ "$PRIRECTYPE" == "FTP" ]
-		then
-			/usr/local/bin/prim_store_server -ss $1 &
-		fi
 	fi
 	sleep 3
 done

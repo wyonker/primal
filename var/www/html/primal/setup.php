@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.12
-	//2026-11-30
+	//Version 1.00.13
+	//2026-12-02
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -29,6 +29,80 @@ $strOption .= '</select>';
 //Rule conditions are run by prim_server with PCRE2 (Perl-compatible regex), not ECMAScript/std::regex.
 $strRegexNote = '<tr><td></td><td><small>Perl-compatible regex (PCRE2), matched against the tag value only. '
 	. 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.</small></td></tr>';
+
+//Receivers run on the PRIMAL server named in their Server field.  Each prim_server registers itself in
+//the server table on first start, so the field is a list of those servers.  A receiver still set to
+//something that isn't registered (e.g. "localhost" from before) shows that value, marked, until changed.
+function fServerSelect($conn, $strCurrent) {
+	$strCurrent = (string)$strCurrent;
+	$arrServers = array();
+	try {
+		$result = mysqli_query($conn, "SELECT servername, last_seen, (last_seen > NOW() - INTERVAL 5 MINUTE) AS online FROM server WHERE active = 1 ORDER BY servername;");
+		while($result && ($row = mysqli_fetch_assoc($result))) {
+			$arrServers[] = $row;
+		}
+	} catch(Exception $e) {
+		//No server table yet (run upgrade_server_table.sql): keep the old free-text field.
+		return '<input type="text" name="conf_server" value="' . htmlspecialchars($strCurrent) . '" />'
+			. '<br><small>The database has no server table yet; run upgrade_server_table.sql.</small>';
+	}
+	$strOptions = '';
+	$bFound = false;
+	foreach($arrServers as $row) {
+		$strName = $row['servername'];
+		$bSelected = ($strName === $strCurrent);
+		$bFound = $bFound || $bSelected;
+		$strLabel = $strName . ($row['online'] ? '' : ' (not running; last seen ' . ($row['last_seen'] ? $row['last_seen'] : 'never') . ')');
+		$strOptions .= '<option value="' . htmlspecialchars($strName) . '"' . ($bSelected ? ' selected' : '') . '>' . htmlspecialchars($strLabel) . '</option>';
+	}
+	if(!$bFound) {
+		if($strCurrent !== '') {
+			$strOptions = '<option value="' . htmlspecialchars($strCurrent) . '" selected>' . htmlspecialchars($strCurrent) . ' (not a registered server: choose one)</option>' . $strOptions;
+		} else {
+			$strOptions = '<option value="" selected disabled>-- choose a server --</option>' . $strOptions;
+		}
+	}
+	$strHtml = '<select name="conf_server" required>' . $strOptions . '</select>';
+	if(count($arrServers) == 0) {
+		$strHtml .= '<br><small>No PRIMAL servers are registered yet.  Each one registers itself when prim_server first starts.</small>';
+	}
+	return $strHtml;
+}
+
+//Check a receiver's Server value on save: it must be a registered, active server, unless it is the value
+//the receiver already has (so other fields of a not-yet-moved receiver can still be edited).  Returns an
+//error message, or "" if it is fine.
+function fCheckServerChoice($conn, $strServer, $intRecId) {
+	$strServer = trim((string)$strServer);
+	if($strServer === '') {
+		return "Error:  Choose the PRIMAL server this receiver runs on.<br>";
+	}
+	try {
+		$stmt = mysqli_prepare($conn, "SELECT COUNT(*) FROM server WHERE servername = ? AND active = 1");
+		mysqli_stmt_bind_param($stmt, "s", $strServer);
+		mysqli_stmt_execute($stmt);
+		mysqli_stmt_bind_result($stmt, $intCount);
+		mysqli_stmt_fetch($stmt);
+		mysqli_stmt_close($stmt);
+		if($intCount > 0) {
+			return "";
+		}
+	} catch(Exception $e) {
+		return "";    //No server table yet: nothing to check against.
+	}
+	if($intRecId !== null) {
+		$stmt = mysqli_prepare($conn, "SELECT conf_server FROM conf_rec WHERE conf_rec_id = ?");
+		mysqli_stmt_bind_param($stmt, "i", $intRecId);
+		mysqli_stmt_execute($stmt);
+		mysqli_stmt_bind_result($stmt, $strExisting);
+		$bRow = mysqli_stmt_fetch($stmt);
+		mysqli_stmt_close($stmt);
+		if($bRow && $strExisting === $strServer) {
+			return "";
+		}
+	}
+	return "Error:  '" . htmlspecialchars($strServer) . "' is not a registered PRIMAL server.<br>";
+}
 
 //prim_server runs all Destination 0 rules first, then each destination's own rules on its own copy.
 $strDestNote = '<tr><td></td><td><small><b>Warning: rule order.</b> Rules with Destination 0 change the study for every destination '
@@ -107,6 +181,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			echo $strErrMsg;
 			exit();
 		}
+		$strServerError = fCheckServerChoice($conn, $_POST['conf_server'] ?? '', null);
+		if($strServerError != "") {
+			echo $strServerError;
+			exit();
+		}
 		$strQuery = "INSERT INTO conf_rec SET ";
 		$strQuery .= "conf_name = '" . $_POST['conf_name'] . "', ";
 		$strQuery .= "conf_server = '" . $_POST['conf_server'] . "', ";
@@ -142,6 +221,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$intReturn = fValidateInput(1, $_POST['conf_name']);
 		if($intReturn == 1) {
 			echo $strErrMsg;
+			exit();
+		}
+		$strServerError = fCheckServerChoice($conn, $_POST['conf_server'] ?? '', (int)($_POST['conf_rec_id'] ?? 0));
+		if($strServerError != "") {
+			echo $strServerError;
 			exit();
 		}
 		$intReturn = fValidateInput(4, $_POST['rec_port']);
@@ -509,8 +593,8 @@ if($_GET['action'] == 'Rec') {
 		} else {
 			echo '<td><input type="text" name="conf_name" value ="' . $row["conf_name"] . '" /></td></tr>';
 		}
-		echo '<tr><td>' . 'Server FQDN or IP' . '</td>';
-		echo '<td><input type="text" name="conf_server" value ="' . $row["conf_server"] . '" /></td></tr>';
+		echo '<tr><td>' . 'PRIMAL server' . '</td>';
+		echo '<td>' . fServerSelect($conn, $row["conf_server"] ?? '') . '</td></tr>';
 		echo '<tr><td>' . '<label for="rec_type">Receiver Type:</label></td><td>';
 		echo '<select name="rec_type" id="rec_type">';
 		echo '<option value="1" selected>Dicom</option>';
@@ -608,8 +692,8 @@ if($_GET['action'] == 'Rec') {
 		echo '<table border="1">';
 		echo '<tr><td>' . 'Config Name:</td>';
 		echo '<td><input type="text" name="conf_name" value="Default" /></td></tr>';
-		echo '<tr><td>' . 'Server FQDN or IP' . '</td>';
-		echo '<td><input type="text" name="conf_server" value="localhost" /></td></tr>';
+		echo '<tr><td>' . 'PRIMAL server' . '</td>';
+		echo '<td>' . fServerSelect($conn, '') . '</td></tr>';
 		echo '<tr><td>' . '<label for="rec_type">Receiver Type:</label></td><td>';
 		echo '<select name="rec_type" id="rec_type">';
 		echo '<option value="1" selected>Dicom</option>';
@@ -1162,8 +1246,8 @@ if($_GET['action'] == 'Rec') {
 		echo '<table border="1">';
 		echo '<tr><td>' . 'Config Name:</td>';
 		echo '<td><input type="text" name="conf_name" value ="' . $row["conf_name"] . '" /></td></tr>';
-		echo '<tr><td>' . 'Server FQDN or IP' . '</td>';
-		echo '<td><input type="text" name="conf_server" value ="' . $row["conf_server"] . '" /></td></tr>';
+		echo '<tr><td>' . 'PRIMAL server' . '</td>';
+		echo '<td>' . fServerSelect($conn, $row["conf_server"] ?? '') . '</td></tr>';
 		echo '<tr><td>' . '<label for="rec_type">Receiver Type:</label></td><td>';
 		echo '<select name="rec_type" id="rec_type">';
 		echo '<option value="1" selected>Dicom</option>';
