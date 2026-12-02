@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 19
-#2026-12-01
+#Version 20
+#2026-12-02
 # Author:  Will Yonker
 # License GPLv3
 
@@ -197,6 +197,47 @@ else
 	sleep 1
 fi
 
+#This server's name in the PRIMAL database (SERVERNAME in /etc/primal/primal.db).  Several servers can
+#share one database, so each needs its own name, and it must not change once the server is in use
+#(prim_server refuses to start if it does; rename deliberately with "prim_server -rename").  An existing
+#name is kept.  For an unattended install, set PRIMAL_SERVERNAME=<name> before running this script.
+CURRENTNAME=`sed -n 's/^[[:space:]]*SERVERNAME[[:space:]]*=[[:space:]]*//p' /etc/primal/primal.db | tr -d '\r' | head -1 | sed 's/[[:space:]]*$//'`
+if [ -n "$CURRENTNAME" ]
+then
+	echo "This server's name is $CURRENTNAME (SERVERNAME in /etc/primal/primal.db)."
+else
+	SUGGESTED=`hostname -s 2>/dev/null`
+	NEWNAME="${PRIMAL_SERVERNAME:-}"
+	while true
+	do
+		if [ -z "$NEWNAME" ]
+		then
+			echo "Enter a name for this PRIMAL server.  It must be unique among the servers sharing the"
+			echo "database and should not change later.  Letters, digits, '.', '-' and '_' only."
+			if echo "$SUGGESTED" | grep -qiv '^localhost'
+			then
+				read -p "Server name [$SUGGESTED]: " NEWNAME
+				NEWNAME="${NEWNAME:-$SUGGESTED}"
+			else
+				read -p "Server name: " NEWNAME
+			fi
+		fi
+		if echo "$NEWNAME" | grep -qE '^[A-Za-z0-9._-]{1,64}$' && ! echo "$NEWNAME" | grep -qi '^localhost'
+		then
+			break
+		fi
+		echo "'$NEWNAME' can't be used: use 1 to 64 letters, digits, '.', '-' or '_', and not localhost."
+		if [ -n "${PRIMAL_SERVERNAME:-}" ]
+		then
+			echo "ERROR:  PRIMAL_SERVERNAME is not a usable name.  Exiting..."
+			exit 1
+		fi
+		NEWNAME=""
+	done
+	printf '\n#This server'"'"'s name in the PRIMAL database.  Set once; to change it use prim_server -rename.\nSERVERNAME=%s\n' "$NEWNAME" >> /etc/primal/primal.db
+	echo "This server's name is $NEWNAME (written to /etc/primal/primal.db)."
+fi
+
 if [ -e "/etc/primal/primal.version" ]
 then
 	rm -f /etc/primal/primal.version
@@ -322,9 +363,8 @@ echo "Copying PRIMAL software to /home"
 	fi
 	rm -f /home/dicom/*.bash
 	cp -p home/dicom/*.bash /home/dicom/
-	#rec.bash: storescp (started by prim_server) runs /home/dicom/rec.bash for every received file.
-	cp -p home/source/rec.bash /home/dicom/
-	chmod 755 /home/dicom/rec.bash
+	#rec.bash is no longer used: prim_server finds and records received files itself.
+	rm -f /home/dicom/rec.bash
 	rm -f /home/dicom/bin/*
 	cp -p home/dicom/bin/* /home/dicom/bin/
 	#rm -fr /home/dicom/share/dcmtk
@@ -468,14 +508,9 @@ echo "Compiling PRIMAL services for this platform"
 	then
 		rm -f prim_process_server
 	fi
-	if [ -e prim_store_server ]
-	then
-		rm -f prim_store_server
-	fi
 	./build_primal_processes.bash "$GPATH"
 	systemctl stop prim_receive_server
 	systemctl stop prim_send_server
-	systemctl stop prim_store_server
 	systemctl stop prim_process_server
 	systemctl stop prim_qr_server
 	mv -f prim_receive_server /usr/local/bin/
@@ -483,7 +518,8 @@ echo "Compiling PRIMAL services for this platform"
 	mv -f prim_send_worker /usr/local/bin/
 	mv -f prim_process_server /usr/local/bin/
 	mv -f prim_qr_server /usr/local/bin/
-	mv -f prim_store_server /usr/local/bin/
+	#prim_store_server is no longer used (prim_server's directory receivers replace it); remove an old copy.
+	rm -f /usr/local/bin/prim_store_server
 	cd $CURDIR
 	if [ -e "/etc/systemd/system/prim_qr_server.service" ]
 	then

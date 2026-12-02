@@ -1,7 +1,7 @@
 #!/bin/bash
-# Version 4.00.01
-# Build 1
-# 2026-07-29
+# Version 4.00.02
+# Build 2
+# 2026-12-02
 # License GPLv3
 
 source /root/.bashrc
@@ -59,13 +59,11 @@ then
 	then
 		ISRUNNING1=`ps -ef|grep -v grep|grep -E "scp[2]?\.bash"|wc -l`
 		ISRUNNING2=`ps -ef|grep "storescp --fork"|grep -v grep|wc -l`
-		ISRUNNING3=`ps -ef|grep "prim_store_sever"|grep -v grep|wc -l`
 	else
 		ISRUNNING1=`ps -ef|grep -v grep|grep -E "scp[2]?\.bash $STARTVAR"|wc -l`
 		ISRUNNING2=`ps -ef|grep "storescp --fork"|grep "--ss $STARTVAR"|grep -v grep|wc -l`
-		ISRUNNING3=`ps -ef|grep "prim_store_server"|grep "--ss $STARTVAR"|grep -v grep|wc -l`
 	fi
-	let ISRUNNING=$ISRUNNING1+$ISRUNNING2+$ISRUNNING3
+	let ISRUNNING=$ISRUNNING1+$ISRUNNING2
 		
 	if [ $ISRUNNING -gt 0 ]
 	then
@@ -144,46 +142,6 @@ then
 			done
 		fi
 
-		#The prim_store_server could have just went away.  Better get a new count
-		if [ "$STARTVAR" == "all" ] || [ "$STARTVAR" == "ALL" ]
-		then
-			ISRUNNING3=`ps -ef|grep "prim_store_server"|grep -v grep|wc -l`
-		else
-			ISRUNNING3=`ps -ef|grep "prim_store_server"|grep "--ss $STARTVAR"|grep -v grep|wc -l`
-		fi
-		if [ $ISRUNNING3 -gt 0 ]
-		then
-			if [ "$STARTVAR" == "all" ] || [ "$STARTVAR" == "ALL" ]
-			then
-				SSSTRING=" -ss "
-			else
-				SSSTRING=" -ss $STARTVAR"
-			fi
-			ISDONE=0
-			LC1=0
-			while [ $ISDONE -ne 1 ]
-			do
-				KILLLIST=`ps -ef|grep prim_store_server|grep -e "$SSSTRING"|grep -v grep|tr -s " "|cut -d " " -f2|tr "\n" " "|sed 's/ $/\n/g'`
-				if [ $LC1 -eq 0 ]
-				then
-					kill $KILLLIST
-				else
-					kill -9 $KILLLIST
-				fi
-				sleep 1
-				ISDEAD=`ps -ef|grep prim_store_server|grep -v grep|wc -l`
-				if [ $ISDEAD -lt 1 ]
-				then
-					ISDONE=1
-				fi
-				if [ $LC1 -gt 2 ]
-				then
-					echo "`date` Error:  Could not stop all prim_store_server processes.  Exiting..."
-					exit 1
-				fi
-				let LC1=$LC1+1
-			done
-		fi
 	fi
 	LIST="prim_receive_server prim_process_server prim_send_server prim_qr_server"
 	for i in $LIST

@@ -7,3 +7,8 @@ DBPASS=primal
 DBHOST=localhost
 DBPORT=3306
 DBVER=2
+
+#This server's name in the database.  Required when several PRIMAL servers share one database: give
+#each a different name and set each receiver's Server field to the name of the server that runs it.
+#Leave it unset on a single server to use the hostname.
+#SERVERNAME=primal01
