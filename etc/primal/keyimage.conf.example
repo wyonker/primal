@@ -1,0 +1,33 @@
+# Version 1.00.00
+# 2026-12-03
+# Settings for get_key_image.bash (the key image script rule).  Copy to /etc/primal/keyimage.conf and
+# make it readable by root only:  chown root:root /etc/primal/keyimage.conf; chmod 600 /etc/primal/keyimage.conf
+# Lines are NAME=value; nothing else in the file is read.
+
+# Key image API (the PACS web service that renders presentation states as JPEG).
+KI_API_URL=https://keyimage-api.example.org/KeyImagesApi
+KI_AUTH_TOKEN=
+# yes: check the API's TLS certificate (recommended).  no: don't (only for a self-signed certificate).
+KI_TLS_VERIFY=yes
+
+# PACS shell login, used to look up a study's accession or Requested Procedure ID when the API or the
+# accession's site isn't enough.  Leave KI_PACS_SSH empty to skip those lookups.
+KI_PACS_SSH=admin@pacs.example.org
+KI_PACS_SSH_KEY=/root/.ssh/id_rsa
+
+# Site -> destination: the accession's last 3 characters, then the conf_send_id to send its key images to.
+# The destination's org (send_org) must be the same site code, or prim_server won't send to it.
+KI_SITES="AAA:1 BBB:2 CCC:3"
+# Sites accepted from the PACS lookup when the accession's own last 3 characters aren't a site above.
+KI_LOOKUP_POSTFIXES="DDD"
+
+# yes: hold the key images until the HL7 final arrives (or 5 days pass).  no: send them right away.
+KI_HOLD_FOR_HL7=yes
+# Don't make the same key image again within this many minutes.
+KI_RESEND_MINUTES=60
+# Series Number of the key image series, and the root its Series Instance UID is made from.
+KI_SERIES_NUMBER=5150
+KI_SERIES_UID_ROOT=1.3.12.2.1107.5.1.4.76061
+
+# Log file (default /var/log/primal/key_image.log).
+KI_LOG=

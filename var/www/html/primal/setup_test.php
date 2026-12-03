@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.04
-	//2026-11-30
+	//Version 1.00.05
+	//2026-12-03
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -63,7 +63,7 @@ Display_Header2();
 echo "<H2>System Setup</H2>";
 echo '<H3><a href="setup_user.php">Setup User</a></H3>';
 echo '<H3><a href="setup_db.php">Setup Database</a></H3>';
-echo '<H3><a href="setup_restart.php">Restart PRIMAL</a></H3>';
+echo '<H3><a href="setup_restart.php">PRIMAL Service (start, stop, restart)</a></H3>';
 if($_GET['action'] != 'defaults') {
 	echo '<H3><a href="setup.php?action=defaults">Modify Default Settings</a></H3>';
 } else {

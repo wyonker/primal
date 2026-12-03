@@ -1,5 +1,7 @@
 <?php
     //License GPLv3
+    //Version 1.00.01
+    //2026-12-03
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -744,14 +746,8 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$num_rows = $qdata['total'];;
 		if($num_rows == 0) {
 			$strOutput.="Config file is not locked.<br>";
-			$path = '/home/dicom/bin';
-			set_include_path(get_include_path() . PATH_SEPARATOR . $path);
-			exec('sudo /home/dicom/startup.bash stop ALL', $return, $retval);
-			$intLC3=0;
-			while($intLC3 < sizeof($return)) {
-				$strOutput.=$return[$intLC3] . "<br>";
-				$intLC3++;
-			}
+			//primal.conf is the old receiver pipeline's config (startup.bash, scp.bash); prim_server
+			//keeps its configuration in the database, so saving here doesn't stop or start anything.
 			$_SESSION['thists']=time();
 			//No lock.  Let's create a lock
 			$query="update locker set ptimestamp = '" . $_SESSION['thists'] . "', ";
@@ -840,14 +836,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			$query="update locker set ptimestamp = '" . $_SESSION['thists'] . "', ";
 			$query.="puser = '" . $_SESSION['loginid'] . "', plock = '0' where pproc = 'config_edit';";
 			$result = $conn->query($query);
-			unset($return);
-			exec('sudo /home/dicom/startup.bash start ALL', $return, $retval);
-			$intLC3=0;
-			while($intLC3 < sizeof($return)) {
-				$strOutput.=$return[$intLC3] . "<br>";
-				$intLC3++;
-			}
-			$strOutput.="Done<br>";
+			$strOutput.="Done.  prim_server doesn't read primal.conf; use Setup, PRIMAL Service to restart it.<br>";
 		} else {
 			$strOutput.="Config file is being edited by another user.  Please try again later...<br>";
 		}

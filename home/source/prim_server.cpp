@@ -87,8 +87,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.03.07";
-const std::string strVersionDate = "2026-12-02";
+const std::string strVersionNum = "4.03.14";
+const std::string strVersionDate = "2026-12-03";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -1660,7 +1660,7 @@ static bool fValidScriptName(const std::string& strName) {
 //Script rule: run /usr/local/scripts/<Tag> once for a study folder, at the rule's place in rule order:
 //    <script> <study folder> <PUID> [<Action Value>]
 //run directly (no shell), from inside the study folder, with PRIMAL_PUID, PRIMAL_STUDY_DIR,
-//PRIMAL_DEST (0 for the shared study, else the destination's number) and PRIMAL_RULE set in its
+//PRIMAL_DEST (0 for the shared study, else the destination's number), PRIMAL_RULE and PRIMAL_SERVERNAME set in its
 //environment.  The script may change, add or remove files in the folder; later rules and the send see
 //the folder as it leaves it.  Exit code 0 is success; anything else, or running longer than
 //PRIM_SCRIPT_TIMEOUT seconds (it is then stopped), fails the rule.  Its output goes to
@@ -1682,7 +1682,8 @@ int fRuleScript(const std::string& strPUID, const ProcRule& rule, const fs::path
         vecArgs.push_back(rule.strActionValue);
     }
     const std::vector<std::string> vecEnv = { "PRIMAL_PUID=" + strPUID, "PRIMAL_STUDY_DIR=" + dirPath.string(),
-                                              "PRIMAL_DEST=" + std::to_string(intDest), "PRIMAL_RULE=" + rule.strName };
+                                              "PRIMAL_DEST=" + std::to_string(intDest), "PRIMAL_RULE=" + rule.strName,
+                                              "PRIMAL_SERVERNAME=" + fServerName() };
     fWriteLog(strPUID + " PROC " + rule.strName + " running " + scriptPath.string() + " on " + dirPath.string() + ".", "/var/log/primal/primal.log");
     auto tpStart = std::chrono::steady_clock::now();
     std::string strOutput;
@@ -1704,6 +1705,29 @@ int fRuleHL7(const std::string& strPUID, const ProcRule& rule, const fs::path& f
     (void) rule;
     (void) filePath;
     return 0;
+}
+
+//Run a SELECT and return its rows as strings (NULL as "").  Logs and returns false on an SQL error.
+static bool fQueryRows(MYSQL* mconnect, const std::string& strQuery, std::vector<std::vector<std::string>>& vecRows) {
+    vecRows.clear();
+    if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+        fWriteLog("SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
+        return false;
+    }
+    MYSQL_RES* res = mysql_store_result(mconnect);
+    if(!res) {
+        return true;
+    }
+    const unsigned int intFields = mysql_num_fields(res);
+    while(MYSQL_ROW row = mysql_fetch_row(res)) {
+        std::vector<std::string> vecRow;
+        for(unsigned int i = 0; i < intFields; i++) {
+            vecRow.push_back(fRowStr(row, i));
+        }
+        vecRows.push_back(vecRow);
+    }
+    mysql_free_result(res);
+    return true;
 }
 
 //Run a query whose result isn't needed, logging any SQL error.
@@ -3344,10 +3368,23 @@ void fProcess() {
                     fProcQuery(mconnect, "UPDATE process SET complete=1, tendproc=NOW() WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
                     //One send row per active destination of the receiver.  fSend sends each from
                     //<out_dir>/<PUID>.<dest> if processing made a copy for it, else <out_dir>/<PUID>.
-                    if(vecDests.empty()) {
+                    //A script rule may queue the sends itself (get_key_image.bash queues its key image,
+                    //held for HL7); then the receiver's destinations aren't queued, so the files that came
+                    //in (e.g. the presentation state) aren't sent as well.
+                    long lngScriptSends = 0;
+                    {
+                        std::vector<std::vector<std::string>> vecCount;
+                        if(fQueryRows(mconnect, "SELECT COUNT(*) FROM send WHERE puid=\"" + fSqlEscape(mconnect, strPUID) + "\" AND servername=\"" + fSqlEscape(mconnect, strPservername) + "\";", vecCount)
+                           && !vecCount.empty() && !vecCount[0].empty()) {
+                            lngScriptSends = std::atol(vecCount[0][0].c_str());
+                        }
+                    }
+                    if(lngScriptSends > 0) {
+                        fWriteLog(strPUID + " PROC " + std::to_string(lngScriptSends) + " send(s) already queued by a script rule; not queueing the receiver's destinations.", "/var/log/primal/primal.log");
+                    } else if(vecDests.empty()) {
                         fWriteLog(strPUID + " PROC Receiver has no active destinations; nothing queued to send.", "/var/log/primal/primal.log");
                     }
-                    for(const SendDest& dest : vecDests) {
+                    for(const SendDest& dest : (lngScriptSends > 0 ? std::vector<SendDest>() : vecDests)) {
                         //slocation: the folder this destination gets, i.e. its own copy if processing made one.
                         fs::path sendPath = fs::path(dirs.strOutDir) / (strPUID + "." + std::to_string(dest.intId));
                         if(!fs::is_directory(sendPath)) {
@@ -3404,7 +3441,12 @@ static std::string fSendDir(MYSQL* mconnect, const std::string& strPUID, const s
 //<out_dir>/<PUID>.<dest> copies into the receiver's sent_dir (and update image.ilocation).
 //Otherwise leave them for the remaining sends.
 static void fMoveStudyToSent(MYSQL* mconnect, const std::string& strPUID, const std::string& strServerName) {
-    std::string strQuery = "SELECT COUNT(*) FROM send WHERE puid = \"" + strPUID + "\" AND servername = \"" + strServerName + "\" AND complete = 0;";
+    //Pending: waiting to send (0), held for HL7 (5) or a queued manual resend (6).  A send that failed
+    //(2) also keeps the study in out_dir, where a resend from the web page looks for it, until a later
+    //send to the same destination succeeds.
+    std::string strQuery = "SELECT COUNT(*) FROM send WHERE puid = \"" + strPUID + "\" AND servername = \"" + strServerName + "\" AND (complete = 0 OR complete > 4"
+                           " OR (complete = 2 AND NOT EXISTS (SELECT 1 FROM send s2 WHERE s2.puid = send.puid AND s2.servername = send.servername"
+                           " AND s2.tdestnum = send.tdestnum AND s2.complete = 1 AND s2.id > send.id)));";
     mysql_query(mconnect, strQuery.c_str());
     if(*mysql_error(mconnect)) {
         fWriteLog(strPUID + " SEND  SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
@@ -3420,7 +3462,7 @@ static void fMoveStudyToSent(MYSQL* mconnect, const std::string& strPUID, const 
         mysql_free_result(result);
     }
     if(lngPending > 0) {
-        fWriteLog(strPUID + " SEND  " + std::to_string(lngPending) + " send(s) still pending; leaving the study in place.", "/var/log/primal/primal.log");
+        fWriteLog(strPUID + " SEND  " + std::to_string(lngPending) + " send(s) still pending or failed; leaving the study in place.", "/var/log/primal/primal.log");
         return;
     }
 
@@ -3436,14 +3478,179 @@ static void fMoveStudyToSent(MYSQL* mconnect, const std::string& strPUID, const 
     fMoveStudyDirs(mconnect, strPUID, strServerName, dirs.strOutDir, dirs.strSentDir, "SEND ");
 }
 
+//A result row as column name -> value (NULL as "").  A column the table doesn't have reads as "" through
+//operator[], so code using this works with older and newer layouts of the same table.
+static std::map<std::string, std::string> fRowMap(MYSQL_RES* res, MYSQL_ROW row) {
+    std::map<std::string, std::string> mapRow;
+    const unsigned int intFields = mysql_num_fields(res);
+    MYSQL_FIELD* fields = mysql_fetch_fields(res);
+    for(unsigned int i = 0; i < intFields; i++) {
+        mapRow[fields[i].name] = fRowStr(row, i);
+    }
+    return mapRow;
+}
+
+//Minutes to wait before trying a failed send again.  The destination's send_retry (conf_send) is how
+//many attempts are made in all; PRIM_SEND_RETRIES when it isn't set.
+#ifndef PRIM_SEND_RETRY_MINUTES
+#define PRIM_SEND_RETRY_MINUTES 5
+#endif
+#ifndef PRIM_SEND_RETRIES
+#define PRIM_SEND_RETRIES 3
+#endif
+//The part of a send query that leaves out failed sends until their retry time.
+static const std::string strSendRetryWait = " AND (serror = 0 OR tendsend IS NULL OR tendsend < NOW() - INTERVAL "
+                                            + std::to_string(PRIM_SEND_RETRY_MINUTES) + " MINUTE)";
+
+//Send the .dcm files in strLocation (not its subfolders) with dcmsend, run without a shell.  Returns
+//true only if every file was accepted.  dcmsend exits 0 even when the peer accepts none of them (for
+//example when it refuses their transfer syntax), so its Status Summary is checked as well as its exit
+//status.  strWhy says what went wrong.  dcmsend's output is added to prim_server_out.log.
+static bool fDcmSend(const std::string& strAET, const std::string& strAEC, const std::string& strHIP,
+                     const std::string& strPort, const std::string& strLocation, std::string& strWhy) {
+    strWhy.clear();
+    std::string strOutput;
+    const int intRet = fRunCommand({std::string(PRIM_DCMTK_BIN) + "/dcmsend", "-ll", "debug", "-aet", strAET, "-aec", strAEC,
+                                    strHIP, strPort, "+sd", strLocation, "+sp", "*.dcm"}, strOutput);
+    {
+        std::ofstream ofLog("/var/log/primal/prim_server_out.log", std::ios::app);
+        ofLog << strOutput;
+        if(!strOutput.empty() && strOutput.back() != '\n') {
+            ofLog << '\n';
+        }
+    }
+    //The summary's counts: "- sent to the peer : N", "* with status ERROR : N", "- NOT sent to the peer : N"...
+    long lngSent = 0, lngBad = 0;
+    std::istringstream issOut(strOutput);
+    std::string strLine;
+    while(std::getline(issOut, strLine)) {
+        const size_t posColon = strLine.rfind(':');
+        if(posColon == std::string::npos) {
+            continue;
+        }
+        const long lngCount = std::atol(strLine.c_str() + posColon + 1);
+        if(strLine.find("NOT sent to the peer") != std::string::npos
+           || strLine.find("with status ERROR") != std::string::npos
+           || strLine.find("with other status") != std::string::npos) {
+            lngBad += lngCount;
+        } else if(strLine.find("- sent to the peer") != std::string::npos) {
+            lngSent += lngCount;
+        }
+    }
+    if(intRet != 0) {
+        strWhy = "dcmsend failed (exit status " + std::to_string(intRet) + ")";
+    } else if(lngBad > 0) {
+        strWhy = std::to_string(lngBad) + " file(s) were not accepted by the destination";
+    } else if(lngSent == 0) {
+        strWhy = "dcmsend sent nothing";
+    }
+    //The last error line dcmsend wrote, for primal.log.
+    if(!strWhy.empty()) {
+        std::istringstream issErr(strOutput);
+        std::string strErr;
+        while(std::getline(issErr, strLine)) {
+            if(strLine.compare(0, 3, "E: ") == 0 || strLine.compare(0, 3, "F: ") == 0) {
+                strErr = strLine.substr(3);
+            }
+        }
+        if(!strErr.empty()) {
+            strWhy += ": " + strErr;
+        }
+    }
+    return strWhy.empty();
+}
+
+//A send that didn't go: count the attempt (send.sretry) and mark the error (send.serror).  The row stays
+//pending and is tried again after PRIM_SEND_RETRY_MINUTES, until the destination's send_retry attempts
+//have been made; then it is marked failed (complete = 2) and waits for a resend from the web page.
+static void fSendFailed(MYSQL* mconnect, const std::string& strID, const std::string& strPUID, const std::string& strAccn,
+                        const std::string& strSendName, const std::string& strSendRetry, const std::string& strWhy) {
+    int intMax = std::atoi(strSendRetry.c_str());
+    if(intMax < 1) {
+        intMax = PRIM_SEND_RETRIES;
+    }
+    int intTries = 1;
+    std::vector<std::vector<std::string>> vecRows;
+    if(fQueryRows(mconnect, "SELECT sretry FROM send WHERE id = '" + fSqlEscape(mconnect, strID) + "';", vecRows)
+       && !vecRows.empty() && !vecRows[0].empty()) {
+        intTries = std::atoi(vecRows[0][0].c_str()) + 1;
+    }
+    const bool bGiveUp = (intTries >= intMax);
+    const std::string strQuery = "UPDATE send SET serror = 1, sretry = " + std::to_string(intTries) + ", tendsend = NOW()"
+                                 + std::string(bGiveUp ? ", complete = 2" : "") + " WHERE id = '" + fSqlEscape(mconnect, strID) + "';";
+    if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+        fWriteLog(strPUID + " SEND  SQL Error: " + std::string(mysql_error(mconnect)) + " strQuery = " + strQuery + ".", "/var/log/primal/primal.log");
+    }
+    std::string strLogMessage = strPUID + " SEND  ERROR: sending " + strAccn + " to " + strSendName + " failed (attempt "
+                                + std::to_string(intTries) + " of " + std::to_string(intMax) + "): " + strWhy + ".";
+    if(bGiveUp) {
+        strLogMessage += "  Giving up; resend it from the web page once the problem is fixed.";
+    } else {
+        strLogMessage += "  Trying again in " + std::to_string(PRIM_SEND_RETRY_MINUTES) + " minutes.";
+    }
+    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+}
+
+//Connect to the HL7 database (mirth_primal), if this server has one.  Returns nullptr when it doesn't
+//exist (or this DB user can't see it) or can't be reached.  bFirst logs the outcome at startup;
+//later checks only log when it becomes available.
+static MYSQL* fConnectMirth(MYSQL* mconnect, bool bFirst) {
+    bool bExists = false;
+    if(mysql_query(mconnect, "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'mirth_primal';") == 0) {
+        if(MYSQL_RES* res = mysql_store_result(mconnect)) {
+            bExists = (mysql_num_rows(res) > 0);
+            mysql_free_result(res);
+        }
+    }
+    if(!bExists) {
+        if(bFirst) {
+            fWriteLog("SEND  No HL7 database (mirth_primal); HL7 matching is off.  Sends that wait for HL7 go out after 5 days or when resent.", "/var/log/primal/primal.log");
+        }
+        return nullptr;
+    }
+    MYSQL* mconnect2 = connectMainDB("mirth_primal", "SEND");
+    if(mconnect2) {
+        fWriteLog("SEND  Connected to the HL7 database (mirth_primal); HL7 matching is on.", "/var/log/primal/primal.log");
+    }
+    return mconnect2;
+}
+
+//A send's study: study_puid links the PUID to the study row's ID (study.ID, the auto-numbered key, not
+//the Study Instance UID), and that row has the accession number and organization.  An ID belongs to
+//exactly one organization's row.  The values are cleared first, so a send whose study can't be found
+//never reuses the previous send's.  Returns false if the study isn't found.
+static bool fSendStudyInfo(MYSQL* mconnect, const std::string& strPUID, std::string& strStudyID,
+                           std::string& strAccn, std::string& strOrg) {
+    strStudyID.clear();
+    strAccn.clear();
+    strOrg.clear();
+    const std::string strQuery = "SELECT s.ID, s.AccessionNum, s.org FROM study_puid sp JOIN study s ON s.ID = sp.studyID"
+                                 " WHERE sp.puid = '" + fSqlEscape(mconnect, strPUID) + "' ORDER BY s.ID DESC LIMIT 1;";
+    if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+        fWriteLog("SEND  SQL Error: " + std::string(mysql_error(mconnect)) + " strQuery = " + strQuery + ".", "/var/log/primal/primal.log");
+        return false;
+    }
+    MYSQL_RES* res = mysql_store_result(mconnect);
+    MYSQL_ROW row = res ? mysql_fetch_row(res) : NULL;
+    if(row) {
+        strStudyID = fRowStr(row, 0);
+        strAccn = fRowStr(row, 1);
+        strOrg = fRowStr(row, 2);
+    }
+    if(res) {
+        mysql_free_result(res);
+    }
+    return !strStudyID.empty();
+}
+
 void fSend() {
     std::string strRecNum, strAET, strFileExt, strHostName, strDateTime, strFullPath, strCmd, strSendType, strPrimalID, strReturn, strDate;
     std::string strLogMessage, strCMD, strID, strPUID, strServerName, strDestNum, strDest, strOrg, strStartSend, strEndSend, strImages, strError, strRetry, strComplete, strSendEncrypt, strSendCompress, strSendTimeout;
     std::string strQuery, strQuery2, strQuery3, strQuery4, strLocation, strSendPort, strSendHIP, strSendAEC, strSendAET, strStatus, strFKey, strFIV;
     std::string strSendOrder, strSendPass, strSendRetry, strSendCompression, strSendTimeOut, strSendOrg, strSendName, strRecId, strSendArcDir;
-    std::string strSendActive, strSendUser, strMPID, strAccn, strQuery5, strMPAccn, strNewAccn, strTime, strDestLocation, strStudyID, strFileName, strFileName2;
+    std::string strSendActive, strSendUser, strMPID, strAccn, strQuery5, strMPAccn, strNewAccn, strTime, strStudyID, strFileName, strFileName2;
 
-    int intNumRows, intStartSec, intNowSec, intDateCheck, intLC, intDone, intSend=0;
+    int intNumRows, intStartSec, intNowSec, intDateCheck, intLC, intSend=0;
 
     MYSQL *mconnect;
     MYSQL *mconnect2;
@@ -3465,58 +3672,31 @@ void fSend() {
     MYSQL_ROW row;
     MYSQL_ROW row2;
     MYSQL_ROW row3;
-    MYSQL_ROW row4;
     MYSQL_ROW row5;
 
     MYSQL_RES *result;
     MYSQL_RES *result2;
     MYSQL_RES *result3;
-    MYSQL_RES *result4;
     MYSQL_RES *result5;
 
     strLogMessage="Starting the send thread.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
-    mconnect=mysql_init(NULL);
-    mysql_options(mconnect,MYSQL_OPT_RECONNECT,"1");
-    if (!mconnect) {
-        strLogMessage="SEND  MySQL Initilization failed.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        return;
-    }
-    intLC=0;
-    intDone=0;
-    mconnect=mysql_real_connect(mconnect, mainDB.DBHOST.c_str(), mainDB.DBUSER.c_str(), mainDB.DBPASS.c_str(), mainDB.DBNAME.c_str(), mainDB.intDBPORT,NULL,0);
-    while ((intLC <= 5)  && (intDone = 0)) {
-        if (!mconnect) {
-            if(intLC <= 5) {
-                strLogMessage="SEND  MySQL connection failed.  'Trying again...";
-                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-            } else {
-                strLogMessage="SEND  MySQL connection failed.  'Out of retries!";
-                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                return;
-            }
-            std::this_thread::sleep_for (std::chrono::seconds(3));
-            mconnect=mysql_real_connect(mconnect, mainDB.DBHOST.c_str(), mainDB.DBUSER.c_str(), mainDB.DBPASS.c_str(), mainDB.DBNAME.c_str(), mainDB.intDBPORT,NULL,0);
-        } else {
-            intDone=1;
+    //The main database: without it nothing can be sent, so keep trying (every 10 seconds) until it's
+    //reachable or prim_server is stopping.  connectMainDB logs each failure.
+    while(!(mconnect = connectMainDB("", "SEND"))) {
+        for(int intWait = 0; intWait < 10 && !do_shutdown; intWait++) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
         }
-        intLC++;
+        if(do_shutdown) {
+            mysql_thread_end();
+            return;
+        }
     }
-    mconnect2=mysql_init(NULL);
-    mysql_options(mconnect2,MYSQL_OPT_RECONNECT,"1");
-    if (!mconnect2) {
-        strLogMessage="SEND  MySQL 2nd Initilization failed.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        return;
-    }
-    mconnect2=mysql_real_connect(mconnect2, mainDB.DBHOST.c_str(), mainDB.DBUSER.c_str(), mainDB.DBPASS.c_str(), "mirth_primal", mainDB.intDBPORT,NULL,0);
-    if (!mconnect2) {
-        strLogMessage="SEND  MySQL 2nd connection failed.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        return;
-    }
+    //The HL7 database (mirth_primal) is optional.  Without it the HL7 branch still sends manual resends
+    //(complete=6) and studies waiting more than 5 days, but can't match HL7 messages.  Checked again
+    //every 100 passes, so it is picked up if Mirth is installed later.
+    mconnect2 = fConnectMirth(mconnect, true);
 
     strRecNum = "1";
 
@@ -3524,7 +3704,7 @@ void fSend() {
     while (1) {
         //HL7 branch
         //Only this server's send rows: the study's files are on the server that received it.
-        strQuery = "SELECT send.id, send.puid, send.servername, send.tdestnum, send.tdest, send.tstartsend, send.complete FROM send WHERE send.complete > 4 AND send.servername = '" + fSqlEscape(mconnect, fServerName()) + "';";
+        strQuery = "SELECT send.id, send.puid, send.servername, send.tdestnum, send.tdest, send.tstartsend, send.complete, send.slocation FROM send WHERE send.complete > 4 AND send.servername = '" + fSqlEscape(mconnect, fServerName()) + "'" + strSendRetryWait + ";";
         mysql_query(mconnect, strQuery.c_str());
         if(*mysql_error(mconnect)) {
             strLogMessage="SEND  SQL Error: ";
@@ -3544,41 +3724,8 @@ void fSend() {
                     strDest = row[4];
                     strStartSend = row[5];
                     strComplete = row[6];
-                    strQuery = "SELECT studyID FROM study_puid WHERE puid = \"" + strPUID + "\";";
-                    mysql_query(mconnect, strQuery.c_str());
-                    if(*mysql_error(mconnect)) {
-                        strLogMessage="SEND  SQL Error: ";
-                        strLogMessage+=mysql_error(mconnect);
-                        strLogMessage+="strQuery = " + strQuery + ".";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    }
-                    result2 = mysql_store_result(mconnect);
-                    if(result2) {
-                        intNumRows = mysql_num_rows(result2);
-                        if(intNumRows > 0) {
-                            while ((row2 = mysql_fetch_row(result2))) {
-                                strStudyID = row2[0];
-                            }
-                        }
-                    }
-                    strQuery = "SELECT AccessionNum, org FROM study WHERE studyID = \"" + strStudyID + "\";";
-                    mysql_query(mconnect, strQuery.c_str());
-                    if(*mysql_error(mconnect)) {
-                        strLogMessage="SEND  SQL Error: ";
-                        strLogMessage+=mysql_error(mconnect);
-                        strLogMessage+="strQuery = " + strQuery + ".";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    }
-                    result3 = mysql_store_result(mconnect);
-                    if(result3) {
-                        intNumRows = mysql_num_rows(result3);
-                        if(intNumRows > 0) {
-                            while ((row3 = mysql_fetch_row(result3))) {
-                                strAccn = row3[0];
-                                strOrg = row3[1];
-                            }
-                        }
-                    }
+                    const std::string strSLocation = fRowStr(row, 7);
+                    fSendStudyInfo(mconnect, strPUID, strStudyID, strAccn, strOrg);
                     strLogMessage = strPUID + " SEND  Processing send for " + strAccn + ".";
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                     if(strAccn.size() > 3) {
@@ -3603,17 +3750,24 @@ void fSend() {
                         strLogMessage = strPUID + " SEND  Found " + strAccn + " truncated to " + strNewAccn + ", has been waiting to send for " + strTime + ".";
                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                     }
-                    strQuery5="SELECT * FROM rec WHERE accn = '" + strNewAccn + "' AND send_status=0 ORDER BY rec_date DESC;";
-                    mysql_query(mconnect2, strQuery5.c_str());
-                    if(*mysql_error(mconnect2)) {
-                        strLogMessage="SEND  SQL Error: ";
-                        strLogMessage+=mysql_error(mconnect);
-                        strLogMessage+="strQuery5 = " + strQuery5 + ".";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                    //Each send row is decided on its own.
+                    intSend = 0;
+                    strMPID.clear();
+                    //Look for its HL7 message, when the HL7 database is available.
+                    result5 = NULL;
+                    if(mconnect2) {
+                        strQuery5="SELECT * FROM rec WHERE accn = '" + fSqlEscape(mconnect2, strNewAccn) + "' AND send_status=0 ORDER BY rec_date DESC;";
+                        mysql_query(mconnect2, strQuery5.c_str());
+                        if(*mysql_error(mconnect2)) {
+                            strLogMessage="SEND  SQL Error: ";
+                            strLogMessage+=mysql_error(mconnect2);
+                            strLogMessage+="strQuery5 = " + strQuery5 + ".";
+                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                        }
+                        result5 = mysql_store_result(mconnect2);
                     }
-                    result5 = mysql_store_result(mconnect2);
-                    if(result5) {
-                        intNumRows = mysql_num_rows(result5);
+                    {
+                        intNumRows = result5 ? mysql_num_rows(result5) : 0;
                         if(intNumRows > 0) {
                             while ((row5 = mysql_fetch_row(result5))) {
                                 //We have an unsent match in primal and mirth_primal.  Let's send it.
@@ -3640,6 +3794,10 @@ void fSend() {
                                 intSend = 3;
                             }
                         }
+                        if(result5) {
+                            mysql_free_result(result5);
+                            result5 = NULL;
+                        }
                         if(intSend > 0) {
                             strQuery2="SELECT * FROM conf_send WHERE conf_send_id = " + strDestNum + " limit 1;";
                             mysql_query(mconnect, strQuery2.c_str());
@@ -3654,28 +3812,31 @@ void fSend() {
                                 intNumRows = mysql_num_rows(result2);
                                 if(intNumRows > 0) {
                                     while ((row2 = mysql_fetch_row(result2))) {
-                                        strRecId = row2[1];
-                                        strSendName = row2[2];
-                                        strSendOrg = row2[3];
-                                        strSendAET = row2[4];
-                                        strSendAEC = row2[5];
-                                        strSendHIP = row2[6];
-                                        strSendType = row2[7];
-                                        strSendPort = row2[8];
-                                        strSendTimeOut = row2[9];
-                                        strSendCompression = row2[10];
-                                        strSendRetry = row2[11];
-                                        strSendUser = row2[12];
-                                        strSendPass = row2[13];
-                                        strSendOrder = row2[14];
-                                        strSendActive = row2[15];
+                                        //By column name: conf_send's column order differs between databases.
+                                        std::map<std::string, std::string> mapSend = fRowMap(result2, row2);
+                                        strRecId = mapSend["conf_rec_id"];
+                                        strSendName = mapSend["send_name"];
+                                        strSendOrg = mapSend["send_org"];
+                                        strSendAET = mapSend["send_aet"];
+                                        strSendAEC = mapSend["send_aec"];
+                                        strSendHIP = mapSend["send_hip"];
+                                        strSendType = mapSend["send_type"];
+                                        strSendPort = mapSend["send_port"];
+                                        strSendTimeOut = mapSend["send_time_out"];
+                                        strSendCompression = mapSend["send_comp_level"];
+                                        strSendRetry = mapSend["send_retry"];
+                                        strSendUser = mapSend["send_username"];
+                                        strSendPass = mapSend["send_password"];
+                                        strSendOrder = mapSend["send_order"];
+                                        strSendActive = mapSend["active"];
                                         strLogMessage = strPUID + " SEND  " + strAccn + " Sending to AET " + strSendAET;
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                     }
-                                    //mysql_free_result(result2);
+                                    mysql_free_result(result2);
                                 } else {
                                     strLogMessage = strPUID + " SEND  " + strAccn + " No destination found.  Not sending.";
                                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                    mysql_free_result(result2);
                                     continue;
                                 }
                             } else {
@@ -3708,6 +3869,20 @@ void fSend() {
                                     while ((row3 = mysql_fetch_row(result3))) {
                                         strLocation = row3[0];
                                     }
+                                    mysql_free_result(result3);
+                                    //This destination's own folder (its copy, if processing made one) when the send row has it;
+                                    //resends and older rows without one use the destination's copy in out_dir
+                                    //(<PUID>.<dest>, where a script rule such as the key image script puts
+                                    //what it makes) or <PUID>, as the regular branch does, and otherwise the
+                                    //study's image location.
+                                    if(!strSLocation.empty() && fs::is_directory(strSLocation)) {
+                                        strLocation = strSLocation;
+                                    } else {
+                                        const std::string strDir = fSendDir(mconnect, strPUID, strDestNum);
+                                        if(!strDir.empty()) {
+                                            strLocation = strDir;
+                                        }
+                                    }
                                     if(strcmp(strOrg.c_str(), strSendOrg.c_str()) != 0) {
                                         strLogMessage = strPUID + " SEND  " + strAccn + " is not for this organization.  Not sending.";
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -3716,12 +3891,16 @@ void fSend() {
                                         strLogMessage = strPUID + " SEND  Sending " + strAccn + " to " + strSendHIP + " at location " + strLocation + ".";
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                         fWriteLog(strLogMessage, "/var/log/primal/prim_server_out.log");
-                                        strCMD = std::string(PRIM_DCMTK_BIN) + "/dcmsend -ll debug -aet " + strSendAET + " -aec " + strSendAEC + " " + strSendHIP + " " + strSendPort + " " + strLocation + "/*.dcm >> /var/log/primal/prim_server_out.log 2>&1";
-                                        //fWriteLog(strCMD, "/var/log/primal/primal.log");
-                                        strStatus = exec(strCMD.c_str());
+                                        std::string strWhy;
+                                        if(!fDcmSend(strSendAET, strSendAEC, strSendHIP, strSendPort, strLocation, strWhy)) {
+                                            //Not sent: the HL7 message stays unsent and the study stays where it is,
+                                            //so the next attempt finds both again.
+                                            fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry, strWhy);
+                                            continue;
+                                        }
                                         strLogMessage = strPUID + " SEND  Finished sending " + strAccn + " to " + strSendHIP + ".";
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                        strQuery4 = "UPDATE send SET complete = 1, tendsend = NOW() WHERE id = '" + strID + "';";
+                                        strQuery4 = "UPDATE send SET complete = 1, serror = 0, tendsend = NOW() WHERE id = '" + strID + "';";
                                         mysql_query(mconnect, strQuery4.c_str());
                                         if(*mysql_error(mconnect)) {
                                             strLogMessage="SEND  SQL Error: ";
@@ -3738,46 +3917,26 @@ void fSend() {
                                             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                         }
                                         //fWriteLog(strQuery4, "/var/log/primal/primal.log");
-                                        strQuery4 = "UPDATE rec SET send_status = 1 WHERE id = '" + strMPID + "';";
-                                        mysql_query(mconnect2, strQuery4.c_str());
-                                        if(*mysql_error(mconnect2)) {
-                                            strLogMessage="SEND  SQL Error: ";
-                                            strLogMessage+=mysql_error(mconnect2);
-                                            strLogMessage+="strQuery4 = " + strQuery4 + ".";
-                                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                        }
-                                        //fWriteLog(strQuery4, "/var/log/primal/primal.log");
-                                        strQuery = "SELECT sent_directory FROM conf_rec WHERE conf_rec_id = " + strRecId + " limit 1;";
-                                        mysql_query(mconnect, strQuery.c_str());
-                                        if(*mysql_error(mconnect)) {
-                                            strLogMessage="SEND  SQL Error: ";
-                                            strLogMessage+=mysql_error(mconnect);
-                                            strLogMessage+="strQuery = " + strQuery + ".";
-                                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                        }
-                                        result4 = mysql_store_result(mconnect);
-                                        if(result4) {
-                                            intNumRows = mysql_num_rows(result4);
-                                            if(intNumRows > 0) {
-                                                while ((row4 = mysql_fetch_row(result4))) {
-                                                    strDestLocation = row4[0];
-                                                    const char* source_dir = strLocation.c_str();
-                                                    const char* destination_dir = strDestLocation.c_str();
-                                                    if (std::rename(source_dir, destination_dir) != 0) {
-                                                        strLogMessage = "Failed to move directory";
-                                                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                                    } else {
-                                                        strLogMessage = "Successfully moved " + std::string(source_dir) + " directory to " + std::string(destination_dir) + ".";
-                                                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                                    }
-                                                }
+                                        //Mark the HL7 message sent, when this send came from one.
+                                        if(mconnect2 && intSend == 1 && !strMPID.empty()) {
+                                            strQuery4 = "UPDATE rec SET send_status = 1 WHERE id = '" + fSqlEscape(mconnect2, strMPID) + "';";
+                                            mysql_query(mconnect2, strQuery4.c_str());
+                                            if(*mysql_error(mconnect2)) {
+                                                strLogMessage="SEND  SQL Error: ";
+                                                strLogMessage+=mysql_error(mconnect2);
+                                                strLogMessage+="strQuery4 = " + strQuery4 + ".";
+                                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                             }
                                         }
-                                        //Need to move study to sent directory
+                                        //Move the study to the receiver's sent_dir once nothing else is waiting to
+                                        //send it (the same step the regular branch uses; it also updates the
+                                        //image and send locations).
+                                        fMoveStudyToSent(mconnect, strPUID, fServerName());
                                     }
                                 } else {
                                     strLogMessage = strPUID + " SEND  " + strAccn + " No images found.  Not sending.";
                                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                    mysql_free_result(result3);
                                 }
                             } else {
                                 strLogMessage = strPUID + " SEND  " + strAccn + " No results found for image query.  Not sending.";
@@ -3791,10 +3950,12 @@ void fSend() {
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                 }
             }
+            mysql_free_result(result);
+            result = NULL;
         }
         //Regular branch
         //Only this server's send rows: the study's files are on the server that received it.
-        strQuery = "SELECT id, puid, servername, tdestnum, tdest, tstartsend, complete, slocation FROM send WHERE complete = 0 AND servername = '" + fSqlEscape(mconnect, fServerName()) + "';";
+        strQuery = "SELECT id, puid, servername, tdestnum, tdest, tstartsend, complete, slocation FROM send WHERE complete = 0 AND servername = '" + fSqlEscape(mconnect, fServerName()) + "'" + strSendRetryWait + ";";
         mysql_query(mconnect, strQuery.c_str());
         if(*mysql_error(mconnect)) {
             strLogMessage="SEND  SQL Error: ";
@@ -3814,41 +3975,7 @@ void fSend() {
                     strDest = row[4];
                     strStartSend = row[5];
                     strComplete = row[6];
-                    strQuery = "SELECT studyID FROM study_puid WHERE puid = \"" + strPUID + "\";";
-                    mysql_query(mconnect, strQuery.c_str());
-                    if(*mysql_error(mconnect)) {
-                        strLogMessage="SEND  SQL Error: ";
-                        strLogMessage+=mysql_error(mconnect);
-                        strLogMessage+="strQuery = " + strQuery + ".";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    }
-                    result2 = mysql_store_result(mconnect);
-                    if(result2) {
-                        intNumRows = mysql_num_rows(result2);
-                        if(intNumRows > 0) {
-                            while ((row2 = mysql_fetch_row(result2))) {
-                                strStudyID = row2[0];
-                            }
-                        }
-                    }
-                    strQuery = "SELECT AccessionNum, org FROM study WHERE studyID = \"" + strStudyID + "\";";
-                    mysql_query(mconnect, strQuery.c_str());
-                    if(*mysql_error(mconnect)) {
-                        strLogMessage="SEND  SQL Error: ";
-                        strLogMessage+=mysql_error(mconnect);
-                        strLogMessage+="strQuery = " + strQuery + ".";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    }
-                    result3 = mysql_store_result(mconnect);
-                    if(result3) {
-                        intNumRows = mysql_num_rows(result3);
-                        if(intNumRows > 0) {
-                            while ((row3 = mysql_fetch_row(result3))) {
-                                strAccn = row3[0];
-                                strOrg = row3[1];
-                            }
-                        }
-                    }
+                    fSendStudyInfo(mconnect, strPUID, strStudyID, strAccn, strOrg);
 
                     strLogMessage = strPUID + " SEND  Processing send for " + strAccn + ".";
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -3869,30 +3996,34 @@ void fSend() {
                         intNumRows = mysql_num_rows(result2);
                         if(intNumRows > 0) {
                             while ((row2 = mysql_fetch_row(result2))) {
-                                strRecId = row2[1];
-                                strSendName = row2[2];
-                                strSendOrg = row2[3];
-                                strSendAET = row2[4];
-                                strSendAEC = row2[5];
-                                strSendHIP = row2[6];
-                                strSendType = row2[7];
-                                strSendArcDir = row2[8];
-                                strSendPort = row2[9];
-                                strSendTimeOut = row2[10];
-                                strSendCompression = row2[11];
-                                strSendRetry = row2[12];
-                                strSendUser = row2[13];
-                                strSendPass = row2[14];
-                                strSendOrder = row2[15];
-                                strSendEncrypt = row2[16];
-                                strSendActive = row2[17];
+                                //By column name: conf_send's column order differs between databases
+                                //(older ones have no send_arc_dir).
+                                std::map<std::string, std::string> mapSend = fRowMap(result2, row2);
+                                strRecId = mapSend["conf_rec_id"];
+                                strSendName = mapSend["send_name"];
+                                strSendOrg = mapSend["send_org"];
+                                strSendAET = mapSend["send_aet"];
+                                strSendAEC = mapSend["send_aec"];
+                                strSendHIP = mapSend["send_hip"];
+                                strSendType = mapSend["send_type"];
+                                strSendArcDir = mapSend["send_arc_dir"];
+                                strSendPort = mapSend["send_port"];
+                                strSendTimeOut = mapSend["send_time_out"];
+                                strSendCompression = mapSend["send_comp_level"];
+                                strSendRetry = mapSend["send_retry"];
+                                strSendUser = mapSend["send_username"];
+                                strSendPass = mapSend["send_password"];
+                                strSendOrder = mapSend["send_order"];
+                                strSendEncrypt = mapSend["send_encrypt"];
+                                strSendActive = mapSend["active"];
                                 strLogMessage = strPUID + " SEND  " + strAccn + " Sending to AET " + strSendAET;
                                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                             }
-                            //mysql_free_result(result2);
+                            mysql_free_result(result2);
                         } else {
                             strLogMessage = strPUID + " SEND  " + strAccn + " No destination found.  Not sending.";
                             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                            mysql_free_result(result2);
                             continue;
                         }
                     } else {
@@ -3927,6 +4058,8 @@ void fSend() {
                     }
                     if(!strLocation.empty()) {
                         {
+                            //Why the send failed; empty when it worked.
+                            std::string strFailWhy;
                             if(strSendType == "1") {
                                 //Dicom type.  Studies in temporary storage are plaintext .dcm, but a
                                 //study may also contain file_crypto-encrypted files (e.g. retrieved
@@ -3967,11 +4100,11 @@ void fSend() {
                                     strLogMessage = strPUID + " SEND  Sending " + strAccn + " to " + strSendHIP + " at location " + strLocation + ".";
                                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                     fWriteLog(strLogMessage, "/var/log/primal/prim_server_out.log");
-                                    strCMD = std::string(PRIM_DCMTK_BIN) + "/dcmsend -ll debug -aet " + strSendAET + " -aec " + strSendAEC + " " + strSendHIP + " " + strSendPort + " " + strLocation + "/*.dcm >> /var/log/primal/prim_server_out.log 2>&1";
-                                    strStatus = exec(strCMD.c_str());
+                                    fDcmSend(strSendAET, strSendAEC, strSendHIP, strSendPort, strLocation, strFailWhy);
                                 } else {
                                     strLogMessage = strPUID + " SEND  ERROR: send aborted; could not decrypt all files (fail closed).";
                                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                    strFailWhy = "could not decrypt all files";
                                 }
                                 //Remove any temporary plaintext we created, leaving the .enc originals.
                                 for (const auto& p : vecTempDec) {
@@ -3990,7 +4123,7 @@ void fSend() {
                                 //Archive type: encrypt the study with file_crypto, then copy the
                                 //encrypted copy to the configured archive directory (send_arc_dir).
                                 //The original study at strLocation is left untouched for the normal
-                                //post-send flow (move to sent_directory).
+                                //post-send flow (move to sent_dir).
                                 strLogMessage = strPUID + " SEND  Archiving " + strAccn + " (encrypting with file_crypto) to " + strSendArcDir + ".";
                                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                 try {
@@ -4037,6 +4170,7 @@ void fSend() {
                                     } else {
                                         strLogMessage = strPUID + " SEND  ERROR: archive aborted; nothing copied (fail closed).";
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                        strFailWhy = "archive aborted; not every file could be encrypted";
                                     }
 
                                     //Remove the .enc temporaries from the working location, leaving the
@@ -4049,11 +4183,17 @@ void fSend() {
                                     //Master key unavailable, host identity/TLS check failed, etc.  Fail closed.
                                     strLogMessage = strPUID + " SEND  ERROR: archive encryption aborted (master key unavailable?): " + e.what();
                                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                    strFailWhy = "archive encryption aborted: " + std::string(e.what());
                                 }
+                            }
+                            if(!strFailWhy.empty()) {
+                                //Not sent: tried again later, and the study stays where it is.
+                                fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry, strFailWhy);
+                                continue;
                             }
                             strLogMessage = strPUID + " SEND  Finished sending " + strAccn + " to " + strSendHIP + ".";
                             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            strQuery4 = "UPDATE send SET complete = 1, tendsend = NOW() WHERE id = '" + strID + "';";
+                            strQuery4 = "UPDATE send SET complete = 1, serror = 0, tendsend = NOW() WHERE id = '" + strID + "';";
                             mysql_query(mconnect, strQuery4.c_str());
                             if(*mysql_error(mconnect)) {
                                 strLogMessage="SEND  SQL Error: ";
@@ -4068,6 +4208,8 @@ void fSend() {
                     } else {
                         strLogMessage = strPUID + " SEND  " + strAccn + " Study folder not found (see above).  Not sending.";
                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                        fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry, "study folder not found");
+                        continue;
                     }
                     strLogMessage = strPUID + " SEND  Send processing complete.";
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -4076,13 +4218,16 @@ void fSend() {
         }
         mysql_free_result(result);
         if(do_shutdown) {
-            mysql_library_end();
+            //main() ends the MySQL library once every thread has stopped.
+            mysql_close(mconnect2);
+            mysql_close(mconnect);
+            mysql_thread_end();
             return;
         }
         intSend=0;
-        if(intLC == 100) {
-            strLogMessage = "SEND  Sleeping for 5 minutes.";
-            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        if(intLC == 100 && !mconnect2) {
+            //Every 100 passes (about 5 minutes): has the HL7 database appeared?
+            mconnect2 = fConnectMirth(mconnect, false);
         }
         std::this_thread::sleep_for (std::chrono::seconds(3));
         if(intLC > 99) {
@@ -4127,7 +4272,10 @@ int main(int argc, char* argv[]) {
         action.sa_handler = signal_handler2;
         sigemptyset(&action.sa_mask);
         action.sa_flags = 0;
+        //SIGINT is Ctrl-C; SIGTERM is what "systemctl stop" (and the web page's Stop/Restart) sends.
+        //Both let the threads finish their current step and stop the storescp listeners.
         sigaction(SIGINT, &action, NULL);
+        sigaction(SIGTERM, &action, NULL);
     }
 
     if(argc > 1 && std::string(argv[1]) == "-tc") {
@@ -4198,10 +4346,12 @@ int main(int argc, char* argv[]) {
         std::this_thread::sleep_for(std::chrono::seconds(3));
     }
 
+    fWriteLog("Shutdown requested; finishing the current work and stopping the receivers.", "/var/log/primal/primal.log");
     fRecShutdown();
     receive.join();
     process.join();
     send.join();
+    fWriteLog("prim_server stopped.", "/var/log/primal/primal.log");
 
     mysql_library_end();
     return 0;

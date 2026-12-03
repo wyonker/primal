@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 20
-#2026-12-02
+#Version 21
+#2026-12-03
 # Author:  Will Yonker
 # License GPLv3
 
@@ -593,23 +593,29 @@ echo "Compiling PRIMAL services for this platform"
 	systemctl start prim_process_server.service
 	systemctl enable prim_process_server.service
 
-	if [ -e "/etc/systemd/system/prim_server.service" ]
-	then
-		rm -f /etc/systemd/system/prim_server.service
-	fi
-	echo "[Unit]" > /etc/systemd/system/prim_server.service
-	echo "Description = PRIMAL Server service" >> /etc/systemd/system/prim_server.service
-	echo "After = network.target" >> /etc/systemd/system/prim_server.service
-	echo "" >> /etc/systemd/system/prim_server.service
-	echo "[Service]" >> /etc/systemd/system/prim_server.service
-	echo "ExecStart = /usr/local/bin/prim_server" >> /etc/systemd/system/prim_server.service
-	echo "Restart=always" >> /etc/systemd/system/prim_server.service
-	echo "" >> /etc/systemd/system/prim_server.service
-	echo "[Install]" >> /etc/systemd/system/prim_server.service
-	echo "WantedBy = multi-user.target" >> /etc/systemd/system/prim_server.service
-    systemctl daemon-reload
-	systemctl start prim_server.service
+	#prim_server stops cleanly on SIGTERM: it stops its storescp listeners and lets each thread finish
+	#its current step.  KillMode=mixed sends SIGTERM to prim_server only, so it can do that itself;
+	#anything still running after TimeoutStopSec (longer than the 10-minute script-rule timeout) is
+	#killed.  The web page's Start/Stop/Restart uses systemctl through /etc/sudoers.d/primal.
+	cat > /etc/systemd/system/prim_server.service <<'UNIT'
+[Unit]
+Description=PRIMAL Server
+Wants=network-online.target
+After=network-online.target mariadb.service
+
+[Service]
+ExecStart=/usr/local/bin/prim_server
+Restart=always
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=11min
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+	systemctl daemon-reload
 	systemctl enable prim_server.service
+	systemctl restart prim_server.service
 
     systemctl daemon-reload
 
@@ -757,16 +763,36 @@ echo "Check if Apache config files are modified"
 		echo "Good, /home/dicom is in the Apache configuration file."
 	fi
 
-echo "Checking if apache is in the sudoers file"
-	ISINSUDOERS=`cat /etc/sudoers|grep -e apache -e startup.bash|wc -l`
-	if [ $ISINSUDOERS -lt 1 ]
+echo "Allowing the web interface to start, stop and restart prim_server"
+	#Only these exact systemctl commands, in a drop-in file checked with visudo before it is installed.
+	#apache can't change what they run, unlike the old rule for /home/dicom/startup.bash.
+	SUDOTMP=`mktemp`
+	cat > "$SUDOTMP" <<'SUDO'
+# PRIMAL web interface: start, stop and restart prim_server (setup_restart.php).  Installed by install.bash.
+Cmnd_Alias PRIMAL_SERVICE = /usr/bin/systemctl --no-block start prim_server.service,                             /usr/bin/systemctl --no-block stop prim_server.service,                             /usr/bin/systemctl --no-block restart prim_server.service,                             /usr/bin/systemctl reset-failed prim_server.service
+apache ALL=(root) NOPASSWD: PRIMAL_SERVICE
+SUDO
+	if visudo -cqf "$SUDOTMP"
 	then
-		echo "Adding apache to sudoers file"
-		chmod 755 /etc/sudoers
-		echo "apache ALL=(ALL) NOPASSWD: /home/dicom/startup.bash" >> /etc/sudoers
-		chmod 400 /etc/sudoers
+		install -o root -g root -m 0440 "$SUDOTMP" /etc/sudoers.d/primal
+		echo "Installed /etc/sudoers.d/primal"
 	else
-		echo "Good apache is in the sudoers file already"
+		echo "Error:  /etc/sudoers.d/primal failed the visudo check; the web page can't control prim_server."
+	fi
+	rm -f "$SUDOTMP"
+	#Remove the old rule that let apache run /home/dicom/startup.bash (a script apache owns) as root.
+	if grep -q "^apache ALL=(ALL) NOPASSWD: /home/dicom/startup.bash$" /etc/sudoers
+	then
+		SUDOTMP=`mktemp`
+		grep -v "^apache ALL=(ALL) NOPASSWD: /home/dicom/startup.bash$" /etc/sudoers > "$SUDOTMP"
+		if visudo -cqf "$SUDOTMP"
+		then
+			install -o root -g root -m 0440 "$SUDOTMP" /etc/sudoers
+			echo "Removed the old startup.bash rule from /etc/sudoers"
+		else
+			echo "Error:  could not remove the old startup.bash rule from /etc/sudoers; please remove it with visudo."
+		fi
+		rm -f "$SUDOTMP"
 	fi
 
 echo "Modifying Firewalld"

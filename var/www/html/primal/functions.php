@@ -1,7 +1,7 @@
 <?php
 	// License GPLv3
-	//Version 1.00.11
-	//2026-07-28
+	//Version 1.00.12
+	//2026-12-03
 
 function Display_Header() {
 	header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -372,5 +372,55 @@ function Check_DB_Version() {
 		header('Location: error.php?e=4');
 		exit;
 	}
+}
+
+//prim_server runs as the systemd service prim_server.service.  Status is read without privileges;
+//start, stop and restart go through sudo, which allows apache exactly these commands
+//(in /etc/sudoers.d/primal, installed by install.bash).  --no-block returns at once, so the page doesn't
+//wait while prim_server finishes its current work; the page then refreshes until it has settled.
+function fPrimServerStatus() {
+	$arrStatus = array('ActiveState' => 'unknown', 'SubState' => '', 'MainPID' => '0',
+		'ActiveEnterTimestamp' => '', 'InactiveEnterTimestamp' => '', 'Result' => '', 'LoadState' => '');
+	$arrOut = array();
+	$intRet = 0;
+	exec('/usr/bin/systemctl show prim_server.service --no-pager -p ActiveState,SubState,MainPID,ActiveEnterTimestamp,InactiveEnterTimestamp,Result,LoadState 2>&1', $arrOut, $intRet);
+	foreach($arrOut as $strLine) {
+		$intPos = strpos($strLine, '=');
+		if($intPos !== false && array_key_exists(substr($strLine, 0, $intPos), $arrStatus)) {
+			$arrStatus[substr($strLine, 0, $intPos)] = substr($strLine, $intPos + 1);
+		}
+	}
+	return $arrStatus;
+}
+
+//$strAction is start, stop or restart.  Returns '' on success, otherwise the error to show.
+function fPrimServerControl($strAction) {
+	$arrCommands = array(
+		'start'   => array('/usr/bin/systemctl reset-failed prim_server.service',
+		                   '/usr/bin/systemctl --no-block start prim_server.service'),
+		'stop'    => array('/usr/bin/systemctl --no-block stop prim_server.service'),
+		'restart' => array('/usr/bin/systemctl reset-failed prim_server.service',
+		                   '/usr/bin/systemctl --no-block restart prim_server.service'));
+	if(!array_key_exists($strAction, $arrCommands)) {
+		return 'Unknown action.';
+	}
+	foreach($arrCommands[$strAction] as $intLC => $strCMD) {
+		$arrOut = array();
+		$intRet = 0;
+		exec('sudo -n ' . $strCMD . ' 2>&1', $arrOut, $intRet);
+		//reset-failed fails harmlessly when the service hasn't failed; only the last command counts.
+		if($intRet != 0 && $intLC == count($arrCommands[$strAction]) - 1) {
+			$strError = trim(implode("\n", $arrOut));
+			if(strpos($strError, 'password') !== false || strpos($strError, 'not allowed') !== false) {
+				$strError .= "\nThe web server isn't allowed to control prim_server.  Re-run install.bash, or check /etc/sudoers.d/primal.";
+			}
+			return $strError;
+		}
+	}
+	//Goes to the system journal (journalctl -t primal-web).
+	openlog('primal-web', LOG_PID, LOG_USER);
+	syslog(LOG_NOTICE, 'prim_server ' . $strAction . ' requested by web user ' . $_SESSION['login_username'] . ' from ' . $_SERVER['REMOTE_ADDR'] . '.');
+	closelog();
+	return '';
 }
 ?>
