@@ -1,0 +1,18 @@
+# PRIMAL Server (packaged by primal-server).
+# prim_server stops cleanly on SIGTERM: it stops its storescp listeners and lets each thread finish its
+# current step.  KillMode=mixed sends SIGTERM to prim_server only, so it can do that itself; anything still
+# running after TimeoutStopSec (longer than the 10-minute script-rule timeout) is killed.
+[Unit]
+Description=PRIMAL Server
+Wants=network-online.target
+After=network-online.target mariadb.service
+
+[Service]
+ExecStart=/opt/primal/bin/prim_server
+Restart=always
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=11min
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,26 @@
 <?php
 	// License GPLv3
-	//Version 1.00.12
+	//Version 1.00.13
 	//2026-12-03
+
+//Where PRIMAL is installed (prim_server, the DCMTK programs, script rules) and where it keeps study data
+//by default.  The install folder is fixed (prim_server is built for it).  The data folder can be set with
+//PRIMALDATA=<folder> in /etc/primal/primal.db; it is only the default offered for new receivers and
+//destinations, since each one's folders are stored with it.
+function fPrimalConfValue($strName, $strDefault) {
+	$strFile = @file_get_contents('/etc/primal/primal.db');
+	if($strFile !== false && preg_match('/^[ \t]*' . preg_quote($strName, '/') . '[ \t]*=[ \t]*(\/[^\s]*)[ \t\r]*$/m', $strFile, $arrMatch)) {
+		return rtrim($arrMatch[1], '/');
+	}
+	return $strDefault;
+}
+if(!defined('PRIMAL_ROOT')) {
+	define('PRIMAL_ROOT', '/opt/primal');
+	define('PRIMAL_BIN', PRIMAL_ROOT . '/bin');
+	define('PRIMAL_DCMTK_ETC', PRIMAL_ROOT . '/etc/dcmtk');
+	define('PRIMAL_SCRIPTS', PRIMAL_ROOT . '/scripts');
+	define('PRIMAL_DATA', fPrimalConfValue('PRIMALDATA', '/var/opt/primal'));
+}
 
 function Display_Header() {
 	header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );

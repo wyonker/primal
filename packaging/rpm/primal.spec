@@ -1,0 +1,159 @@
+# Version 1.00.02
+# 2026-12-03
+# PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
+# Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
+
+%global primal_root /opt/primal
+%global primal_data /var/opt/primal
+%global dcmtk_version 3.7.1
+%global debug_package %{nil}
+# DCMTK's libraries are private to primal-dcmtk, which doesn't advertise them; prim_server requires
+# primal-dcmtk by version instead of the libraries by soname.
+%global __requires_exclude ^lib(dcm|of|ijg|i2d|cmr)[A-Za-z0-9_]*\\.so.*$
+%{!?primal_version:%{error:Build with build_rpms.bash, or pass --define "primal_version <version>"}}
+
+Name:           primal
+Version:        %{primal_version}
+Release:        1%{?dist}
+Summary:        PRIMAL DICOM receiver, processor and router
+License:        GPL-3.0-or-later
+URL:            https://github.com/wyonker/primal
+Source0:        primal-%{version}.tar.gz
+
+BuildRequires:  gcc-c++
+BuildRequires:  primal-dcmtk-devel = %{dcmtk_version}
+BuildRequires:  mariadb-connector-c-devel
+BuildRequires:  pcre2-devel
+BuildRequires:  openssl-devel
+BuildRequires:  systemd-rpm-macros
+
+%description
+PRIMAL receives DICOM studies, applies rules to them and sends them on.
+
+%package server
+Summary:        PRIMAL server (prim_server)
+Requires:       primal-dcmtk%{?_isa} = %{dcmtk_version}
+# get_key_image.bash and the database setup use the mysql client and curl.
+Requires:       mariadb
+Requires:       curl
+# primal_db (database backup, upgrade and restore) gzips its dumps.
+Requires:       gzip
+Requires(pre):  shadow-utils
+Recommends:     mariadb-server
+%{?systemd_requires}
+
+%description server
+prim_server receives studies (DICOM listeners and watched folders), runs each receiver's rules and
+sends studies to their destinations, holding them for an HL7 final report where configured.  It
+removes sent studies after each receiver's retention period.  Programs are in %{primal_root}, study
+data in %{primal_data}, configuration in /etc/primal and logs in /var/log/primal.
+
+%package web
+Summary:        PRIMAL web interface
+BuildArch:      noarch
+Requires:       primal-server = %{version}-%{release}
+# httpd creates the apache user the web files belong to.
+Requires(pre):  httpd
+Requires:       httpd
+Requires:       php
+Requires:       php-mysqlnd
+Requires:       sudo
+
+%description web
+The PRIMAL web pages, in /var/www/html/primal: studies, receivers, destinations and rules, resending,
+and starting and stopping prim_server.
+
+%prep
+%autosetup
+
+%build
+cd home/source
+g++ %{optflags} -std=c++20 -pthread -DPRIMAL_WITH_MYSQL -I%{primal_root}/include $(mariadb_config --cflags) \
+    -o prim_server prim_server.cpp file_crypto.cpp \
+    %{build_ldflags} -L%{primal_root}/lib64 -Wl,-rpath,%{primal_root}/lib64 \
+    -ldcmdata -loflog -lofstd -loficonv $(mariadb_config --libs) -lssl -lcrypto -lrt -lpcre2-8
+
+%install
+# The programs find the private libraries through the RPATH /opt/primal/lib64; EL10's rpath check
+# calls any RPATH outside the system folders invalid (0x0002).
+export QA_RPATHS=$(( 0x0002 ))
+# Server
+install -D -m 0755 home/source/prim_server %{buildroot}%{primal_root}/bin/prim_server
+install -D -m 0755 home/source/get_key_image.bash %{buildroot}%{primal_root}/scripts/get_key_image.bash
+install -D -m 0644 home/dicom/install/install.sql %{buildroot}%{primal_root}/share/install.sql
+install -D -m 0755 home/dicom/install/primal_db.bash %{buildroot}%{primal_root}/bin/primal_db
+install -D -m 0644 packaging/rpm/README.rpm %{buildroot}%{primal_root}/share/README.rpm
+install -D -m 0644 packaging/rpm/prim_server.service %{buildroot}%{_unitdir}/prim_server.service
+install -D -m 0640 etc/primal/primal.db %{buildroot}%{_sysconfdir}/primal/primal.db
+install -D -m 0644 etc/primal/primal.version %{buildroot}%{_sysconfdir}/primal/primal.version
+install -D -m 0644 etc/primal/keyimage.conf.example %{buildroot}%{_sysconfdir}/primal/keyimage.conf.example
+install -D -m 0644 packaging/rpm/primal.logrotate %{buildroot}%{_sysconfdir}/logrotate.d/primal
+install -D -m 0644 packaging/rpm/primal-profile.sh %{buildroot}%{_sysconfdir}/profile.d/primal.sh
+for DIR in inbound processing outbound sent hold error archive
+do
+    install -d -m 0755 %{buildroot}%{primal_data}/$DIR
+done
+install -d -m 0755 %{buildroot}%{_localstatedir}/log/primal
+# Web
+install -d -m 0755 %{buildroot}/var/www/html/primal/tmp
+install -m 0644 var/www/html/primal/*.php var/www/html/primal/*.css %{buildroot}/var/www/html/primal/
+# The pages, except config.php (the database login, kept on upgrade).
+(cd %{buildroot} && ls var/www/html/primal/*.php var/www/html/primal/*.css | grep -v "/config.php$" | sed "s|^|/|") > web.files
+install -D -m 0440 packaging/rpm/primal.sudoers %{buildroot}%{_sysconfdir}/sudoers.d/primal
+
+%pre server
+# primal.db (database login) is readable by this group; primal-web adds apache to it.
+getent group primal >/dev/null || groupadd -r primal
+exit 0
+
+%post server
+%systemd_post prim_server.service
+
+%preun server
+%systemd_preun prim_server.service
+
+%postun server
+%systemd_postun_with_restart prim_server.service
+
+%post web
+# The web pages read primal.db (database version, data folder).
+if getent passwd apache >/dev/null && ! id -nG apache | grep -qw primal
+then
+    usermod -a -G primal apache
+fi
+systemctl try-restart httpd.service >/dev/null 2>&1 || :
+
+%files server
+%license LICENSE
+%dir %{primal_root}/scripts
+%{primal_root}/bin/prim_server
+%{primal_root}/scripts/get_key_image.bash
+%{primal_root}/share/install.sql
+%{primal_root}/bin/primal_db
+%doc %{primal_root}/share/README.rpm
+%{_unitdir}/prim_server.service
+%dir %{_sysconfdir}/primal
+%attr(0640,root,primal) %config(noreplace) %{_sysconfdir}/primal/primal.db
+%{_sysconfdir}/primal/primal.version
+%{_sysconfdir}/primal/keyimage.conf.example
+%config(noreplace) %{_sysconfdir}/logrotate.d/primal
+%{_sysconfdir}/profile.d/primal.sh
+%dir %{primal_data}
+%dir %{primal_data}/inbound
+%dir %{primal_data}/processing
+%dir %{primal_data}/outbound
+%dir %{primal_data}/sent
+%dir %{primal_data}/hold
+%dir %{primal_data}/error
+%dir %{primal_data}/archive
+%dir %{_localstatedir}/log/primal
+
+%files web -f web.files
+%dir /var/www/html/primal
+%attr(0640,root,apache) %config(noreplace) /var/www/html/primal/config.php
+%attr(0755,apache,apache) %dir /var/www/html/primal/tmp
+%attr(0440,root,root) %config(noreplace) %{_sysconfdir}/sudoers.d/primal
+
+%changelog
+* Thu Dec 03 2026 Will Yonker - %{primal_version}-1
+- First packaged release: /opt/primal layout, prim_server with retention, web start/stop through systemd.

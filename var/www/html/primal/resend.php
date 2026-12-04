@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.07
-	//2026-12-01
+	//Version 1.00.08
+	//2026-12-03
 	session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -207,7 +207,7 @@ if($ISERROR != 1) {
 						} else {
 							$strEXT = ".dcm";
 						}
-						exec("/usr/local/bin/storescu -ll " . $_SESSION['PRILL'] . " -aet " . $_SESSION['AET'] . " -xf /usr/local/etc/dcmtk/storescu.cfg Default -aec " . $_SESSION['PRIDESTAEC'][$intLC1] . " " . $_SESSION['PRIDESTHIP'][$intLC1] . " " . $_SESSION['PRIDESTPORT'][$intLC1] . " " . $_SESSION['ilocation'] . "/*" . $strEXT . " 2>&1", $return, $retval);
+						exec(PRIMAL_BIN . "/storescu -ll " . $_SESSION['PRILL'] . " -aet " . $_SESSION['AET'] . " -xf " . PRIMAL_DCMTK_ETC . "/storescu.cfg Default -aec " . $_SESSION['PRIDESTAEC'][$intLC1] . " " . $_SESSION['PRIDESTHIP'][$intLC1] . " " . $_SESSION['PRIDESTPORT'][$intLC1] . " " . $_SESSION['ilocation'] . "/*" . $strEXT . " 2>&1", $return, $retval);
 						$intLC3=0;
 						$handle = fopen($_SESSION['PRILOGDIR'] . "/" . $_SESSION['PRILFOUT'], 'a');
 						if($handle !== FALSE) {
@@ -393,7 +393,7 @@ if($ISERROR == 1) {
 	$query="select * from image where puid = '" . $_GET['p'] . "' and SOPIUID = '" . $_GET['v'] . "' limit 1;";
 	$result = $conn->query($query);
 	while($row = mysqli_fetch_assoc($result)) {
-		exec("/usr/local/bin/dcmdump " . $row['ilocation'] . "/" . $row['ifilename'] . " 2>&1", $return, $retval);
+		exec(PRIMAL_BIN . "/dcmdump " . $row['ilocation'] . "/" . $row['ifilename'] . " 2>&1", $return, $retval);
 		$intLC3=0;
 		$strOutput.='<table style="width: 100%"><tr><th>Series Description</th><th>Image number</th></tr>';
 		$strOutput.='<tr><td>' . $SERIUID[$intSel]['SeriesDesc'] . "</td><td>" . '(' . $intNumInSer . ' of ' . $SERIUID[$intSel]['numimg'] . ')' . "</td></tr></table>";
@@ -424,7 +424,7 @@ if($ISERROR == 1) {
 	}
 	$strOutput.="</td></tr></table>";
 	while($row = mysqli_fetch_assoc($result)) {
-		exec("/usr/local/bin/dcmj2pnm +oj " . $row['ilocation'] . "/" . $row['ifilename'] . " /var/www/html/primal/tmp/" . $row['ifilename'] . ".jpg 2>&1", $return, $retval);
+		exec(PRIMAL_BIN . "/dcmj2pnm +oj " . $row['ilocation'] . "/" . $row['ifilename'] . " /var/www/html/primal/tmp/" . $row['ifilename'] . ".jpg 2>&1", $return, $retval);
 		$strOutput.='<img src="/primal/tmp/' . $row['ifilename'] . '.jpg" alt="Image" width="600">';
 		$strOutput.="<br>";
 	}

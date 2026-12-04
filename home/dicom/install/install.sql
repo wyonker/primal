@@ -1,3 +1,6 @@
+-- Version 1.01.01
+-- 2026-12-03
+-- Default receiver and archive folders are under /var/opt/primal.
 DROP DATABASE IF EXISTS primal;
 CREATE DATABASE IF NOT EXISTS primal;
 use primal;
@@ -148,19 +151,19 @@ create table conf_rec (conf_rec_id bigint(20) UNSIGNED UNIQUE not null AUTO_INCR
 	conf_server varchar(128) not null default 'localhost',
 	rec_type varchar(32) not null default '1',
 	rec_port int(5) default 2000,
-	rec_dir varchar(128) not null default '/home/dicom/receive',
+	rec_dir varchar(128) not null default '/var/opt/primal/inbound',
 	rec_log_full_path varchar(128) not null default '/var/log/primal/receive.log',
 	rec_log_level varchar(32) not null default 'debug',
 	rec_aet varchar(32) not null default 'PRIMAL',
 	rec_time_out int(5) not null default 10,
-	proc_dir varchar(128) not null default '/home/dicom/process',
+	proc_dir varchar(128) not null default '/var/opt/primal/processing',
 	proc_log_full_path varchar(128) not null default '/var/log/primal/process.log',
-	out_dir varchar(128) not null default '/home/dicom/send',
+	out_dir varchar(128) not null default '/var/opt/primal/outbound',
 	rec_comp_level int(5) not null default 6,
 	out_log_full_path varchar(128) not null default '/var/log/primal/send.log',
-	sent_dir varchar(128) not null default '/home/dicom/sent',
-	hold_dir varchar(128) not null default '/home/dicom/hold',
-	error_dir varchar(128) not null default '/home/dicom/error',
+	sent_dir varchar(128) not null default '/var/opt/primal/sent',
+	hold_dir varchar(128) not null default '/var/opt/primal/hold',
+	error_dir varchar(128) not null default '/var/opt/primal/error',
 	dupe int(5) not null default 0,
 	pass_through int(1) not null default 0,
 	ret_period int(10) not null default 4320,
@@ -187,7 +190,7 @@ create table conf_send (conf_send_id int(10) UNSIGNED UNIQUE not null AUTO_INCRE
   	send_aec varchar(32) not null default 'PRIMAL',
 	send_hip varchar(32) not null default '0.0.0.0',
 	send_type varchar(32) not null default 'dicom',
-	send_arc_dir varchar(256) not null default '/home/dicom/archive',
+	send_arc_dir varchar(256) not null default '/var/opt/primal/archive',
 	send_port int(5) default 2000,
 	send_time_out int(5) not null default 10,
 	send_comp_level int(5) not null default 0,
@@ -274,7 +277,7 @@ create index image_puid_indx on image(puid);
 create index series_modality on series(Modality);
 insert into config (conf_name, conf_value) values ('use_db', '0');
 insert into config (conf_name, conf_value) values ('DBVER', '2');
-INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/home/dicom/receive', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/home/dicom/process', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/home/dicom/send', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/home/dicom/sent', hold_dir = '/home/dicom/hold', error_dir = '/home/dicom/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
+INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
 INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = 'dicom', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;
 
@@ -290,8 +293,8 @@ create table rec (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
     send_date datetime not null default "1970-01-01 00:00:00",
     send_status int not null default 0,
     INDEX accn (accn));
-grant all privileges on mirth_primal.* to 'primal'@'localhost' identified by 'primal' with grant option;
-grant all privileges on mirth_primal.* to 'mirth'@'localhost' with grant option;
+-- No logins are created here.  install.bash (or, with the RPMs, the administrator) grants PRIMAL's
+-- login primal.* and mirth_primal.*, and Mirth Connect's 'mirth' login mirth_primal.* when it exists.
 
 DROP DATABASE IF EXISTS primpsg;
 CREATE DATABASE IF NOT EXISTS primpsg;

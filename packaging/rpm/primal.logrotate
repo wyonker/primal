@@ -1,0 +1,9 @@
+/var/log/primal/*.log {
+    missingok
+    notifempty
+    compress
+    copytruncate
+    maxsize 1G
+    rotate 5
+    weekly
+}

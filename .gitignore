@@ -3,3 +3,6 @@
 /dcmtk-*.tar.gz
 /dcmtk-*.tar.gz.part
 /dcmtk-*/
+
+# RPM build output (packaging/rpm/build_rpms.bash)
+/packaging/rpm/out/

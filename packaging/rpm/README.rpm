@@ -1,0 +1,53 @@
+PRIMAL from RPM packages
+Version 1.00.02, 2026-12-03
+
+Packages
+  primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
+  primal-server  prim_server (/opt/primal/bin), script rules (/opt/primal/scripts), the prim_server
+                 service, /etc/primal, study folders in /var/opt/primal, logs in /var/log/primal.
+  primal-web     The web pages in /var/www/html/primal and the sudo rule that lets them start, stop
+                 and restart prim_server.
+
+New server
+  1. dnf install primal-server primal-web mariadb-server
+  2. Create the databases (primal, mirth_primal, primpsg) and the login.  primal_db creates them,
+     or, on a server that already has them, backs them up and keeps their rows (see Updates):
+       systemctl enable --now mariadb
+       /opt/primal/bin/primal_db upgrade
+       mysql -e "CREATE USER 'primal'@'localhost' IDENTIFIED BY '<password>';
+                 GRANT ALL ON primal.* TO 'primal'@'localhost';
+                 GRANT ALL ON mirth_primal.* TO 'primal'@'localhost';"
+     With Mirth Connect, also grant its login the HL7 database:
+       mysql -e "GRANT ALL ON mirth_primal.* TO 'mirth'@'localhost';"
+  3. Put that login in /etc/primal/primal.db (DBUSER, DBPASS) and in
+     /var/www/html/primal/config.php ($DBUser, $DBPass, $DBName).
+  4. Several servers sharing one database: give each a SERVERNAME= in /etc/primal/primal.db before
+     starting it.  On a single server it may be left out and the hostname is used, unless the
+     hostname is a generic one such as localhost.localdomain: then set SERVERNAME= as well.
+  5. systemctl enable --now prim_server
+  6. Set up receivers and destinations in the web interface (http://<server>/primal/).  Their folders
+     default to /var/opt/primal.
+
+Server set up by install.bash
+  The packages use the same folders as install.bash 22.  Before installing them, remove
+  /etc/systemd/system/prim_server.service (install.bash's copy, which would override the packaged one)
+  and run systemctl daemon-reload.  A server still using /home/dicom is moved with migrate_layout.bash
+  from the PRIMAL source.
+
+Updates
+  dnf upgrade primal-*   restarts prim_server.  primal.db, config.php, the sudo rule and DCMTK's .cfg
+  files keep local changes (a changed packaged version is saved next to them as .rpmnew).
+  When an update changes the database layout (install.sql), run afterwards:
+       primal_db upgrade
+  It stops prim_server (and Mirth Connect), backs up the three databases, loads the new layout and
+  puts every row back; if anything fails, it puts the databases back as they were.  Running it when
+  nothing changed costs only that short stop.  The same tool:
+       primal_db backup             back up the databases (prim_server keeps running)
+       primal_db list               list the backups
+       primal_db restore <folder>   put the databases back as they were in that backup
+  Backups are in /var/opt/primal/db_backup, readable by root only (they hold patient information),
+  and are never removed automatically.
+
+Removing
+  dnf remove primal-web primal-server primal-dcmtk leaves the database, /etc/primal/primal.db changes,
+  study data and database backups in /var/opt/primal, and the logs.

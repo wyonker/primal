@@ -1,5 +1,5 @@
 #!/bin/bash
-#Version 2.00.00
+#Version 2.00.01
 #2026-12-03
 # Author:  Will Yonker
 # License GPLv3
@@ -12,7 +12,7 @@
 # the HL7 "final" arrives (prim_server's send thread releases it).  The presentation state itself is never
 # sent: prim_server doesn't queue the receiver's own destinations when a script has queued sends.
 #
-# Called by prim_server as a script rule (Tag = get_key_image.bash, in /usr/local/scripts):
+# Called by prim_server as a script rule (Tag = get_key_image.bash, in /opt/primal/scripts):
 #     get_key_image.bash <study folder> <PUID>
 # with PRIMAL_SERVERNAME in the environment.  The key images are written to <study folder>.<destination>
 # (e.g. .../proc/3_20261203_101500123.2), which prim_server moves with the study (out_dir, then sent_dir)
@@ -30,7 +30,7 @@ umask 077
 
 CONF=${PRIMAL_KEYIMAGE_CONF:-/etc/primal/keyimage.conf}
 DBCONF=${PRIMAL_DB_CONF:-/etc/primal/primal.db}
-DCMTK_BIN=${PRIMAL_DCMTK_BIN:-/usr/local/bin}
+DCMTK_BIN=${PRIMAL_DCMTK_BIN:-/opt/primal/bin}
 GSPS_CLASS="1.2.840.10008.5.1.4.1.1.11.1"
 
 STUDYDIR=${1:-}

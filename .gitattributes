@@ -5,3 +5,4 @@
 *.sql               text eol=lf
 etc/primal/*        text eol=lf
 var/spool/cron/*    text eol=lf
+packaging/rpm/* text eol=lf

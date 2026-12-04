@@ -87,7 +87,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.03.14";
+const std::string strVersionNum = "4.05.00";
 const std::string strVersionDate = "2026-12-03";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -249,14 +249,19 @@ std::string exec(const char* cmd) {
     return result;
 }
 
-//Where DCMTK is installed.  install.bash builds DCMTK and runs its "make install" into /usr/local,
-//so its programs are in /usr/local/bin.  Its .cfg files are in a folder named for the version
-//(/usr/local/etc/dcmtk-3.7.1); install.bash points the /usr/local/etc/dcmtk symlink at it.
+//Where PRIMAL is installed (the primal-server and primal-dcmtk packages, or install.bash): prim_server
+//and the DCMTK programs in <root>/bin, script rules in <root>/scripts.  DCMTK's "make install" puts its
+//.cfg files in a folder named for the version (<root>/etc/dcmtk-3.7.1); install.bash points the
+//<root>/etc/dcmtk symlink at it.  Study data is not here: each receiver's folders are in conf_rec
+//(by default under /var/opt/primal).
+#ifndef PRIM_ROOT
+#define PRIM_ROOT "/opt/primal"
+#endif
 #ifndef PRIM_DCMTK_BIN
-#define PRIM_DCMTK_BIN "/usr/local/bin"
+#define PRIM_DCMTK_BIN PRIM_ROOT "/bin"
 #endif
 #ifndef PRIM_DCMTK_ETC
-#define PRIM_DCMTK_ETC "/usr/local/etc/dcmtk"
+#define PRIM_DCMTK_ETC PRIM_ROOT "/etc/dcmtk"
 #endif
 
 int fRunCommand(const std::vector<std::string>& vecArgs, std::string& strOutput, int intTimeoutSeconds = 0,
@@ -1645,7 +1650,7 @@ int fRuleDateTime(const std::string& strPUID, const ProcRule& rule, const fs::pa
 
 //Script rules run a program from this folder; the rule's Tag is its file name.
 #ifndef PRIM_SCRIPT_DIR
-#define PRIM_SCRIPT_DIR "/usr/local/scripts"
+#define PRIM_SCRIPT_DIR PRIM_ROOT "/scripts"
 #endif
 //How long a script may run before it is stopped (and the rule fails).
 #ifndef PRIM_SCRIPT_TIMEOUT
@@ -4241,6 +4246,201 @@ void fSend() {
     return;
 }
 
+//Retention: how often the retention thread looks at this server's sent folders, in seconds.
+#ifndef PRIM_AGE_INTERVAL
+#define PRIM_AGE_INTERVAL 300
+#endif
+
+//A folder name a study of receiver strRecID has in sent_dir: its PUID (<rec>_<YYYYMMDD>_<9 digits>) or a
+//destination's copy of it (<PUID>.<dest>).  Anything else in the folder is never touched.
+static bool fIsStudyFolder(const std::string& strName, const std::string& strRecID, std::string& strPUID) {
+    const std::string strPrefix = strRecID + "_";
+    if(strName.compare(0, strPrefix.size(), strPrefix) != 0) {
+        return false;
+    }
+    size_t pos = strPrefix.size();
+    auto digits = [&](size_t n) {
+        for(size_t i = 0; i < n; i++, pos++) {
+            if(pos >= strName.size() || !isdigit(static_cast<unsigned char>(strName[pos]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if(!digits(8) || pos >= strName.size() || strName[pos++] != '_' || !digits(9)) {
+        return false;
+    }
+    strPUID = strName.substr(0, pos);
+    if(pos == strName.size()) {
+        return true;
+    }
+    if(strName[pos++] != '.' || pos == strName.size()) {
+        return false;
+    }
+    while(pos < strName.size()) {
+        if(!isdigit(static_cast<unsigned char>(strName[pos++]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+//A folder path without trailing slashes or "." and ".." parts, for comparing receiver folders.
+static std::string fNormDir(const std::string& strDir) {
+    std::string strNorm = fs::path(strDir).lexically_normal().string();
+    while(strNorm.size() > 1 && strNorm.back() == '/') {
+        strNorm.pop_back();
+    }
+    return strNorm;
+}
+
+//One retention pass over this server's receivers.  A receiver's ret_period is how many minutes a study is
+//kept in its sent_dir after it has been sent: -1 keeps it forever, 0 removes it at the next pass.  A
+//study's age there is the time since its folder was moved into sent_dir (the folder's status-change
+//time, which the move sets), as age.bash did.  Removed studies keep their database rows; their image
+//and send locations are cleared, as age2.bash did.
+static void fAgePass(MYSQL* mconnect) {
+    static std::set<std::string> setWarned;   //Receivers already warned about, so each warning is logged once.
+    const std::string strServer = fSqlEscape(mconnect, fServerName());
+    std::vector<std::vector<std::string>> vecRecs;
+    if(!fQueryRows(mconnect, "SELECT conf_rec_id, conf_name, ret_period, sent_dir, rec_dir, proc_dir, out_dir, hold_dir, error_dir"
+                             " FROM conf_rec WHERE conf_server = '" + strServer + "' AND conf_name NOT LIKE '!%';", vecRecs)) {
+        return;
+    }
+    for(const auto& rec : vecRecs) {
+        if(rec.size() < 9 || do_shutdown) {
+            continue;
+        }
+        const std::string& strRecID = rec[0];
+        const std::string& strName = rec[1];
+        auto warnOnce = [&](const std::string& strWhy) {
+            if(setWarned.insert(strRecID + ":" + strWhy).second) {
+                fWriteLog("AGE  Receiver " + strName + " (" + strRecID + "): " + strWhy + "  Not removing anything for it.", "/var/log/primal/primal.log");
+            }
+        };
+        long lngKeep = 0;
+        try {
+            size_t pos = 0;
+            lngKeep = std::stol(rec[2], &pos);
+            if(pos != rec[2].size()) {
+                throw std::invalid_argument("trailing");
+            }
+        } catch(const std::exception&) {
+            warnOnce("ret_period '" + rec[2] + "' is not a whole number of minutes.");
+            continue;
+        }
+        if(lngKeep < 0) {
+            continue;   //Keep forever.
+        }
+        const std::string strSent = fNormDir(rec[3]);
+        if(strSent.empty() || strSent[0] != '/' || strSent == "/") {
+            warnOnce("sent_dir '" + rec[3] + "' is not a usable folder.");
+            continue;
+        }
+        bool bShared = false;
+        for(size_t i = 4; i <= 8; i++) {
+            if(!rec[i].empty() && fNormDir(rec[i]) == strSent) {
+                bShared = true;
+            }
+        }
+        if(bShared) {
+            //Studies there may not have been sent yet.
+            warnOnce("sent_dir " + strSent + " is also one of its receive, processing, outbound, hold or error folders.");
+            continue;
+        }
+        std::error_code ec;
+        if(!fs::is_directory(strSent, ec)) {
+            continue;
+        }
+
+        const time_t tNow = time(nullptr);
+        long lngRemoved = 0;
+        std::vector<fs::path> vecOld;
+        for(fs::directory_iterator it(strSent, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            std::string strPUID;
+            const std::string strEntry = it->path().filename().string();
+            if(!fIsStudyFolder(strEntry, strRecID, strPUID)) {
+                continue;
+            }
+            struct stat st;
+            //lstat: a link is never followed, and a link isn't a study folder.
+            if(lstat(it->path().c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+                continue;
+            }
+            if((tNow - st.st_ctime) / 60 >= lngKeep) {
+                vecOld.push_back(it->path());
+            }
+        }
+        for(const fs::path& pathOld : vecOld) {
+            if(do_shutdown) {
+                break;
+            }
+            std::string strPUID;
+            fIsStudyFolder(pathOld.filename().string(), strRecID, strPUID);
+            const std::string strPUIDSql = fSqlEscape(mconnect, strPUID);
+            //A study that has a send waiting (a resend queued from the web page, say) is left for now.
+            std::vector<std::vector<std::string>> vecCount;
+            if(!fQueryRows(mconnect, "SELECT COUNT(*) FROM send WHERE puid = '" + strPUIDSql + "' AND servername = '" + strServer
+                                     + "' AND (complete = 0 OR complete > 4);", vecCount)
+               || vecCount.empty() || vecCount[0].empty() || vecCount[0][0] != "0") {
+                continue;
+            }
+            fs::remove_all(pathOld, ec);
+            if(ec) {
+                fWriteLog(strPUID + " AGE  Could not remove " + pathOld.string() + ": " + ec.message() + ".", "/var/log/primal/primal.log");
+                continue;
+            }
+            lngRemoved++;
+            //The locations as prim_server stored them: the receiver's sent_dir as written in conf_rec, plus the folder.
+            std::set<std::string> setPaths = { pathOld.string(), (fs::path(rec[3]) / pathOld.filename()).string(), rec[3] + pathOld.filename().string() };
+            std::string strIn;
+            for(const std::string& strPath : setPaths) {
+                strIn += (strIn.empty() ? "'" : ", '") + fSqlEscape(mconnect, strPath) + "'";
+            }
+            for(const std::string& strQuery : {
+                    "UPDATE image SET ilocation = NULL WHERE puid = '" + strPUIDSql + "' AND servername = '" + strServer + "' AND ilocation IN (" + strIn + ");",
+                    "UPDATE send SET slocation = NULL WHERE puid = '" + strPUIDSql + "' AND servername = '" + strServer + "' AND slocation IN (" + strIn + ");" }) {
+                if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+                    fWriteLog(strPUID + " AGE  SQL Error: " + std::string(mysql_error(mconnect)) + " Query: " + strQuery, "/var/log/primal/primal.log");
+                }
+            }
+            fWriteLog(strPUID + " AGE  Removed " + pathOld.string() + " (receiver " + strName + " keeps sent studies " + std::to_string(lngKeep) + " minutes).", "/var/log/primal/primal.log");
+        }
+        if(lngRemoved > 0) {
+            fWriteLog("AGE  Receiver " + strName + ": removed " + std::to_string(lngRemoved) + " study folder(s) from " + strSent + ".", "/var/log/primal/primal.log");
+        }
+    }
+}
+
+//The retention thread: a pass every PRIM_AGE_INTERVAL seconds, starting a minute after prim_server starts.
+void fAge() {
+    fWriteLog("Starting the retention thread.", "/var/log/primal/primal.log");
+    MYSQL* mconnect = nullptr;
+    auto wait = [](int intSeconds) {
+        for(int i = 0; i < intSeconds && !do_shutdown; i++) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    };
+    wait(std::min(60, PRIM_AGE_INTERVAL));
+    while(!do_shutdown) {
+        if(mconnect && mysql_ping(mconnect) != 0) {
+            mysql_close(mconnect);
+            mconnect = nullptr;
+        }
+        if(!mconnect) {
+            mconnect = connectMainDB("", "AGE");
+        }
+        if(mconnect) {
+            fAgePass(mconnect);
+        }
+        wait(PRIM_AGE_INTERVAL);
+    }
+    if(mconnect) {
+        mysql_close(mconnect);
+    }
+    mysql_thread_end();
+}
+
 void signal_handler(int signal) {
     std::cout << "Rereading configuration files." << std::endl;
     //Need to reload configuration files
@@ -4341,6 +4541,7 @@ int main(int argc, char* argv[]) {
     std::thread receive(fEndReceive);
     std::thread process(fProcess);
     std::thread send(fSend);
+    std::thread age(fAge);
 
     while( !do_shutdown ) {
         std::this_thread::sleep_for(std::chrono::seconds(3));
@@ -4351,6 +4552,7 @@ int main(int argc, char* argv[]) {
     receive.join();
     process.join();
     send.join();
+    age.join();
     fWriteLog("prim_server stopped.", "/var/log/primal/primal.log");
 
     mysql_library_end();

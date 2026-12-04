@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.00.14
+	//Version 1.00.15
 	//2026-12-03
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -16,7 +16,7 @@ if ($_SESSION['active'] != '1')
     exit();
 }
 
-$arrFiles = scandir("/usr/local/scripts/");
+$arrFiles = is_dir(PRIMAL_SCRIPTS) ? scandir(PRIMAL_SCRIPTS) : array();
 
 $strOption = "";
 foreach($arrFiles as $strFile) {
@@ -702,7 +702,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<tr><td>' . 'Port number to listen on (not used for directory type)' . '</td>';
 		echo '<td><input type="text" name="rec_port" value="2000"></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for receiver data' . '</td>';
-		echo '<td><input type="text" name="rec_dir" value="/home/dicom/inbound/"></td></tr>';
+		echo '<td><input type="text" name="rec_dir" value="' . PRIMAL_DATA . '/inbound/"></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path + filename for receiver logs' . '</td>';
 		echo '<td><input type="text" name="rec_log_full_path" value="/var/log/primal/in.log"></td></tr>';
 		echo '<tr><td>' . '<label for="rec_log_level">Log Level:</label></td><td>';
@@ -719,19 +719,19 @@ if($_GET['action'] == 'Rec') {
 		echo '<tr><td>' . 'Time Out (seconds)' . '</td>';
 		echo '<td><input type="text" name="rec_time_out" value="30" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for moving data to for processing' . '</td>';
-		echo '<td><input type="text" name="proc_dir" value="/home/dicom/processing/" /></td></tr>';
+		echo '<td><input type="text" name="proc_dir" value="' . PRIMAL_DATA . '/processing/" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path + filename for processing logs' . '</td>';
 		echo '<td><input type="text" name="proc_log_full_path" value="/var/log/primal/process.log" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for moving outging data to' . '</td>';
-		echo '<td><input type="text" name="out_dir" value="/home/dicom/outbound/" /></td></tr>';
+		echo '<td><input type="text" name="out_dir" value="' . PRIMAL_DATA . '/outbound/" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path + filename for outgoing logs' . '</td>';
 		echo '<td><input type="text" name="out_log_full_path" value="/var/log/primal/out.log" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for sent files' . '</td>';
-		echo '<td><input type="text" name="sent_dir" value="/home/dicom/sent/" /></td></tr>';
+		echo '<td><input type="text" name="sent_dir" value="' . PRIMAL_DATA . '/sent/" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for held files' . '</td>';
-		echo '<td><input type="text" name="hold_dir" value="/home/dicom/hold/" /></td></tr>';
+		echo '<td><input type="text" name="hold_dir" value="' . PRIMAL_DATA . '/hold/" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for errored files' . '</td>';
-		echo '<td><input type="text" name="error_dir" value="/home/dicom/error/" /></td></tr>';
+		echo '<td><input type="text" name="error_dir" value="' . PRIMAL_DATA . '/error/" /></td></tr>';
 		echo '<tr><td>' . '<label for="dupe">Deduplication (WARNING!  This is a CPU hog):</label></td><td>';
 		echo '<select name="dupe" id="dupe">';
 		echo '<option value="1">Yes</option>';
@@ -1192,7 +1192,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="4">Archive</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Directory Path for Archive:</td>';
-		echo '<td><input type="text" name="send_arc_dir" value="/home/dicom/archive/" /></td></tr>';
+		echo '<td><input type="text" name="send_arc_dir" value="' . PRIMAL_DATA . '/archive/" /></td></tr>';
 		echo '<tr><td>' . 'Encrypt on store?:</td><td>';
 		echo '<select name="send_encrypt" id="send_encrypt" default=2>';
 		echo '<option value="1">Yes</option>';

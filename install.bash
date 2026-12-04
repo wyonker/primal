@@ -1,10 +1,20 @@
 #!/bin/bash
-#Version 21
+#Version 23
 #2026-12-03
 # Author:  Will Yonker
 # License GPLv3
 
+# Layout (version 22 and later):
+#   /opt/primal          programs: bin/ (prim_server and the DCMTK tools), lib64/, etc/dcmtk, share/,
+#                        scripts/ (script rules)
+#   /var/opt/primal      study data: inbound/, processing/, outbound/, sent/, hold/, error/, archive/
+#   /etc/primal          configuration;  /var/log/primal  logs
+# A server set up by an older install.bash (everything under /home/dicom) is moved with
+# migrate_layout.bash, run once after this script.
+
 CURDIR=`pwd`
+PRIMAL_ROOT="/opt/primal"
+PRIMAL_DATA="/var/opt/primal"
 
 # DCMTK is downloaded and built by this script.  It is pinned to one tested release; to upgrade,
 # change the version and SHA-256 together, after testing prim_server against the new release.
@@ -16,7 +26,9 @@ DCMTK_BUILD="dcmtk-${DCMTK_VERSION}-build"
 # DCMTK's "make install" puts everything under this prefix: programs in bin, libraries in lib64,
 # .cfg files in etc/dcmtk-<version> and dictionaries in share/dcmtk-<version>.  prim_server and the
 # web pages use $DCMTK_PREFIX/bin and $DCMTK_PREFIX/etc/dcmtk (a symlink to the current version).
-DCMTK_PREFIX="/usr/local"
+# PRIMAL's own copy, so it never mixes with another DCMTK on the server; its programs find its
+# libraries through their built-in run path (RPATH), not the system library path.
+DCMTK_PREFIX="$PRIMAL_ROOT"
 ISNEW=3
 
 clear
@@ -83,10 +95,16 @@ then
 	echo "AlmaLinux 9 found."
 	OSVER=2
 fi
+TEMPOSVER=`grep -c "AlmaLinux release 10" /etc/redhat-release`
+if [ $TEMPOSVER -gt 0 ]
+then
+	echo "AlmaLinux 10 found."
+	OSVER=10
+fi
 sleep 3
 if [ $OSVER -lt 1 ]
 then
-	echo "This script is for CentOS 7, RHEL 7, RHEL 8, RHEL 9, RHEL 10 or AlmaLinux 9.  Exiting..."
+	echo "This script is for CentOS 7, RHEL 7, RHEL 8, RHEL 9, RHEL 10, AlmaLinux 9 or AlmaLinux 10.  Exiting..."
 	exit 1
 fi
 
@@ -121,28 +139,25 @@ then
 fi
 
 echo "Finding g++"
+#prim_server needs C++20: use the newest g++ found, version 10 or later.
 GPATH="0"
-LIST=`find / -name "g++" -type f`
+GVERSION=0
+LIST=`find / -xdev -name "g++" -type f 2>/dev/null`
 for i in $LIST
 do
-	THISVERSION=`$i -v 2>&1|tail -1|cut -d " " -f3|cut -d '.' -f1`
-	if [ $THISVERSION -ge 8 ]
+	THISVERSION=`$i -dumpversion 2>/dev/null|cut -d '.' -f1`
+	if [ -n "$THISVERSION" ] && [ "$THISVERSION" -ge 10 ] 2>/dev/null && [ "$THISVERSION" -gt $GVERSION ]
 	then
 		GPATH=$i
-		echo "Using $i"
+		GVERSION=$THISVERSION
 	fi
 done
 if [ "$GPATH" == "0" ]
 then
-	echo "ERROR:  No g++ found that is version 8 or higher.  Exiting..."
+	echo "ERROR:  No g++ found that is version 10 or higher (prim_server needs C++20).  Exiting..."
 	exit 1
 fi
-
-echo "Installing pstreams library."
-	git clone git://git.code.sf.net/p/pstreams/code pstreams
-	mkdir -p /usr/include/pstreams
-	cp pstreams/pstream.h  /usr/include/pstreams/
-	sleep 1
+echo "Using $GPATH (version $GVERSION)"
 
 echo "Restarting MariaDB"
 	systemctl enable mariadb.service
@@ -247,188 +262,66 @@ echo "Changing ownership and permissions on /etc/primal to apache (for web edits
 	chown apache.apache -R /etc/primal
 	chmod 755 -R /etc/primal
 
-if [ $OSVER -ge 8]
+#prim_server is started by systemd (prim_server.service, below).  Remove what earlier versions added to
+#start the old receiver pipeline at boot and to run its helpers from cron.
+if [ -e "/etc/rc.d/rc.local" ] && grep -q "/home/dicom/startup.bash" /etc/rc.d/rc.local
 then
-	systemctl enable rc-local.service
-	systemctl start rc-local.service
+	echo "Removing the old PRIMAL startup lines from rc.local"
+	sed -i '\#/home/dicom/startup.bash#d; /^ulimit -q 3276800$/d' /etc/rc.d/rc.local
+fi
+if [ -e "/var/spool/cron/root" ] && grep -q "rec_check" /var/spool/cron/root
+then
+	echo "Removing rec_check from root's crontab"
+	sed -i '/rec_check/d' /var/spool/cron/root
+fi
+#prim_server removes old studies from each receiver's sent folder itself (the receiver's "Store sent files"
+#setting, ret_period, in minutes), so age.bash, which used the old primal.conf's PRIRET days, is removed.
+if [ -e "/var/spool/cron/root" ] && grep -q "age.bash" /var/spool/cron/root
+then
+	echo "Removing age.bash from root's crontab: prim_server now removes old sent studies, using each"
+	echo "receiver's 'Store sent files' setting (minutes) on the web page."
+	sed -i '/age.bash/d' /var/spool/cron/root
 fi
 
-if [ ! -e "/etc/rc.d/rc.local" ]
-then
-	echo "rc.local file does not exist.  Creating it."
-	touch /etc/rc.d/rc.local
-	echo "#!/bin/bash" >> /etc/rc.d/rc.local
-	sleep 1
-	if [ ! -e "/etc/rc.d/rc.local" ]
-	then
-		echo "rc.local files STILL does not exist.  Exiting..."
-		exit 1
-	fi
-else
-	echo "Good, rc.local file exists."
-	sleep 1
-fi
-chmod 755 /etc/rc.d/rc.local
-systemctl start rc-local
-systemctl enable rc-local
-
-ISINSTARTUP=`cat /etc/rc.d/rc.local|grep "/home/dicom/startup.bash start"|wc -l`
-if [ $ISINSTARTUP -lt 1 ]
-then
-	echo "Inserting PRIMAL startup script..."
-	echo "ulimit -q 3276800" >> /etc/rc.d/rc.local
-	echo "sleep 60" >> /etc/rc.d/rc.local
-	echo "/home/dicom/startup.bash start ALL" >> /etc/rc.d/rc.local
-	ISINSTARTUP=`cat /etc/rc.d/rc.local|grep "/home/dicom/startup.bash start ALL"|wc -l`
-	if [ $ISINSTARTUP -gt 0 ]
-	then
-		echo "Added to rc.local file."
-		sleep 1
-	else
-		echo "Error:  Could not add to the rc.local file."
-		exit 1
-	fi
-fi
-
-if [ ! -e "/var/spool/cron/root" ]
-then
-	echo "Root's crontab file does not exist.  Creating it..."
-	touch /var/spool/cron/root
-	sleep 1
-	if [ ! -e "/var/spool/cron/root" ]
-	then
-		echo "Error:  Root's crontab STILL doesn't exist.  Exiting..."
-		exit 1
-	fi
-else
-	echo "Good, Root's crontab exists."
-	sleep 1
-fi
-
-ISINCRONTAB=`cat /var/spool/cron/root|grep age.bash|wc -l`
-if [ $ISINCRONTAB -lt 1 ]
-then
-	echo "Inserting age.bash into Root's crontab file."
-	echo '1 * * * * /home/dicom/age.bash >> /var/log/age_dicom.log 2>&1' >> /var/spool/cron/root
-	ISINCRONTAB=`cat /var/spool/cron/root|grep age.bash|wc -l`
-	if [ $ISINCRONTAB -lt 1 ]
-	then
-		echo "Error:  Could not insert age.bash into Root's crontab file.  Exiting..."
-		exit 1
-	else
-		echo "Good, age.bash is in Root's crontab file."
-		sleep 1
-	fi
-else
-	echo "Good, age.bash is in Root's crontab file."
-	sleep 1
-fi
-
-ISINCRONTAB=`cat /var/spool/cron/root|grep rec_check|wc -l`
-if [ $ISINCRONTAB -lt 1 ]
-then
-	echo "Inserting rec_check into Root's crontab file."
-	echo '* * * * *  /home/dicom/bin/rec_check >> /dev/null 2>&1' >> /var/spool/cron/root
-	ISINCRONTAB=`cat /var/spool/cron/root|grep rec_check|wc -l`
-	if [ $ISINCRONTAB -lt 1 ]
-	then
-		echo "Error:  Could not insert rec_check into Root's crontab file.  Exiting..."
-		exit 1
-	else
-		echo "Good, rec_check is in Root's crontab file."
-		sleep 1
-	fi
-else
-	echo "Good, rec_check is in Root's crontab file."
-	sleep 1
-fi
-
-sleep 3
-echo "Copying PRIMAL software to /home"
-	if [ ! -e "/home" ]
-	then
-		mkdir -p /home/dicom/bin
-	fi
-	if [ ! -e "/home/dicom" ]
-	then
-		mkdir -p /home/dicom/bin
-	fi
-	if [ ! -e "/home/dicom/bin" ]
-	then
-		mkdir /home/dicom/bin
-	fi
-	if [ ! -e "/home/dicom/share" ]
-	then
-		mkdir /home/dicom/share
-	fi
-	rm -f /home/dicom/*.bash
-	cp -p home/dicom/*.bash /home/dicom/
-	#rec.bash is no longer used: prim_server finds and records received files itself.
-	rm -f /home/dicom/rec.bash
-	rm -f /home/dicom/bin/*
-	cp -p home/dicom/bin/* /home/dicom/bin/
-	#rm -fr /home/dicom/share/dcmtk
-	#cp -pr home/build/share/* /home/dicom/share/
-	chown apache.apache -R /home/dicom
-	chmod 777 -R /home/dicom
-	if [ ! -e "/home/dicom/logs" ]
-	then
-		mkdir /home/dicom/logs
-		chown apache.apache -R /home/dicom/logs
-	fi
-	if [ ! -e "/home/dicom/inbound" ]
-	then
-		mkdir /home/dicom/inbound
-		chown apache.apache -R /home/dicom/inbound
-	fi
-	if [ ! -e "/home/dicom/processing" ]
-	then
-		mkdir /home/dicom/processing
-		chown apache.apache -R /home/dicom/processing
-	fi
-	if [ ! -e "/home/dicom/outbound" ]
-	then
-		mkdir /home/dicom/outbound
-		chown apache.apache -R /home/dicom/outbound
-	fi
-	if [ ! -e "/home/dicom/sent" ]
-	then
-		mkdir /home/dicom/sent
-		chown apache.apache -R /home/dicom/sent
-	fi
-	if [ ! -e "/home/dicom/hold" ]
-	then
-		mkdir /home/dicom/hold
-		chown apache.apache -R /home/dicom/hold
-	fi
-	if [ ! -e "/home/dicom/error" ]
-	then
-		mkdir /home/dicom/error
-		chown apache.apache -R /home/dicom/error
-	fi
-
-echo "Copying dcm4che to /home"
-	if [ ! -e "/home/dcm4che" ]
-	then
-		mkdir /home/dcm4che
-	fi
-	rm -fr /home/dcm4che/*
-	cp -pr home/dcm4che /home/
+echo "Creating the PRIMAL folders"
+	#Programs: owned by root, not writable by the web server.
+	mkdir -p "$PRIMAL_ROOT/bin" "$PRIMAL_ROOT/scripts" "$PRIMAL_ROOT/share"
+	chown root:root "$PRIMAL_ROOT" "$PRIMAL_ROOT/bin" "$PRIMAL_ROOT/scripts" "$PRIMAL_ROOT/share"
+	chmod 755 "$PRIMAL_ROOT" "$PRIMAL_ROOT/bin" "$PRIMAL_ROOT/scripts" "$PRIMAL_ROOT/share"
+	cp -p home/dicom/install/install.sql "$PRIMAL_ROOT/share/install.sql"
+	chmod 644 "$PRIMAL_ROOT/share/install.sql"
+	#Database backup, upgrade and restore.
+	install -o root -g root -m 755 home/dicom/install/primal_db.bash "$PRIMAL_ROOT/bin/primal_db"
+	#Scripts that come with PRIMAL, for script rules.  A rule runs one only if it names it.
+	install -o root -g root -m 755 home/source/get_key_image.bash "$PRIMAL_ROOT/scripts/get_key_image.bash"
+	install -o root -g root -m 644 etc/primal/keyimage.conf.example /etc/primal/keyimage.conf.example
+	#Study data: written by prim_server (root); the web pages read it (resend, image view).
+	for DIR in inbound processing outbound sent hold error archive
+	do
+		mkdir -p "$PRIMAL_DATA/$DIR"
+	done
+	chown root:root "$PRIMAL_DATA" "$PRIMAL_DATA"/*
+	chmod 755 "$PRIMAL_DATA" "$PRIMAL_DATA"/*
+	mkdir -p /var/log/primal
+	chmod 755 /var/log/primal
+	#root's shell finds prim_server and the DCMTK tools.
+	echo 'export PATH='"$PRIMAL_ROOT"'/bin:$PATH' > /etc/profile.d/primal.sh
+	chmod 644 /etc/profile.d/primal.sh
 
 echo "Installing web componet"
 	if [ ! -e "/var/www/html/primal" ]
 	then
 		mkdir /var/www/html/primal
-		chown apache.apache /var/www/html/primal
 	fi
 	rm -fr /var/www/html/primal/*
 	cp -p var/www/html/primal/* /var/www/html/primal/
-	if [ ! -e "/var/www/html/primal/tmp" ]
-	then
-		mkdir /var/www/html/primal/tmp
-	fi
-	chown apache.apache -R /var/www/html/*
-	chmod 777 -R /var/www/html/*
+	mkdir -p /var/www/html/primal/tmp
+	#The pages are read-only to the web server; it writes only its tmp folder (resend.php's image views).
+	chown -R root:root /var/www/html/primal
+	find /var/www/html/primal -type d -exec chmod 755 {} \;
+	find /var/www/html/primal -type f -exec chmod 644 {} \;
+	chown apache:apache /var/www/html/primal/tmp
+	chmod 755 /var/www/html/primal/tmp
 
 echo "Downloading DCMTK ${DCMTK_VERSION}."
 if [ ! -e "${DCMTK_SRC}.tar.gz" ]
@@ -454,7 +347,7 @@ rm -fr "$DCMTK_SRC" "$DCMTK_BUILD"
 tar -xzf "${DCMTK_SRC}.tar.gz"
 mkdir "$DCMTK_BUILD"
 cd "$DCMTK_BUILD"
-cmake -D CMAKE_CXX_STANDARD=20 -D DCMTK_ENABLE_BUILTIN_OFICONV_DATA:BOOL=ON -D DCMTK_ENABLE_PRIVATE_TAGS=ON -D DCMTK_ENABLE_STL=ON -D DCMTK_WITH_PNG=ON -D DCMTK_WITH_TIFF=ON -D DCMTK_WITH_XML=ON -D DCMTK_WITH_OPENSSL=ON -D BUILD_SHARED_LIBS:BOOL=ON -D CMAKE_INSTALL_PREFIX="$DCMTK_PREFIX" "../$DCMTK_SRC"
+cmake -D CMAKE_CXX_STANDARD=20 -D DCMTK_ENABLE_BUILTIN_OFICONV_DATA:BOOL=ON -D DCMTK_ENABLE_PRIVATE_TAGS=ON -D DCMTK_ENABLE_STL=ON -D DCMTK_WITH_PNG=ON -D DCMTK_WITH_TIFF=ON -D DCMTK_WITH_XML=ON -D DCMTK_WITH_OPENSSL=ON -D BUILD_SHARED_LIBS:BOOL=ON -D CMAKE_CXX_COMPILER="$GPATH" -D CMAKE_INSTALL_PREFIX="$DCMTK_PREFIX" -D CMAKE_INSTALL_LIBDIR=lib64 -D CMAKE_INSTALL_RPATH="$DCMTK_PREFIX/lib64" "../$DCMTK_SRC"
 if [ $? -ne 0 ]
 then
 	echo "ERROR:  DCMTK cmake configuration failed.  Exiting..."
@@ -490,121 +383,63 @@ ln -sfn "dcmtk-${DCMTK_VERSION}" "$DCMTK_PREFIX/etc/dcmtk"
 rm -f /home/dicom/bin/storescp /home/dicom/bin/storescu /home/dicom/bin/primalscu /home/dicom/bin/dcmdump /home/dicom/bin/dcmodify /home/dicom/bin/dcmsend /home/dicom/bin/*.cfg
 rm -fr /home/dicom/share/dcmtk
 
-echo "Compiling PRIMAL services for this platform"
+echo "Building prim_server"
+	#prim_server replaces the old prim_receive_server, prim_process_server, prim_send_server,
+	#prim_send_worker and prim_qr_server services and the /home/dicom receiver scripts.  It is linked
+	#against PRIMAL's DCMTK, found through its run path.
 	cd home/source
-	if [ -e prim_receive_server ]
+	rm -f prim_server
+	"$GPATH" -std=c++20 -O2 -Wall -pthread -DPRIMAL_WITH_MYSQL -I"$DCMTK_PREFIX/include" `mysql_config --cflags` \
+		-o prim_server prim_server.cpp file_crypto.cpp \
+		-L"$DCMTK_PREFIX/lib64" -Wl,-rpath,"$DCMTK_PREFIX/lib64" -ldcmdata -loflog -lofstd -loficonv \
+		`mysql_config --libs` -lssl -lcrypto -lrt -lpcre2-8
+	if [ ! -x prim_server ]
 	then
-		rm -f prim_receive_server
+		echo "ERROR:  prim_server did not build.  Exiting..."
+		exit 1
 	fi
-	if [ -e prim_send_server ]
-	then
-		rm -f prim_send_server
-	fi
-	if [ -e prim_qr_server ]
-	then
-		rm -f prim_qr_server
-	fi
-	if [ -e prim_process_server ]
-	then
-		rm -f prim_process_server
-	fi
-	./build_primal_processes.bash "$GPATH"
-	systemctl stop prim_receive_server
-	systemctl stop prim_send_server
-	systemctl stop prim_process_server
-	systemctl stop prim_qr_server
-	mv -f prim_receive_server /usr/local/bin/
-	mv -f prim_send_server /usr/local/bin/
-	mv -f prim_send_worker /usr/local/bin/
-	mv -f prim_process_server /usr/local/bin/
-	mv -f prim_qr_server /usr/local/bin/
-	#prim_store_server is no longer used (prim_server's directory receivers replace it); remove an old copy.
-	rm -f /usr/local/bin/prim_store_server
 	cd $CURDIR
-	if [ -e "/etc/systemd/system/prim_qr_server.service" ]
-	then
-		rm -f /etc/systemd/system/prim_qr_server.service
-	fi
-	echo "[Unit]" > /etc/systemd/system/prim_qr_server.service
-	echo "Description = PRIMAL Query/Retrieve service" >> /etc/systemd/system/prim_qr_server.service
-	echo "After = network.target" >> /etc/systemd/system/prim_qr_server.service
-	echo "" >> /etc/systemd/system/prim_qr_server.service
-	echo "[Service]" >> /etc/systemd/system/prim_qr_server.service
-	echo "ExecStart = /usr/local/bin/prim_qr_server" >> /etc/systemd/system/prim_qr_server.service
-	echo "Restart=always" >> /etc/systemd/system/prim_qr_server.service
-	echo "" >> /etc/systemd/system/prim_qr_server.service
-	echo "[Install]" >> /etc/systemd/system/prim_qr_server.service
-	echo "WantedBy = multi-user.target" >> /etc/systemd/system/prim_qr_server.service
-    systemctl daemon-reload
-	systemctl start prim_qr_server.service
-	systemctl enable prim_qr_server.service
 
-	if [ -e "/etc/systemd/system/prim_receive_server.service" ]
+echo "Stopping the old PRIMAL services"
+	#The old receiver scripts and services would compete with prim_server for the same ports and studies.
+	if [ -x /home/dicom/startup.bash ]
 	then
-		rm -f /etc/systemd/system/prim_receive_server.service
+		(cd /home/dicom && ./startup.bash stop ALL) >/dev/null 2>&1
 	fi
-	echo "[Unit]" > /etc/systemd/system/prim_receive_server.service
-	echo "Description = PRIMAL receive service" >> /etc/systemd/system/prim_receive_server.service
-	echo "After = network.target" >> /etc/systemd/system/prim_receive_server.service
-	echo "" >> /etc/systemd/system/prim_receive_server.service
-	echo "[Service]" >> /etc/systemd/system/prim_receive_server.service
-	echo "ExecStart = /usr/local/bin/prim_receive_server" >> /etc/systemd/system/prim_receive_server.service
-	echo "Restart=always" >> /etc/systemd/system/prim_receive_server.service
-	echo "" >> /etc/systemd/system/prim_receive_server.service
-	echo "[Install]" >> /etc/systemd/system/prim_receive_server.service
-	echo "WantedBy = multi-user.target" >> /etc/systemd/system/prim_receive_server.service
-    systemctl daemon-reload
-	systemctl start prim_receive_server.service
-	systemctl enable prim_receive_server.service
+	pkill -f '/home/dicom/scp.bash' 2>/dev/null
+	for SVC in prim_qr_server prim_receive_server prim_send_server prim_process_server
+	do
+		if [ -e "/etc/systemd/system/$SVC.service" ]
+		then
+			echo "Retiring $SVC"
+			systemctl disable --now "$SVC.service" >/dev/null 2>&1
+			rm -f "/etc/systemd/system/$SVC.service"
+		fi
+		rm -f "/usr/local/bin/$SVC"
+	done
+	rm -f /usr/local/bin/prim_send_worker /usr/local/bin/prim_store_server
+	systemctl daemon-reload
 
-	if [ -e "/etc/systemd/system/prim_send_server.service" ]
+echo "Installing prim_server"
+	if systemctl is-active --quiet prim_server.service
 	then
-		rm -f /etc/systemd/system/prim_send_server.service
+		systemctl stop prim_server.service
 	fi
-	echo "[Unit]" > /etc/systemd/system/prim_send_server.service
-	echo "Description = PRIMAL send service" >> /etc/systemd/system/prim_send_server.service
-	echo "After = network.target" >> /etc/systemd/system/prim_send_server.service
-	echo "" >> /etc/systemd/system/prim_send_server.service
-	echo "[Service]" >> /etc/systemd/system/prim_send_server.service
-	echo "ExecStart = /usr/local/bin/prim_send_server" >> /etc/systemd/system/prim_send_server.service
-	echo "Restart=always" >> /etc/systemd/system/prim_send_server.service
-	echo "" >> /etc/systemd/system/prim_send_server.service
-	echo "[Install]" >> /etc/systemd/system/prim_send_server.service
-	echo "WantedBy = multi-user.target" >> /etc/systemd/system/prim_send_server.service
-    systemctl daemon-reload
-	systemctl start prim_send_server.service
-	systemctl enable prim_send_server.service
-
-	if [ -e "/etc/systemd/system/prim_process_server.service" ]
-	then
-		rm -f /etc/systemd/system/prim_process_server.service
-	fi
-	echo "[Unit]" > /etc/systemd/system/prim_process_server.service
-	echo "Description = PRIMAL process service" >> /etc/systemd/system/prim_process_server.service
-	echo "After = network.target" >> /etc/systemd/system/prim_process_server.service
-	echo "" >> /etc/systemd/system/prim_process_server.service
-	echo "[Service]" >> /etc/systemd/system/prim_process_server.service
-	echo "ExecStart = /usr/local/bin/prim_process_server" >> /etc/systemd/system/prim_process_server.service
-	echo "Restart=always" >> /etc/systemd/system/prim_process_server.service
-	echo "" >> /etc/systemd/system/prim_process_server.service
-	echo "[Install]" >> /etc/systemd/system/prim_process_server.service
-	echo "WantedBy = multi-user.target" >> /etc/systemd/system/prim_process_server.service
-    systemctl daemon-reload
-	systemctl start prim_process_server.service
-	systemctl enable prim_process_server.service
-
+	install -o root -g root -m 755 home/source/prim_server "$PRIMAL_ROOT/bin/prim_server"
+	#The copy earlier versions installed in /usr/local/bin.
+	rm -f /usr/local/bin/prim_server
 	#prim_server stops cleanly on SIGTERM: it stops its storescp listeners and lets each thread finish
 	#its current step.  KillMode=mixed sends SIGTERM to prim_server only, so it can do that itself;
 	#anything still running after TimeoutStopSec (longer than the 10-minute script-rule timeout) is
 	#killed.  The web page's Start/Stop/Restart uses systemctl through /etc/sudoers.d/primal.
-	cat > /etc/systemd/system/prim_server.service <<'UNIT'
+	cat > /etc/systemd/system/prim_server.service <<UNIT
 [Unit]
 Description=PRIMAL Server
 Wants=network-online.target
 After=network-online.target mariadb.service
 
 [Service]
-ExecStart=/usr/local/bin/prim_server
+ExecStart=$PRIMAL_ROOT/bin/prim_server
 Restart=always
 RestartSec=10
 KillMode=mixed
@@ -615,47 +450,7 @@ WantedBy=multi-user.target
 UNIT
 	systemctl daemon-reload
 	systemctl enable prim_server.service
-	systemctl restart prim_server.service
-
-    systemctl daemon-reload
-
-#echo "Please check if there are errors at the end for storescu.o or storescp.o. Type 'yes' to continue"
-#	read USER_INPUT
-#	USER_INPUT=`echo "$USER_INPUT"|tr '[:upper:]' '[:lower:]'`
-#	while [ "$USER_INPUT" != "yes" ]
-#	do
-#		USER_INPUT=`echo "$USER_INPUT"|tr '[:upper:]' '[:lower:]'`
-#	done
-
-#if [ ! -e home/build/dcmnet/apps/storescp ]
-#then
-#	echo "Error:  storescp did not build properly.  Please run home/build/build.bash manually for more information."
-#	exit 1
-#fi
-
-#if [ ! -e home/build/dcmnet/apps/storescu ]
-#then
-#	echo "Error:  storescu did not build properly.  Please run home/build/build.bash manually for more information."
-#	exit 1
-#fi
-
-ISRUNNING=`ps -ef|grep scp.bash|wc -l`
-if [ $ISRUNNING -gt 0 ]
-then
-	if [ ! -e "/home/dicom/startup.bash" ]
-	then
-		echo "Error:  PRIMAL startup script does not exist.  Exiting..."
-		exit 1
-	fi
-else
-	cd /home/dicom; startup.bash stop
-	ISRUNNING=`ps -ef|grep scp.bash|wc -l`
-	if [ $ISRUNNING -gt 0 ]
-	then
-		echo "Error:  scp.bash is STILL running.  Exiting..."
-		exit 1
-	fi
-fi
+	#Started at the end, once the database is ready (an upgrade drops and reloads it below).
 
 echo "Checking to see if HL7 software is installed"
 HASHL7=`rpm -qa|grep mirthconnect|wc -l`
@@ -706,62 +501,15 @@ else
 fi
 
 
-echo "Checking for existing database..."
-HASDB=`echo "show databases"|mysql -u root|grep primal|wc -l`
-if [ $HASDB -gt 0 ]
-then
-	echo "Existing PRIMAL database found.  Backing it up..."
-	mysqldump -cael -u root primal > ./primal_backup.sql
-	if [ ! -e "./primal_backup.sql" ]
+echo "Creating or upgrading the databases (primal, mirth_primal, primpsg)..."
+	#primal_db backs up the existing ones to $PRIMAL_DATA/db_backup, loads install.sql and puts their rows
+	#back; if anything fails it puts them back as they were.
+	if ! "$PRIMAL_ROOT/bin/primal_db" upgrade "$PRIMAL_ROOT/share/install.sql"
 	then
-		echo "PRIMAL backup file not found.  Exiting..."
+		echo "Error:  The database upgrade failed (see above).  Exiting..."
 		exit 1
 	fi
-	echo "Creating backup without schema..."
-	mysqldump --no-create-info --skip-triggers --no-create-db --compact -u root primal > ./primal_backup_noschema.sql
-	if [ ! -e "./primal_backup_noschema.sql" ]
-	then
-		echo "PRIMAL no schema backup file not found.  Exiting..."
-		exit 1
-	else
-		echo "Dropping database..."
-		echo "drop database primal;"|mysql -u root
-		echo "Importing database design..."
-		mysql -u root < home/dicom/install/install.sql
-		echo "Restoring backup..."
-		mysql -u root primal < ./primal_backup_noschema.sql
-	fi
-else
-	echo "Importing database design..."
-	mysql -u root < home/dicom/install/install.sql
-fi
-sleep 5
 
-
-ISINPATH=`cat /root/.bashrc|grep /home/dicom/bin|wc -l`
-if [ $ISINPATH -lt 1 ]
-then
-	echo "Adding /home/dicom/bin to Root's search path"
-	echo 'export PATH=/home/dicom/bin:$PATH' >> /root/.bashrc
-	export PATH=/home/dicom/bin:$PATH
-fi
-
-echo "Check if Apache config files are modified"
-	ISMODIFIED=`grep -c "/home/dicom" /etc/httpd/conf/httpd.conf`
-	if [ $ISMODIFIED -lt 1 ]
-	then
-		echo "Adding /home/dicom to Apache configuration file"
-		echo '<Directory "/home/dicom">' >> /etc/httpd/conf/httpd.conf
-		echo '    AllowOverride None' >> /etc/httpd/conf/httpd.conf
-		echo '    Options None' >> /etc/httpd/conf/httpd.conf
-		echo '    Require all granted' >> /etc/httpd/conf/httpd.conf
-		echo '</Directory>' >> /etc/httpd/conf/httpd.conf
-		echo '<Directory "/etc/primal">' >> /etc/httpd/conf/httpd.conf
-		echo '    Require all granted' >> /etc/httpd/conf/httpd.conf
-		echo '</Directory>' >> /etc/httpd/conf/httpd.conf
-	else
-		echo "Good, /home/dicom is in the Apache configuration file."
-	fi
 
 echo "Allowing the web interface to start, stop and restart prim_server"
 	#Only these exact systemctl commands, in a drop-in file checked with visudo before it is installed.
@@ -811,24 +559,6 @@ echo "Restarting Apache"
 	systemctl enable httpd.service
 	systemctl restart httpd.service
 
-echo "Checking if mq is installed"
-	ISINSTALLED=`which mq 2>/dev/null|wc -l`
-	if [ $ISINSTALLED -lt 1 ]
-	then
-		echo "Addind POSIX command line queue manager mq"
-		THISPATH=`pwd`
-		cd home/source
-		git clone https://github.com/goeb/mq.git >/dev/null 2>&1
-		cd mq
-		./bootstrap >/dev/null 2>&1
-		./configure >/dev/null 2>&1
-		make all >/dev/null 2>&1
-		make install >/dev/null 2>&1
-		cd $THISPATH
-	else 
-		echo "Good, mq is installed."
-	fi
-
 echo "Setting up DB access for background process"
 	ISCLEAN=0
 	LC=0
@@ -863,17 +593,15 @@ echo "Setting up DB access for background process"
 	done
 
 	echo "grant all privileges on primal.* to '$USER_INPUT'@'localhost' identified by '$USER_INPUT2' with grant option;"|mysql -u root
-	sed -i "s/DBUSER.*/DBUSER=$USER_INPUT/g" /etc/primal/primal.conf
-	sed -i "s/DBPASS.*/DBPASS=$USER_INPUT2/g" /etc/primal/primal.conf
-
-if [ $ISNEW -eq 2 ]
-then
-	echo "PRIMAL installation is complete.  This appears to be a new installation.  To run the software you will need to edit /etc/primal/primal.conf."
-	echo "In addition, you will need to create any working directories that are specified in that file.  You can log into the web interface at: "
-	echo "http://`hostname`/index.php using the username and password of primal/primal"
-else
-	echo "PRIMAL upgrade complete.  Please restart your receivers if they were not restarted already."
-fi
+	#prim_server reads the HL7 database with the same login.
+	echo "grant all privileges on mirth_primal.* to '$USER_INPUT'@'localhost' with grant option;"|mysql -u root
+	#Mirth Connect writes HL7 results with its own login, when it has one.
+	if [ "`echo "SELECT COUNT(*) FROM mysql.user WHERE user = 'mirth' AND host = 'localhost';"|mysql -u root -N`" -gt 0 ]
+	then
+		echo "grant all privileges on mirth_primal.* to 'mirth'@'localhost' with grant option;"|mysql -u root
+	fi
+	#prim_server reads the database login from primal.db.
+	sed -i "s/^DBUSER=.*/DBUSER=$USER_INPUT/; s/^DBPASS=.*/DBPASS=$USER_INPUT2/" /etc/primal/primal.db
 
 echo "fs.file-max = 100000" >> /etc/sysctl.conf
 sed -i 's/# End of file//g' /etc/security/limits.conf 
@@ -888,7 +616,7 @@ echo " * soft nproc 65535
  * hard nofile 65535
 # End of file" >> /etc/security/limits.conf
 
-echo "/home/dicom/logs/*log {
+echo "/var/log/primal/*.log {
     missingok
     notifempty
 	compress
@@ -896,5 +624,25 @@ echo "/home/dicom/logs/*log {
 	maxsize 1G
 	rotate 5
 	weekly
-    su apache apache
 }" > /etc/logrotate.d/primal
+
+echo "Starting prim_server"
+	systemctl reset-failed prim_server.service >/dev/null 2>&1
+	systemctl restart prim_server.service
+
+if [ $ISNEW -eq 2 ]
+then
+	echo "PRIMAL installation is complete.  Set up receivers and destinations in the web interface:"
+	echo "http://`hostname`/primal/ (username and password primal/primal).  Their folders default to $PRIMAL_DATA."
+else
+	echo "PRIMAL upgrade complete."
+	for DIR in inbound processing outbound sent hold error archive receive process send
+	do
+		if [ -d "/home/dicom/$DIR" ] && [ ! -L "/home/dicom/$DIR" ]
+		then
+			echo "This server still has PRIMAL data under /home/dicom.  Run ./migrate_layout.bash to see what moving"
+			echo "it to $PRIMAL_DATA involves, then ./migrate_layout.bash --yes to move it."
+			break
+		fi
+	done
+fi
