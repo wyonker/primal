@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.15
-	//2026-12-03
+	//Version 1.00.16
+	//2026-12-04
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -42,9 +42,9 @@ function fServerSelect($conn, $strCurrent) {
 			$arrServers[] = $row;
 		}
 	} catch(Exception $e) {
-		//No server table yet (run upgrade_server_table.sql): keep the old free-text field.
+		//No server table yet (the database needs "primal_db upgrade"): keep the old free-text field.
 		return '<input type="text" name="conf_server" value="' . htmlspecialchars($strCurrent) . '" />'
-			. '<br><small>The database has no server table yet; run upgrade_server_table.sql.</small>';
+			. '<br><small>The database has no server table yet; run "primal_db upgrade" on the server.</small>';
 	}
 	$strOptions = '';
 	$bFound = false;

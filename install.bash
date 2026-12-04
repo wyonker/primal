@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 23
-#2026-12-03
+#Version 24
+#2026-12-04
 # Author:  Will Yonker
 # License GPLv3
 
@@ -180,21 +180,8 @@ else
 	sleep 1
 fi
 
-if [ ! -e "/etc/primal/primal.conf" ]
-then
-    echo "Creating sample primal.conf file"
-    cp etc/primal/primal.conf /etc/primal/
-	ISNEW=2
-    if [ ! -e "/etc/primal/primal.conf" ]
-    then
-        echo "ERROR:  Could not create /etc/primal/primal.conf file.  Exiting."
-        exit 1
-    fi
-else
-    echo "Good, file exists too."
-	ISNEW=1
-	sleep 1
-fi
+#Receivers and destinations are configured in the database (the web Setup page).  The old
+#/etc/primal/primal.conf is no longer installed or read; one left on an older server is harmless.
 
 if [ ! -e "/etc/primal/primal.db" ]
 then

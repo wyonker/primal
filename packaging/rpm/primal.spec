@@ -1,5 +1,5 @@
-# Version 1.00.02
-# 2026-12-03
+# Version 1.00.03
+# 2026-12-04
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
 
@@ -121,7 +121,8 @@ if getent passwd apache >/dev/null && ! id -nG apache | grep -qw primal
 then
     usermod -a -G primal apache
 fi
-systemctl try-restart httpd.service >/dev/null 2>&1 || :
+# php-fpm runs the pages as apache: restart it so it picks up the primal group.
+systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
 
 %files server
 %license LICENSE

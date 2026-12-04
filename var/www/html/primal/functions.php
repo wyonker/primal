@@ -1,7 +1,7 @@
 <?php
 	// License GPLv3
-	//Version 1.00.13
-	//2026-12-03
+	//Version 1.00.14
+	//2026-12-04
 
 //Where PRIMAL is installed (prim_server, the DCMTK programs, script rules) and where it keeps study data
 //by default.  The install folder is fixed (prim_server is built for it).  The data folder can be set with
@@ -13,6 +13,15 @@ function fPrimalConfValue($strName, $strDefault) {
 		return rtrim($arrMatch[1], '/');
 	}
 	return $strDefault;
+}
+//This server's name as prim_server uses it: SERVERNAME= in /etc/primal/primal.db, or else the hostname.
+//prim_server only works on rows (sends, resends) that carry its own name.
+function fPrimalServerName() {
+	$strFile = @file_get_contents('/etc/primal/primal.db');
+	if($strFile !== false && preg_match('/^[ \t]*SERVERNAME[ \t]*=[ \t]*([A-Za-z0-9._-]{1,64})[ \t\r]*$/m', $strFile, $arrMatch)) {
+		return $arrMatch[1];
+	}
+	return gethostname();
 }
 if(!defined('PRIMAL_ROOT')) {
 	define('PRIMAL_ROOT', '/opt/primal');

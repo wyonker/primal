@@ -87,8 +87,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.05.00";
-const std::string strVersionDate = "2026-12-03";
+const std::string strVersionNum = "4.05.01";
+const std::string strVersionDate = "2026-12-04";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -670,7 +670,7 @@ bool fRegisterServer() {
     std::string strQuery = "SELECT servername, machine_id, active FROM server WHERE servername=" + strNameSql + " OR machine_id=" + strIdSql + ";";
     if(mysql_query(mconnect, strQuery.c_str()) != 0) {
         if(mysql_errno(mconnect) == 1146) {
-            fWriteLog("ERROR: The database has no server table.  Run home/dicom/install/upgrade_server_table.sql, then start prim_server again.", "/var/log/primal/primal.log");
+            fWriteLog("ERROR: The database has no server table.  Run \"primal_db upgrade\" (it backs up the databases and keeps their rows), then start prim_server again.", "/var/log/primal/primal.log");
         } else {
             fWriteLog("ERROR: Cannot check this server's registration: " + std::string(mysql_error(mconnect)), "/var/log/primal/primal.log");
         }

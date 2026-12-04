@@ -1,5 +1,9 @@
 <?php
 	//License GPLv3
+	//Version 1.01.00
+	//2026-12-04
+	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
+	//and study-list columns.
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -19,14 +23,44 @@ if (isset($_SESSION['obj']) || isset($_SESSION['obj1']))
     unset($_SESSION['obj1']);
 }
 
+function fQ($strValue) {
+	global $conn;
+	return "'" . $conn->real_escape_string((string)$strValue) . "'";
+}
+
 $query="SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'primalarc';";
 $result=$conn->query($query);
 $has_migration = $result->num_rows;
 $_SESSION['callerid']=$_SERVER['PHP_SELF'];
+
+//The receivers a user can be given access to.  A study's receiver is the start of its PRIMAL ID
+//(conf_rec_id), which index.php checks against the user's rec_sec list.
+$arrReceivers = [];
+$result = $conn->query("SELECT conf_rec_id, conf_name, conf_server FROM conf_rec WHERE conf_name NOT LIKE '!%' ORDER BY conf_rec_id;");
+while($result && ($row = mysqli_fetch_assoc($result))) {
+	$arrReceivers[(string)$row['conf_rec_id']] = $row['conf_name'] . " (" . $row['conf_server'] . ")";
+}
+
+//The user being edited, and the column being changed.
+$strEditID = (isset($_GET["e"]) && ctype_alnum(trim($_GET["e"]))) ? trim($_GET["e"]) : "";
+if(isset($_GET["e"]) && $strEditID == "") {
+	$_SESSION['add_error'] = "Error:  Invalid login ID.<br>";
+	unset($_GET["e"]);
+}
+if(isset($_GET["c"]) && !ctype_digit((string)$_GET["c"])) {
+	unset($_GET["c"]);
+}
+if(isset($_GET["h"]) && $_GET["h"] !== "0" && $_GET["h"] !== "1") {
+	unset($_GET["h"]);
+}
+if(isset($_GET["o"]) && $_GET["o"] !== "u" && $_GET["o"] !== "d") {
+	unset($_GET["o"]);
+}
+
 if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	if(isset($_POST['cancel']))	{
 		header("Location: http://" . $_SERVER['HTTP_HOST'] . "/primal/setup.php");
-		//http_redirect('http://' . $_SERVER['HTTP_HOST'] . '/setup.php', true, HTTP_REDIRECT_PERM);
+		exit();
 	}
 	if(isset($_POST['reset'])) {
 		unset($_POST['add_loginid']);
@@ -87,6 +121,12 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
             $_POST['access_audit'] = 0;
         }
 	}
+	if(!isset($_POST["add_active"]) || !in_array((string)$_POST["add_active"], ["-1", "0", "1"], true)) {
+		$_SESSION['add_error'] .= "Error:  Active must be -1, 0 or 1.<br>";
+	}
+	if(!isset($_SESSION['orig_loginid'])) {
+		$_SESSION['add_error'] .= "Error:  Open the user from the Setup page first.<br>";
+	}
 	if(!isset($_SESSION['add_error'])) {
 		if(isset($_POST["update"])) {
 			if($has_migration > 0) {
@@ -94,51 +134,27 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			} else {
 				$sec_bit = "000000";
 			}
-			$query = "update user set loginid = '" . $_POST['add_loginid'] . "', login_sec_level = '" . $_POST['add_login_sec_level'] . "', ";
-			$query .= "username = '" . $_POST["add_user_name"] . "', active = '" . $_POST["add_active"] . "', page_size = '";
-			$query .= $_POST['add_page_size'] . "', sec_bit = '" . $sec_bit . "'";
-		    $Rec_Names=explode(" ", $_SESSION['rec_list']);
-			foreach ($Rec_Names as &$value) {
-				$strValue=$value . " ";
-				if (isset($_POST[$value])) {
-					$strRecAccess .= $strValue;
+			$strRecAccess = "";
+			foreach (array_keys($arrReceivers) as $value) {
+				if (isset($_POST["rec_" . $value])) {
+					$strRecAccess .= $value . " ";
 				}
 			}
-			$query .= ", rec_sec = '" . $strRecAccess . "'";
-			$query .= " where loginid = '" . $_SESSION['orig_loginid'] . "';";
-			echo $query . "<br>";
+			$query = "update user set loginid = " . fQ($_POST['add_loginid']) . ", login_sec_level = " . (int)$_POST['add_login_sec_level'] . ", ";
+			$query .= "username = " . fQ($_POST["add_user_name"]) . ", active = " . (int)$_POST["add_active"] . ", page_size = ";
+			$query .= (int)$_POST['add_page_size'] . ", sec_bit = " . fQ($sec_bit);
+			$query .= ", rec_sec = " . fQ($strRecAccess);
+			$query .= " where loginid = " . fQ($_SESSION['orig_loginid']) . ";";
+			$result = $conn->query($query);
 		}
-		$result = $conn->query($query);
 		unset($_SESSION['orig_loginid']);
 		header("Location: http://" . $_SERVER['HTTP_HOST'] . "/primal/setup.php");
+		exit();
 	} else {
 		echo $_SESSION['add_error'] . '<br>';
 	}
 } elseif(isset($_GET["e"])) {
-    if(! isset($_SESSION['rec_list'])) {
-        $handle = fopen("/etc/primal/primal.conf", "r") or die("Unable to open primal.conf file!");
-        $intNumRec=0;
-        while (($buffer = fgets($handle, 4096)) !== false) {
-            #Strip off comments
-            $intPOS=strpos($buffer, "#");
-            if($intPOS !== FALSE && $intPOS != 0) {
-                $strLINE=substr($buffer, 0, ($intPOS - 1));
-            } elseif($intPOS !== FALSE && $intPOS == 0) {
-                $strLINE="";
-            } else {
-                $strLINE=$buffer;
-            }
-            $strLINE=trim($strLINE);
-            if(stripos($strLINE, "<scp")  !== FALSE) {
-                $intPOS=stripos($strLINE, "<scp");
-                $intePOS=stripos($strLINE, ">");
-                $strRecName=substr($strLINE, ($intPOS+4), ($intePOS-$intPOS-4));
-                $strRecName=$strRecName . " ";
-                $_SESSION['rec_list']=$_SESSION['rec_list'] . $strRecName;
-            }
-        }
-    }
-	$query = "select * from user where loginid = '" . trim($_GET["e"]) . "';";
+	$query = "select * from user where loginid = " . fQ($strEditID) . ";";
 	$result = $conn->query($query);
 	$num_rows = $result->num_rows;
 	if($num_rows > 1) {
@@ -160,15 +176,9 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$_POST['add_send_anywhere'] = substr($row['sec_bit'], 3, 1);
 		$_POST['add_send_impax'] = substr($row['sec_bit'], 4, 1);
 		$_POST['access_audit'] = substr($row['sec_bit'], 5, 1);
-		$strTemp = $row['rec_sec'];
-		$Rec_Names=explode(" ", $strTemp);
-	    foreach ($Rec_Names as &$value) {
-			$strValue=$value . " ";
-			if(strpos($_SESSION['rec_list'], $strValue) !== FALSE) {
-				$_POST[$value] = 1;
-			} else {
-				$_POST[$value] = 0;
-			}
+		$Rec_Names=explode(" ", trim((string)$row['rec_sec']));
+		foreach (array_keys($arrReceivers) as $value) {
+			$_POST["rec_" . $value] = in_array((string)$value, $Rec_Names, true) ? 1 : 0;
 		}
 		unset($_POST["add_password1"]);
 		unset($_POST["add_password2"]);
@@ -179,7 +189,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	if (isset($_GET["c"])) {
 		if (isset($_GET["h"])) {
 			#If c and h are set, then we want to hide (or unhide) a column.
-			$query="update user_columns set column" . $_GET["c"] . "_Visible = '" . $_GET["h"] . "' where user_id = '" . $_GET["e"] . "';";
+			$query="update user_columns set column" . $_GET["c"] . "_Visible = '" . $_GET["h"] . "' where user_id = " . fQ($strEditID) . ";";
 			$result = $conn->query($query);
 		} elseif (isset($_GET["o"])) {
 			$query = "select count(*) from page_columns;";
@@ -187,7 +197,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			while ($row = mysqli_fetch_assoc($result)) {
 				$num_columns = $row ['count(*)'];
 			}
-			$query="select Column" . $_GET["c"] . "_Order from user_columns where user_id = '" . $_GET["e"] . "';";
+			$query="select Column" . $_GET["c"] . "_Order from user_columns where user_id = " . fQ($strEditID) . ";";
 			$result = $conn->query($query);
 			if (!$result) {
 				echo "query = " . $query . "<br>";
@@ -209,7 +219,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 				$intFound=0;
 				#Search the database for any column that reports to be in the same position as where we want to move to.
 				while($lc5 < $num_columns) {
-					$query="select Column" . $lc5 . "_Order from user_columns where user_id = '" . $_GET["e"] . "';";
+					$query="select Column" . $lc5 . "_Order from user_columns where user_id = " . fQ($strEditID) . ";";
 					$result = $conn->query($query);
 					while ($row = mysqli_fetch_assoc($result)) {
 						if($row['Column' . $lc5 . "_Order"] == $newpos) {
@@ -223,9 +233,9 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 				}
 				if($intFound == 1 || $intFound == 0) {
 					#We only found one guy at this position (expected result).  Swap the found guy and the guy we want to move's positions.
-					$query1="update user_columns set column" . $intFoundID . "_Order = '" . $curpos . "' where user_id = '" . $_GET["e"] . "';";
+					$query1="update user_columns set column" . $intFoundID . "_Order = '" . $curpos . "' where user_id = " . fQ($strEditID) . ";";
 					$result1 = $conn->query($query1);
-					$query1="update user_columns set column" . $_GET["c"] . "_Order = '" . $newpos . "' where user_id = '" . $_GET["e"] . "';";
+					$query1="update user_columns set column" . $_GET["c"] . "_Order = '" . $newpos . "' where user_id = " . fQ($strEditID) . ";";
 					$result1 = $conn->query($query1);
 				} else {
 					#Uh oh found more than one guy at that position.
@@ -234,7 +244,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 						$lc5=1;
 						while($lc5 < $num_columns) {
 							#Query the database and put each result in it's position in an array
-							$query="select Column" . $lc5 . "_Order from user_columns where user_id = '" . $_GET["e"] . "';";
+							$query="select Column" . $lc5 . "_Order from user_columns where user_id = " . fQ($strEditID) . ";";
 							$result = $conn->query($query);
 							#Increment the positions so we can see who gets hit more than once
 							$positions[$row['Column' . $lc5 . "_Order"]]++;
@@ -247,6 +257,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 							if($positions[$lc5] > 1) {
 								$intFoundID=$lc5;
 							}
+							$lc5++;
 						}
 					}
 					$is_resolved=0;
@@ -255,10 +266,10 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 					while($is_resolved==0) {
 						unset($intPOS);
 						while($lc5 < $num_columns) {
-							$query="select Column" . $lc5 . "_Order from user_columns where user_id = '" . $_GET["e"] . "';";
+							$query="select Column" . $lc5 . "_Order from user_columns where user_id = " . fQ($strEditID) . ";";
 							$result = $conn->query($query);
 							if(! is_numeric($row['Column' . $lc5 . "_Order"]) || $row['Column' . $lc5 . "_Order"] > $num_columns || $row['Column' . $lc5 . "_Order"] < 1) {
-								$query1="update user_columns set column" . $intFoundID . "_Order = '" . $lc5 . "' where user_id = '" . $_GET["e"] . "';";
+								$query1="update user_columns set column" . $intFoundID . "_Order = '" . $lc5 . "' where user_id = " . fQ($strEditID) . ";";
 								$result1 = $conn->query($query1);
 								$is_resolved=1;
 							}
@@ -271,7 +282,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 						$lc5 = 1;
 						$intFound=0;
 						while($lc5 < $num_columns) {
-							$query="select Column" . $lc5 . "_Order from user_columns where user_id = '" . $_GET["e"] . "';";
+							$query="select Column" . $lc5 . "_Order from user_columns where user_id = " . fQ($strEditID) . ";";
 							$result = $conn->query($query);
 							while ($row = mysqli_fetch_assoc($result)) {
 								if($row['Column' . $lc5 . "_Order"] == $newpos) {
@@ -279,6 +290,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 									$intFoundID=$lc5;
 								}
 							}
+							$lc5++;
 						}
 						if($intFound > 1) {
 							$is_resolved=0;
@@ -292,6 +304,9 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	{
 		echo $_SESSION['add_error'] . '<br>';
 	}
+} elseif(isset($_SESSION['add_error'])) {
+	//An invalid login ID in the link.
+	echo $_SESSION['add_error'] . '<br>';
 }
 
 #Need to pull column information from the database
@@ -310,18 +325,18 @@ while($row = mysqli_fetch_assoc($result)) {
 
 #Now that we have all the page columns, let's retrieve the user's settings for them
 $lc2=0;
-$query="select * from user_columns where user_id = '" . $_GET["e"] . "';";
+$query="select * from user_columns where user_id = " . fQ($strEditID) . ";";
 $result = $conn->query($query);
 $num_rows = $result->num_rows;
 #If we didn't get any results, we need to add this user to the user_columns table.
 #This will set default values for all columns.
 if ($num_rows < 1) {
-	$query="insert into user_columns (user_id) values ('" . $_GET["e"] . "');";
+	$query="insert into user_columns (user_id) values (" . fQ($strEditID) . ");";
 	$result2 = $conn->query($query);
 }
 
 #Now that the user is added, let's start over and query again so that we can get the default values	
-$query="select * from user_columns where user_id = '" . $_GET["e"] . "';";
+$query="select * from user_columns where user_id = " . fQ($strEditID) . ";";
 $result = $conn->query($query);
 $num_rows = $result->num_rows;
 
@@ -352,15 +367,15 @@ echo '<a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/password.php">Reset P
 echo '<table border="1">';
 echo '<tr>';
 echo '<td>' . 'Login ID' . '</td>';
-echo '<td>' . '<input type="text" name="add_loginid" value="' . $_POST['add_loginid'] . '" />' . '</td></tr>';
+echo '<td>' . '<input type="text" name="add_loginid" value="' . htmlspecialchars((string)($_POST['add_loginid'] ?? ''), ENT_QUOTES) . '" />' . '</td></tr>';
 echo '<td>' . 'Security Level' . '</td>';
-echo '<td>' . '<input type="text" name="add_login_sec_level" value="' . $_POST['add_login_sec_level'] . '" />' . '</td></tr>';
+echo '<td>' . '<input type="text" name="add_login_sec_level" value="' . htmlspecialchars((string)($_POST['add_login_sec_level'] ?? ''), ENT_QUOTES) . '" />' . '</td></tr>';
 echo '<td>' . 'User Name' . '</td>';
-echo '<td>' . '<input type="text" name="add_user_name" value ="' . $_POST["add_user_name"] . '" />' . '</td></tr>';
+echo '<td>' . '<input type="text" name="add_user_name" value="' . htmlspecialchars((string)($_POST["add_user_name"] ?? ''), ENT_QUOTES) . '" />' . '</td></tr>';
 echo '<td>' . 'Active' . '</td>';
-echo '<td>' . '<input type="text" name="add_active" value="' . $_POST["add_active"] . '" />' . '</td></tr>';
+echo '<td>' . '<input type="text" name="add_active" value="' . htmlspecialchars((string)($_POST["add_active"] ?? ''), ENT_QUOTES) . '" />' . '</td></tr>';
 echo '<td>' . 'Page Size' . '</td>';
-echo '<td>' . '<input type="text" name="add_page_size" value="' . $_POST["add_page_size"] . '" />' . '</td></tr>';
+echo '<td>' . '<input type="text" name="add_page_size" value="' . htmlspecialchars((string)($_POST["add_page_size"] ?? ''), ENT_QUOTES) . '" />' . '</td></tr>';
 if($has_migration > 0)
 {
     echo '<tr><td>' . 'Can access the Migration pages' . '</td>';
@@ -405,15 +420,15 @@ echo '<br><br>';
 echo '<table border="1">';
 echo '<tr><td colspan="2"><p style="font-size:20px">Receiver Access</p></td></tr>';
 echo '<tr><th>Receiver</th><th>Visible</th></tr>';
-$Rec_Names=explode(" ", $_SESSION['rec_list']);
-foreach ($Rec_Names as &$value) {
-	if (trim($value) != "") {
-		echo '<tr><td>' . $value . '</td>';
-		if($_POST[$value] == 1) {
-			echo '<td><input type="checkbox" name="' . $value . '" value="1" checked />' . '</td></tr>';
-		} else {
-			echo '<td><input type="checkbox" name="' . $value . '" value="0" />' . '</td></tr>';
-		}
+if (empty($arrReceivers)) {
+	echo '<tr><td colspan="2">No receivers are set up yet.</td></tr>';
+}
+foreach ($arrReceivers as $value => $strRecLabel) {
+	echo '<tr><td>' . htmlspecialchars($value . ' - ' . $strRecLabel, ENT_QUOTES) . '</td>';
+	if(isset($_POST["rec_" . $value]) && $_POST["rec_" . $value] == 1) {
+		echo '<td><input type="checkbox" name="rec_' . $value . '" value="1" checked />' . '</td></tr>';
+	} else {
+		echo '<td><input type="checkbox" name="rec_' . $value . '" value="1" />' . '</td></tr>';
 	}
 }
 
@@ -430,18 +445,18 @@ while ($lc3 <= count($ucolumns)) {
 			echo '<tr>';
 			if ( $ucolumns[$lc4]["visible"] == 1) {
 				echo '<td>Hidden: ' . $ucolumns[$lc4]["name"] . '</td>';
-				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . $_GET["e"] . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '">Unhide</a></td>';
+				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '">Unhide</a></td>';
 			} else {
 				echo '<td>' . $ucolumns[$lc4]["name"] . '</td>';
-				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . $_GET["e"] . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '">Hide</a></td>';
+				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '">Hide</a></td>';
 			}
 			if ($lc3 > 1) {
-				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . $_GET["e"] . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=u">Up</a></td>';
+				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=u">Up</a></td>';
 			} else {
 				echo '<td></td>';
 			}
 			if ($lc3 < count($ucolumns)) {
-				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . $_GET["e"] . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=d">Down</a></td>';
+				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=d">Down</a></td>';
 			} else {
 				echo '<td></td>';
 			}

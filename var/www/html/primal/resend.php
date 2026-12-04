@@ -1,590 +1,316 @@
 <?php
 	//License GPLv3
-	//Version 1.00.08
-	//2026-12-03
+	//Version 1.01.00
+	//2026-12-04
+	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
+	//package files, and resending it to a destination.  Everything comes from the database; the old
+	///etc/primal/primal.conf is not used.  A resend is a send row with complete = 6, which the prim_server
+	//that holds the study (image.servername) sends from the study's folder.
 	session_start();
-    header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
-    header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
-    header( "Cache-Control: no-cache, must-revalidate" );
+	header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
+	header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
+	header( "Cache-Control: no-cache, must-revalidate" );
 	header( "Pragma: no-cache" );
 
-if ($_SESSION['active'] != '1') {
-    header("Location: login.php");
-    exit();
+if (!isset($_SESSION['active']) || $_SESSION['active'] != '1') {
+	header("Location: login.php");
+	exit();
 }
 
 if (isset($_SESSION['obj']) || isset($_SESSION['obj1'])) {
-    unset($_SESSION['obj']);
-    unset($_SESSION['obj1']);
+	unset($_SESSION['obj']);
+	unset($_SESSION['obj1']);
 }
 
 require_once('config.php');
 require_once('functions.php');
 
-$ISERROR=0;
+function fH($strValue) {
+	return htmlspecialchars((string)$strValue, ENT_QUOTES);
+}
+function fQ($strValue) {
+	global $conn;
+	return "'" . $conn->real_escape_string((string)$strValue) . "'";
+}
+function fRows($strQuery) {
+	global $conn;
+	$arrRows = [];
+	$result = $conn->query($strQuery);
+	if($result instanceof mysqli_result) {
+		while($row = mysqli_fetch_assoc($result)) {
+			$arrRows[] = $row;
+		}
+	}
+	return $arrRows;
+}
+//A DICOM UID (series or SOP instance), or "".
+function fUidParam($strName) {
+	return (isset($_GET[$strName]) && preg_match('/^[0-9.]{1,68}$/', $_GET[$strName])) ? $_GET[$strName] : "";
+}
 
-if($ISERROR == 0) {
-	//We should be passed the PRIMAL ID at a minimum.  Let's get the receveriver from that.
-	$intPOS=strpos($_GET['p'], "_");
-	if($intPOS !== FALSE) {
-		$RECNUM=substr($_GET['p'], 0, $intPOS);
-	} else {
-		$strERRMSG="Error:  PRIMAL ID passed is either missing or invalid.  Exiting.";
-		$ISERROR=1;
+$arrSendState = [0 => "Queued", 1 => "Sent", 2 => "Failed (gave up)", 5 => "Waiting for HL7", 6 => "Resend queued"];
+
+//The PRIMAL ID: "<receiver>_<date>_<time>".
+$strPUID = isset($_GET['p']) ? $_GET['p'] : "";
+if(!preg_match('/^[0-9A-Za-z][0-9A-Za-z_.-]{0,31}$/', $strPUID)) {
+	echo "<HTML><BODY><h3>Error:  The PRIMAL ID is missing or invalid.</h3><a href=\"index.php\">Main Page</a></BODY></HTML>";
+	exit();
+}
+$strPUIDq = fQ($strPUID);
+
+//The study, as received.
+$arrStudy = fRows("SELECT r.servername, r.tstartrec, r.tendrec, r.rec_images, r.senderAET, p.tstartproc, p.tendproc, p.perror,"
+	. " t.StudyDesc, t.SIUID, t.AccessionNum, t.StudyDate, t.org, a.pname, a.pid, a.dob"
+	. " FROM receive r LEFT JOIN process p ON p.puid = r.puid AND p.servername = r.servername"
+	. " LEFT JOIN study t ON t.ID = r.studyID LEFT JOIN patient a ON a.id = r.upid"
+	. " WHERE r.puid = " . $strPUIDq . " LIMIT 1;");
+$study = $arrStudy[0] ?? [];
+if(empty($study['SIUID'])) {
+	//Older rows may not have studyID/upid on receive: go through study_puid.
+	$arrAlt = fRows("SELECT t.StudyDesc, t.SIUID, t.AccessionNum, t.StudyDate, t.org, a.pname, a.pid, a.dob FROM study_puid sp"
+		. " JOIN study t ON t.ID = sp.studyID LEFT JOIN patient a ON a.id = t.upid WHERE sp.puid = " . $strPUIDq . " LIMIT 1;");
+	if(!empty($arrAlt)) {
+		$study = array_merge($study, $arrAlt[0]);
 	}
 }
 
-if(! isset($_SESSION['HAVECONFIG'])) {
-	if($ISERROR == 0) {
-		$query="select * from patient where puid = '" . $_GET['p'] . "';";
-		$result = $conn->query($query);
-		while($row = mysqli_fetch_assoc($result)) {
-			$_SESSION['strPNAME']=$row['pname'];
-			$_SESSION['strPID']=$row['pid'];
-			$_SESSION['strPDOB']=$row['pdob'];
-		}
-		$query="select * from receive where puid = '" . $_GET['p'] . "' limit 1;";
-		$result = $conn->query($query);
-		while($row = mysqli_fetch_assoc($result)) {
-			$_SESSION['strStartRcv']=$row['tstartrec'];
-			$_SESSION['strEndRcv']=$row['tendrec'];
-			$_SESSION['strNumImg']=$row['rec_images'];
-		}
-		$query="select * from process where puid = '" . $_GET['p'] . "' limit 1;";
-		$result = $conn->query($query);
-		while($row = mysqli_fetch_assoc($result)) {
-			$_SESSION['strStartProc']=$row['tstartproc'];
-			$_SESSION['strEndProc']=$row['tendproc'];
-			$_SESSION['strProcError']=$row['perror'];
-		}
-		$query="select * from study where puid = '" . $_GET['p'] . "' limit 1;";
-		$result = $conn->query($query);
-		while($row = mysqli_fetch_assoc($result)) {
-			$_SESSION['strStudyDesc']=$row['StudyDesc'];
-			$_SESSION['strSIUID']=$row['SIUID'];
-			$_SESSION['strACCN']=$row['AccessionNum'];
-			$_SESSION['strSDATE']=$row['StudyDate'];
-		}
-	}
+//Where the study's files are, and which server has them.
+$arrLoc = fRows("SELECT ilocation, servername FROM image WHERE puid = " . $strPUIDq . " AND ilocation IS NOT NULL AND ilocation <> '' LIMIT 1;");
+$strLocation = $arrLoc[0]['ilocation'] ?? "";
+$strStudyServer = $arrLoc[0]['servername'] ?? ($study['servername'] ?? "");
+$bThisServer = ($strStudyServer == "" || $strStudyServer == fPrimalServerName());
+//Only this server's own folders can be checked from here.
+$bHaveFiles = ($strLocation != "") && (!$bThisServer || is_dir($strLocation));
 
-	$query="select ilocation from image where puid = '" . $_GET['p'] . "' limit 1;";
-	$result = $conn->query($query);
-	while($row = mysqli_fetch_assoc($result)) {
-		$_SESSION["ilocation"] = $row['ilocation'];
-	}
-	if ($_SESSION["ilocation"] == NULL || $_SESSION["ilocation"] == "") {
-		$strERRMSG="ERROR:  Study DICOM files are no longer stored on this server.<br>";
-		$ISERROR=1;
-	}
+$strMessage = "";
+$strError = "";
+if(empty($study) && empty($arrLoc)) {
+	$strError = "Error:  There is no study with PRIMAL ID " . fH($strPUID) . ".";
+} elseif(!$bHaveFiles) {
+	$strError = "This study's DICOM files are no longer stored on " . fH($strStudyServer != "" ? $strStudyServer : "this server") . ", so it can't be resent or viewed.";
+}
 
-	//Read the configuration file
-	if($ISERROR == 0) {
-		$handle = fopen("/etc/primal/primal.conf", "r") or die("Unable to open primal.conf file!");
-		if ($handle) {
-			$intInRec=0;
-			while (($buffer = fgets($handle, 4096)) !== false) {
-				#Strip off comments
-				$intPOS=strpos($buffer, "#");
-				if($intPOS !== FALSE && $intPOS != 0) {
-					$strLINE=substr($buffer, 0, ($intPOS - 1));
-				} elseif($intPOS !== FALSE && $intPOS == 0) {
-					$strLINE="";
-				} else {
-					$strLINE=$buffer;
-				}
-				$strLINE=trim($strLINE);
-				//echo $intPOS . " " . htmlspecialchars($strLINE) . ":::" . htmlspecialchars($buffer) . "<br>";
-				//Now that the line is clean, we can work with it.
-				//$intPOS=stripos(htmlspecialchars($strLINE), "<scp");
-				//echo "intPOS = " . $intPOS . ".<br>";
-				if(stripos($strLINE, "<scp" . $RECNUM . ">")  !== FALSE) {
-					$intInRec=1;
-				} elseif (stripos($strLINE, "</scp" . $RECNUM . ">") !== FALSE) {
-					$intInRec=0;
-				} elseif ($intInRec == 1) {
-					if (stripos($strLINE, "PRIDESTHIP") !== FALSE) {
-						$intPOS = stripos($strLINE, "PRIDESTHIP");
-						$intPOS2=strpos($strLINE, "=");
-						if ($intPOS2 !== FALSE) {
-							$strDestNum=substr($strLINE, ($intPOS + 10), ($intPOS2 - ($intPOS + 10)));
-							$strValue=substr($strLINE, $intPOS2+1);
-							$_SESSION['PRIDESTHIP'][$strDestNum] = $strValue;
-						}
-					} elseif (stripos($strLINE, "PRIDESTPORT") !== FALSE) {
-						$intPOS = stripos($strLINE, "PRIDESTPORT");
-						$intPOS2=strpos($strLINE, "=");
-						if ($intPOS2 !== FALSE) {
-							$strDestNum=substr($strLINE, ($intPOS + 11), ($intPOS2 - ($intPOS + 11)));
-							$strValue=substr($strLINE, $intPOS2+1);
-							$_SESSION['PRIDESTPORT'][$strDestNum] = $strValue;
-						}
-					} elseif (stripos($strLINE, "PRIDESTCDCR") !== FALSE) {
-						$intPOS = stripos($strLINE, "PRIDESTCDCR");
-						$intPOS2=strpos($strLINE, "=");
-						if ($intPOS2 !== FALSE) {
-							$strDestNum=substr($strLINE, ($intPOS + 11), ($intPOS2 - ($intPOS + 11)));
-							$strValue=substr($strLINE, $intPOS2+1);
-							$_SESSION['PRIDESTCDCR'][$strDestNum] = $strValue;
-						}
-					} elseif (stripos($strLINE, "PRIDESTAEC") !== FALSE) {
-						$intPOS = stripos($strLINE, "PRIDESTAEC");
-						$intPOS2=strpos($strLINE, "=");
-						if ($intPOS2 !== FALSE) {
-							$strDestNum=substr($strLINE, ($intPOS + 10), ($intPOS2 - ($intPOS + 10)));
-							$strValue=substr($strLINE, $intPOS2+1);
-							$_SESSION['PRIDESTAEC'][$strDestNum] = $strValue;
-						}
-					} elseif (stripos($strLINE, "PRIAET") !== FALSE) {
-						$intPOS2=strpos($strLINE, "=");
-						if ($intPOS2 !== FALSE) {
-							$_SESSION['AET']=substr($strLINE, $intPOS2+1);
-						}
-					} elseif (stripos($strLINE, "PRILOGDIR") !== FALSE) {
-						$intPOS2=strpos($strLINE, "=");
-						if ($intPOS2 !== FALSE) {
-							$_SESSION['PRILOGDIR']=substr($strLINE, $intPOS2+1);
-						}
-					} elseif (stripos($strLINE, "PRILFOUT") !== FALSE) {
-						$intPOS2=strpos($strLINE, "=");
-						if ($intPOS2 !== FALSE) {
-							$_SESSION['PRILFOUT']=substr($strLINE, $intPOS2+1);
-						}
-					} elseif (stripos($strLINE, "PRILL") !== FALSE) {
-						$intPOS2=strpos($strLINE, "=");
-						if ($intPOS2 !== FALSE) {
-							$_SESSION['PRILL']=substr($strLINE, $intPOS2+1);
-						}
-					} elseif (stripos($strLINE, "PRIOUT") !== FALSE) {
-						$intPOS2=strpos($strLINE, "=");
-						if ($intPOS2 !== FALSE) {
-							$_SESSION['PRIOUT']=substr($strLINE, $intPOS2+1);
-						}
-					}
-				}
+//Resend to a destination (a form post, so reloading the page doesn't queue it again).
+if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['resend']) && isset($_POST['dest']) && ctype_digit((string)$_POST['dest'])) {
+	if($strError == "") {
+		$strStudyOrg = $study['org'] ?? substr((string)($study['AccessionNum'] ?? ""), -3);
+		$arrDest = fRows("SELECT conf_send_id, send_name FROM conf_send WHERE conf_send_id = " . (int)$_POST['dest'] . " AND active = 1 AND send_org = " . fQ($strStudyOrg) . ";");
+		if(empty($arrDest)) {
+			$strError = "Error:  That destination doesn't exist, isn't active, or isn't for this study's organization.";
+		} else {
+			$arrCount = fRows("SELECT COUNT(*) AS n FROM image WHERE puid = " . $strPUIDq . ";");
+			$strServer = ($strStudyServer != "") ? $strStudyServer : fPrimalServerName();
+			$strQuery = "INSERT INTO send SET puid = " . $strPUIDq . ", servername = " . fQ($strServer)
+				. ", tdestnum = " . (int)$arrDest[0]['conf_send_id'] . ", tdest = " . fQ($arrDest[0]['send_name'])
+				. ", slocation = " . fQ($strLocation)
+				. ", tstartsend = NOW(), timages = " . (int)($arrCount[0]['n'] ?? 0) . ", complete = 6;";
+			if($conn->query($strQuery) === true) {
+				header("Location: resend.php?p=" . urlencode($strPUID) . "&q=" . (int)$arrDest[0]['conf_send_id']);
+				exit();
 			}
-			fclose($handle);
-			$_SESSION['HAVECONFIG']=1;
+			$strError = "Error:  The resend could not be queued: " . fH($conn->error);
 		}
 	}
 }
-
-if($ISERROR != 1) {
-	if($_SERVER['REQUEST_METHOD'] == 'POST') {
-		if (isset($_POST['resend'])) {
-			$strQuery = 'delete from send where puid = "' . $_GET['p'] . '" limit 10;';
-			$result = $conn->query($strQuery);
-			$strQuery="select ilocation from image where puid = '" . $_GET['p'] . "' limit 1;";
-			$result = $conn->query($strQuery);
-			while($row = mysqli_fetch_assoc($result)) {
-				$_SESSION["ilocation"] = $row['ilocation'];
-			}
-			if(file_exists($_SESSION["ilocation"])) {
-				$intPos = strrpos($_SESSION["ilocation"], "/");
-				$strFullPath = substr($_SESSION["ilocation"], 0, $intPos - 1);
-				$strCMD = "mv -f " . $strFullPath . " " . $_SESSION['PRIOUT'] . "/";
-				exec($strCMD, $return, $retval);
-				header('Location: index.php');
-			}
-		}
-		$intLC1=sizeof($_SESSION['PRIDESTHIP']);
-		$_SESSION['PRIDESTAEC'][$intLC1] = $_POST['AEC'];
-		$_SESSION['PRIDESTHIP'][$intLC1] = $_POST['HIP'];
-		$_SESSION['PRIDESTPORT'][$intLC1] = $_POST['PORT'];
-		$_SESSION['PRIDESTCDCR'][$intLC1] = $_POST['CDCR'];
-	} elseif(isset($_GET['g'])) {
-		if($_GET['g'] == 1) {
-			$intLC1=0;
-			while ($intLC1 < sizeof($_SESSION['PRIDESTHIP'])) {
-				if($_GET['d0'] == "a") {
-					$_GET['d' . $intLC1]=1;
-				}
-				if(isset($_GET['d' . $intLC1])) {
-					if($_GET['d'. $intLC1] == 1) {
-						if ($_SESSION['PRIDESTCDCR'][$intLC1] == 1) {
-							$strEXT = ".j2k";
-						} elseif ($_SESSION['PRIDESTCDCR'][$intLC1] == 2) {
-							$strEXT = ".ucr";
-						} else {
-							$strEXT = ".dcm";
-						}
-						exec(PRIMAL_BIN . "/storescu -ll " . $_SESSION['PRILL'] . " -aet " . $_SESSION['AET'] . " -xf " . PRIMAL_DCMTK_ETC . "/storescu.cfg Default -aec " . $_SESSION['PRIDESTAEC'][$intLC1] . " " . $_SESSION['PRIDESTHIP'][$intLC1] . " " . $_SESSION['PRIDESTPORT'][$intLC1] . " " . $_SESSION['ilocation'] . "/*" . $strEXT . " 2>&1", $return, $retval);
-						$intLC3=0;
-						$handle = fopen($_SESSION['PRILOGDIR'] . "/" . $_SESSION['PRILFOUT'], 'a');
-						if($handle !== FALSE) {
-							while($intLC3 < sizeof($return)) {
-								fwrite($handle, $return[$intLC3] . "\n");
-								$intLC3++;
-							}
-						} else {
-							echo "Could not write to file " . $_SESSION['PRILOGDIR'] . "/" . $_SESSION['PRILFOUT'] . "<br>";
-						}
-						fclose($handle);
-						echo "Return Value: " . $retval . "<br>";
-					}
-				}
-				$intLC1++;
-			}
-			header("Location: index.php?c=9&o=0&p=0");
-		}
-	}
+if(isset($_GET['q']) && ctype_digit((string)$_GET['q'])) {
+	$arrDest = fRows("SELECT send_name FROM conf_send WHERE conf_send_id = " . (int)$_GET['q'] . ";");
+	$strMessage = "Queued for resend to " . fH($arrDest[0]['send_name'] ?? ("destination " . (int)$_GET['q']))
+		. ".  " . fH($strStudyServer != "" ? $strStudyServer : "prim_server") . " sends it within a few seconds; see Send history.";
 }
 
 echo <<<EOT
 <HTML>
-<!DOCTYPE !DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
             "http://www.w3.org/TR/html4/loose.dtd">
 <HEAD>
 	<!-- Written by Will Yonker-->
 	<TITLE>PRIMAL Web Interface</TITLE>
 	<link rel="stylesheet" href="default.css">
+</HEAD>
+<BODY>
 EOT;
-
-echo '</HEAD>';
-echo '<BODY>';
 Display_Header2();
 echo '<br>';
+$strBase = 'resend.php?p=' . urlencode($strPUID);
+
+echo '<div style="width: 100%;overflow:auto;">';
+echo '<div style="float:left;" class="leftdiv">';
 echo '<table>';
-echo '<tr><td>Patient Name</td><td align="left">' . $_SESSION['strPNAME'] . "</td></tr>";
-echo '<tr><td>Patient ID</td><td align="left">' . $_SESSION['strPID'] . "</td></tr>";
-echo '<tr><td>Date of Birth</td><td align="left">' . $_SESSION['strPDOB'] . "</td></tr>";
-echo '<tr><td>Accession Number</td><td align="left">' . $_SESSION['strACCN'] . "</td></tr>";
-echo '<tr><td>Study Date/Time</td><td align="left">' . $_SESSION['strSDATE'] . "</td></tr>";
-echo '<tr><td>Study Instance UID</td><td align="left">' . $_SESSION['strSIUID'] . "</td></tr>";
-echo '<tr><td>Start Receive</td><td align="left">' . $_SESSION['strStartRcv'] . "</td></tr>";
-echo '<tr><td>End Receive</td><td align="left">' . $_SESSION['strEndRcv'] . "</td></tr>";
-echo '<tr><td>Start Processing</td><td align="left">' . $_SESSION['strStartProc'] . "</td></tr>";
-echo '<tr><td>End Processing</td><td align="left">' . $_SESSION['strEndProc'] . "</td></tr>";
-echo '<tr><td># Images</td><td align="left">' . $_SESSION['strNumImg'] . "</td></tr>";
-echo '<tr><td>Study Description</td><td align="left">' . $_SESSION['strStudyDesc'] . "</td></tr>";
-if(file_exists($_SESSION["ilocation"] . "/payload.json")) {
-	echo '<tr><td>JSON File</td><td align="left">';
-	echo '<a href="/primal/resend.php?p=' . $_GET["p"];
-	echo '&j=' . $_GET["p"] . '">View</a></td></tr>';
+$arrInfo = [
+	"Patient Name" => $study['pname'] ?? "", "Patient ID" => $study['pid'] ?? "", "Date of Birth" => $study['dob'] ?? "",
+	"Accession Number" => $study['AccessionNum'] ?? "", "Study Date/Time" => $study['StudyDate'] ?? "",
+	"Study Instance UID" => $study['SIUID'] ?? "", "Study Description" => $study['StudyDesc'] ?? "",
+	"PRIMAL ID" => $strPUID, "Server" => $strStudyServer, "Sender AET" => $study['senderAET'] ?? "",
+	"Start Receive" => $study['tstartrec'] ?? "", "End Receive" => $study['tendrec'] ?? "",
+	"Start Processing" => $study['tstartproc'] ?? "", "End Processing" => $study['tendproc'] ?? "",
+	"# Images" => $study['rec_images'] ?? ""];
+foreach($arrInfo as $strLabel => $strValue) {
+	echo '<tr><td>' . fH($strLabel) . '</td><td align="left">' . fH($strValue) . '</td></tr>';
 }
-if(file_exists($_SESSION["ilocation"] . "/package.conf")) {
-	echo '<tr><td>PKG File</td><td align="left">';
-	echo '<a href="/primal/resend.php?p=' . $_GET["p"];
-	echo '&k=' . $_GET["p"] . '">View</a></td></tr>';
+if($bHaveFiles && $bThisServer && is_file($strLocation . "/payload.json")) {
+	echo '<tr><td>JSON File</td><td align="left"><a href="' . $strBase . '&j=1">View</a></td></tr>';
+}
+if($bHaveFiles && $bThisServer && is_file($strLocation . "/package.conf")) {
+	echo '<tr><td>PKG File</td><td align="left"><a href="' . $strBase . '&k=1">View</a></td></tr>';
 }
 echo '</table><br>';
 
-$query="select * from image where puid = '" . $_GET['p'] . "';";
-$result = $conn->query($query);
-if(! isset($SERIUID)) {
-	$SERIUID = [];
+if($strMessage != "") {
+	echo '<h3>' . $strMessage . '</h3>';
 }
-$intPOS=0;
-while($row = mysqli_fetch_assoc($result)) {
-	//if(in_array_r($row['SERIUID'], $SERIUID) === FALSE || !isset($SERIUID)) {
-	if(in_array_r($row['SERIUID'], $SERIUID) === FALSE) {
-		$intPOS=sizeof($SERIUID);
-		$SERIUID[$intPOS]['SERIUID']=$row['SERIUID'];
-		$SERIUID[$intPOS]['numimg']=1;
-		$query="select * from series where puid = '" . $_GET['p'] . "' and SERIUID = '" . $row['SERIUID'] . "';";
-		$result2 = $conn->query($query);
-		while($row = mysqli_fetch_assoc($result2)) {
-			$SERIUID[$intPOS]['SeriesDesc']=$row['SeriesDesc'];
-		}
-	} else {
-		$intLC1=0;
-		while($intLC1 < sizeof($SERIUID)) {
-			if($SERIUID[$intLC1]['SERIUID'] == $row['SERIUID']) {
-				$SERIUID[$intPOS]['numimg']++;
-			}
-			$intLC1++;
-		}
+if($strError != "") {
+	echo '<h3>' . $strError . '</h3>';
+}
+
+//Send history.
+$arrSends = fRows("SELECT tdest, tstartsend, tendsend, timages, complete, serror, sretry FROM send WHERE puid = " . $strPUIDq . " ORDER BY id;");
+echo '<table border="1"><tr><th colspan="6">Send history</th></tr>';
+echo '<tr><th>Destination</th><th>Queued</th><th>Finished</th><th># Images</th><th>Status</th><th>Tries</th></tr>';
+if(empty($arrSends)) {
+	echo '<tr><td colspan="6">Not sent anywhere yet.</td></tr>';
+}
+foreach($arrSends as $row) {
+	$strState = $arrSendState[(int)$row['complete']] ?? ("State " . (int)$row['complete']);
+	if((int)$row['serror'] == 1 && (int)$row['complete'] != 2) {
+		$strState .= " (last try failed; retrying)";
 	}
-	//echo '<tr><td><a href="http://' . $_SERVER['HTTP_HOST'] . '/resend.php?p=' . $_GET["p"];
-	//echo '&v=' . $row['SOPIUID'] . '">' . $row['ifilename'] . '</a></td></tr>';
+	echo '<tr><td>' . fH($row['tdest']) . '</td><td>' . fH($row['tstartsend']) . '</td><td>' . fH($row['tendsend']) . '</td><td>'
+		. fH($row['timages']) . '</td><td>' . fH($strState) . '</td><td>' . (int)$row['sretry'] . '</td></tr>';
 }
-echo '<div style="width: 100%;overflow:auto;">';
-//echo '<div style="float:left; width: 50%" class="leftdiv">';
-echo '<div style="float:left; class="leftdiv">';
+echo '</table><br>';
+
+//Destinations to resend to: the active ones of the study's organization.  prim_server resends only to a
+//destination whose send_org is the study's org (the last three characters of its accession number).
+if($bHaveFiles) {
+	$strOrg = $study['org'] ?? substr((string)($study['AccessionNum'] ?? ""), -3);
+	$strDestNote = "";
+	$arrDests = fRows("SELECT conf_send_id, send_name, send_aec, send_hip, send_port, send_comp_level FROM conf_send WHERE active = 1 AND send_org = " . fQ($strOrg) . " AND send_name NOT LIKE '!%' ORDER BY send_order, send_name;");
+	if(empty($arrDests)) {
+		$strDestNote = "No active destination has organization " . fH($strOrg != "" ? $strOrg : "(none)") . ", the study's organization (the end of its accession number).  prim_server resends only to destinations of the study's organization.";
+	}
+	echo '<form action="' . $strBase . '" method="post">';
+	echo '<table border="1"><tr><th colspan="6">Resend</th></tr>';
+	echo '<tr><th>Destination</th><th>AEC</th><th>Hostname/IP</th><th>Port</th><th>Compression Level</th><th>Action</th></tr>';
+	if(empty($arrDests)) {
+		echo '<tr><td colspan="6">No active destinations to resend to.</td></tr>';
+	}
+	foreach($arrDests as $row) {
+		echo '<tr><td>' . fH($row['send_name']) . '</td><td>' . fH($row['send_aec']) . '</td><td>' . fH($row['send_hip']) . '</td><td>'
+			. fH($row['send_port']) . '</td><td>' . fH($row['send_comp_level']) . '</td>'
+			. '<td><button type="submit" name="dest" value="' . (int)$row['conf_send_id'] . '">Send</button></td></tr>';
+	}
+	echo '</table>';
+	echo '<input type="hidden" name="resend" value="1">';
+	echo '</form>';
+	if($strDestNote != "") {
+		echo $strDestNote . '<br>';
+	}
+	echo '<br>';
+}
+
+//Series and images.
+$strOpen = fUidParam('e');
+$strDump = fUidParam('v');
+$strView = fUidParam('z');
+$arrSeries = fRows("SELECT i.SERIUID, COUNT(*) AS numimg, MAX(s.SeriesDesc) AS SeriesDesc FROM image i"
+	. " LEFT JOIN series s ON s.puid = i.puid AND s.SERIUID = i.SERIUID WHERE i.puid = " . $strPUIDq . " GROUP BY i.SERIUID ORDER BY MIN(i.ifilename);");
+$arrImages = [];
+if($strOpen != "") {
+	$arrImages = fRows("SELECT SOPIUID, ifilename, ilocation, fkey FROM image WHERE puid = " . $strPUIDq . " AND SERIUID = " . fQ($strOpen) . " ORDER BY ifilename;");
+}
 echo '<table border="1">';
 echo '<tr><th>Series Instance UID</th><th>Series Description</th><th># Images</th></tr>';
-$intLC1=0;
-if(! isset($_GET['e']))
-	$_GET['e']="";
-while($intLC1 < sizeof($SERIUID)) {
-	if($_GET['e'] == $SERIUID[$intLC1]['SERIUID']) {
-		$e_var = "collapse";
-		echo '<tr style="background-color:#886A08;"><td><a href="/primal/resend.php?p=' . $_GET["p"];
-	} else { 
-		$e_var = $SERIUID[$intLC1]['SERIUID'];
-		echo '<tr><td><a href="/primal/resend.php?p=' . $_GET["p"];
-	}
-	echo '&e=' . $e_var . '">' . $SERIUID[$intLC1]['SERIUID'] . '</a></td>';
-	echo '<td>' . $SERIUID[$intLC1]['SeriesDesc'] . '</td>';
-	echo '<td>' . $SERIUID[$intLC1]['numimg'] . '</td></tr>';
-	if(isset($_GET['e'])) {
-		if($_GET['e'] == $SERIUID[$intLC1]['SERIUID']) {
-			$query="select * from image where puid = '" . $_GET['p'] . "' and SERIUID = '" . $_GET['e'] . "';";
-			$result3 = $conn->query($query);
-			$intLC2=1;
-			while($row = mysqli_fetch_assoc($result3)) {
-				if($_GET['v'] == $row['SOPIUID'] || $_GET['z'] == $row['SOPIUID']) {
-					echo '<tr style="background-color:#886A08;">';
-					$strPreviousSOPIUID=$strTEMPPreviousSOPIUID;
-					$intSel=$intLC1;
-					$intNumInSer=$intLC2;
-					$intSetNext=1;
-				} else {
-					echo '<tr>';
-					if($intSetNext==1) {
-						$strNextSOPIUID=$row['SOPIUID'];
-						unset($intSetNext);
-					}
-				}
-				echo '<td colspan="2"><a href="/primal/resend.php?p=' . $_GET["p"];
-				echo '&e=' . $SERIUID[$intLC1]['SERIUID'] . '&v=' . $row['SOPIUID'];
-				echo '">' . $row['ifilename'] . '</a></td>';
-				echo '<td><a href="/primal/resend.php?p=' . $_GET["p"];
-				echo '&e=' . $SERIUID[$intLC1]['SERIUID'] . '&z=' . $row['SOPIUID'];
-				echo '">View</a></td>';
-				echo '</tr>';
-				$strTEMPPreviousSOPIUID=$row['SOPIUID'];
-				$intLC2++;
-			}
+foreach($arrSeries as $series) {
+	$bOpen = ($series['SERIUID'] == $strOpen);
+	echo $bOpen ? '<tr style="background-color:#886A08;">' : '<tr>';
+	echo '<td><a href="' . $strBase . ($bOpen ? '' : '&e=' . urlencode($series['SERIUID'])) . '">' . fH($series['SERIUID']) . '</a></td>';
+	echo '<td>' . fH($series['SeriesDesc']) . '</td><td>' . (int)$series['numimg'] . '</td></tr>';
+	if($bOpen) {
+		foreach($arrImages as $image) {
+			$bSel = ($image['SOPIUID'] == $strDump || $image['SOPIUID'] == $strView);
+			echo $bSel ? '<tr style="background-color:#886A08;">' : '<tr>';
+			$strLink = $strBase . '&e=' . urlencode($strOpen);
+			echo '<td colspan="2"><a href="' . $strLink . '&v=' . urlencode($image['SOPIUID']) . '">' . fH($image['ifilename']) . '</a></td>';
+			echo '<td><a href="' . $strLink . '&z=' . urlencode($image['SOPIUID']) . '">View</a></td></tr>';
 		}
 	}
-	$intLC1++;
 }
-echo "</table><br>";
-if($ISERROR == 1) {
-	echo "<h3>" . $strERRMSG . "</h3><br>";
-} elseif(isset($_GET['j'])) {
-	$strOutput='<div style="float:left; margin-left: 10px; border-style: solid; border-width: 3px;" id="divright">';
-	$strOutput.='<table style="table-layout: fixed; width: 1000px"><tr><th>JSON Payload</th></tr>';
-	$strOutput.='<tr><td align="left"><pre>';
-	$strJsonFileName = $_SESSION["ilocation"] . "/payload.json";
-	$handle2 = fopen($strJsonFileName, "r");
-	/*
-	while (!feof($handle2)) {
-		$strOutput.= fread($handle2, 160);
-		$strOutput.= "<br>";
-	}
-	*/
-	$strTemp=fread($handle2, filesize($strJsonFileName));
-	$strOutput.=pretty_print($strTemp);
-	//$strTemp=str_replace(",", ",\n", $strTemp);
-	//$strOutput.=json_encode($strTemp, JSON_PRETTY_PRINT);
-	//$strOutput.=$strTemp;
-	fclose($handle2);
-	$strOutput.='</pre></td></tr></table>';
-	$strOutput.='</div id="divright">';
-} elseif(isset($_GET['k'])) {
-	$strOutput='<div style="float:left; margin-left: 10px; border-style: solid; border-width: 3px;" id="divright">';
-	$strOutput.='<table style="table-layout: fixed; width: 1000px"><tr><th>PKG File</th></tr>';
-	$strOutput.='<tr><td align="left"><pre>';
-	$strJsonFileName = $_SESSION["ilocation"] . "/package.conf";
-	$handle2 = fopen($strJsonFileName, "r");
-	while (!feof($handle2)) {
-		$strOutput.= fread($handle2, 160);
-		$strOutput.= "<br>";
-	}
-	$strTemp=str_replace(",", ",\n", $strTemp);
-	$strOutput.=json_encode($strTemp, JSON_PRETTY_PRINT);
-	$strOutput.=$strTemp;
-	fclose($handle2);
-	$strOutput.='</pre></td></tr></table>';
-	$strOutput.='</div id="divright">';
-} elseif(isset($_GET['v'])) {
-	$strOutput='<div style="float:left; margin-left: 10px; border-style: solid; border-width: 3px;" id="divright">';
-	$query="select * from image where puid = '" . $_GET['p'] . "' and SOPIUID = '" . $_GET['v'] . "' limit 1;";
-	$result = $conn->query($query);
-	while($row = mysqli_fetch_assoc($result)) {
-		exec(PRIMAL_BIN . "/dcmdump " . $row['ilocation'] . "/" . $row['ifilename'] . " 2>&1", $return, $retval);
-		$intLC3=0;
-		$strOutput.='<table style="width: 100%"><tr><th>Series Description</th><th>Image number</th></tr>';
-		$strOutput.='<tr><td>' . $SERIUID[$intSel]['SeriesDesc'] . "</td><td>" . '(' . $intNumInSer . ' of ' . $SERIUID[$intSel]['numimg'] . ')' . "</td></tr></table>";
-		$strOutput.="<pre>";
-		while($intLC3 < sizeof($return)) {
-			$strOutput.=$return[$intLC3] . "<br>";
-			$intLC3++;
-		}
-		$strOutput.="</pre><br>";
-		$strOutput.='<a href="/primal/resend.php?p=' . $_GET["p"] . '">Back</a>';
-		$strOutput.="<br><br>";
-	}
-	$strOutput.='</div id="divright">';
-} elseif(isset($_GET['z'])) {
-	$strOutput='<div style="float:left; margin-left: 10px;" id="divright">';
-	$query="select * from image where puid = '" . $_GET['p'] . "' and SOPIUID = '" . $_GET['z'] . "' limit 1;";
-	$result = $conn->query($query);
-	$strOutput.='<table style="width: 100%"><tr><th>Series Description</th><th>Image number</th></tr>';
-	$strOutput.='<tr><td>' . $SERIUID[$intSel]['SeriesDesc'] . "</td><td>";
-	if($intNumInSer > 1) {
-		$strOutput.='<a href="/primal/resend.php?p=' . $_GET["p"];
-		$strOutput.='&e=' . $_GET["e"] . '&z=' . $strPreviousSOPIUID . '"><</a> ';
-	}
-	$strOutput.='(' . $intNumInSer . ' of ' . $SERIUID[$intSel]['numimg'] . ')';
-	if($intNumInSer < $SERIUID[$intSel]['numimg']) {
-		$strOutput.=' <a href="/primal/resend.php?p=' . $_GET["p"];
-		$strOutput.='&e=' . $_GET["e"] . '&z=' . $strNextSOPIUID . '">></a> ';
-	}
-	$strOutput.="</td></tr></table>";
-	while($row = mysqli_fetch_assoc($result)) {
-		exec(PRIMAL_BIN . "/dcmj2pnm +oj " . $row['ilocation'] . "/" . $row['ifilename'] . " /var/www/html/primal/tmp/" . $row['ifilename'] . ".jpg 2>&1", $return, $retval);
-		$strOutput.='<img src="/primal/tmp/' . $row['ifilename'] . '.jpg" alt="Image" width="600">';
-		$strOutput.="<br>";
-	}
-	$strOutput.='</div id="divright">';
-} elseif(isset($_GET['p'])) {
-	$strAccn = $_SESSION['strACCN'];
-	$strSuff = substr($strAccn, -3);
-	echo '<table border="1">';
-	echo '<tr><th>AEC</th><th>Hostname/IP</th><th>Port</th><th>Compression Level</th><th>Action</th></tr>';
-	$strQuery = "SELECT * FROM conf_send WHERE active = 1 AND send_org = \"" . $strSuff . "\";";
-	$result = $conn->query($strQuery);
-	while($row = mysqli_fetch_assoc($result)) {
-		echo "<tr>";
-		echo "<td>" . $row['send_aec'] . "</td>";
-		echo "<td>" . $row['send_hip'] . "</td>";
-		echo "<td>" . $row['send_port'] . "</td>";
-		echo "<td>" . $row['send_comp_level'] . "</td>";
-		echo '<td><a href="/primal/resend.php?p=' . $_GET["p"] . "&d=" . $row['conf_send_id'] . '">Send</a></td></tr>';
-	}
-	/*
-	while (isset($_SESSION['PRIDESTHIP'][$intLC1])) {
-		echo "<tr>";
-		eco "<td>" . $_SESSION['PRIDESTAEC'][$intLC1] . "</td>";
-		echo "<td>" . $_SESSION['PRIDESTHIP'][$intLC1] . "</td>";
-		echo "<td>" . $_SESSION['PRIDESTPORT'][$intLC1] . "</td>";
-		echo "<td>" . $_SESSION['PRIDESTCDCR'][$intLC1] . "</td>";
-		echo "<td>" . '<a href="/primal/resend.php?p=' . $_GET["p"] . "&d=" . $intLC1 . 'class="button" >Requeue</a></td>';
-		if(! isset($_GET['d0'])) {
-			//Nothing to do here.
-		} elseif($_GET['d0'] == "a") {
-			$_GET['d' . $intLC1]=1;
-		}
-		$intLC2=0;
-		while (isset($_SESSION['PRIDESTHIP'][$intLC2])) {
-			if($intLC2 == $intLC1) {
-				if(! isset($_GET['d0'])) {
-					$strURL.="&d" . $intLC2 . "=0";
-				} elseif($_GET['d'. $intLC1] == 0) {
-					$strURL.="&d" . $intLC2 . "=1";
-				} else {
-					$strURL.="&d" . $intLC2 . "=0";
-				}
-			} elseif(isset($_GET['d' . $intLC2])) {
-				$strURL.="&d" . $intLC2 . "=" . $_GET['d' . $intLC2];
-			} else {
-				$strURL.="&d" . $intLC2 . "=0";
-			}
-			$intLC2++;
-		}
-		echo '<td><button type="submit" name="Requeue">Requeue</button></td></tr>';
-
-	echo $strURL . "</tr>";
-		$intLC1++;
-	}
-
-	echo '<tr><td><input type="text" name="AEC" />' . '</td>';
-	echo '<td><input type="text" name="HIP" />' . '</td>';
-	echo '<td><input type="text" name="PORT" />' . '</td>';
-	echo '<td><input type="text" name="CDCR" />' . '</td>';
-	echo '<td><button type="submit" name="Send">Send</button></td></tr>';
-	*/
-	echo "</table><br>";
-	echo '</form>';
-}
-if(isset($_GET['d'])) {
-	$strQuery = "SELECT * FROM conf_send WHERE conf_send_id = " . $_GET['d'] . ";";
-	$result = $conn->query($strQuery);
-	while($row = mysqli_fetch_assoc($result)) {
-		$strDestName = $row['send_aec'];
-		$strOrg = $row['send_org'];
-	}
-	$strQuery = "SELECT * FROM send WHERE puid = '" . $_GET['p'] . "' limit 1;";
-	$result = $conn->query($strQuery);
-	$row = mysqli_fetch_assoc($result);
-	$intNumImages = $row['timages'];
-
-	$strQuery = "INSERT INTO send SET puid = '" . $_GET['p'] . "', servername = '" . gethostname() . "', tdestnum = '" . $_GET['d'] . "', tdest = '" . $strDestName . "', tstartsend = NOW(), timages = '" . $intNumImages . "', complete=6;";
-	$result = $conn->query($strQuery);
-	$strAccn = $_SESSION['strACCN'];
-	$strSuff = substr($strAccn, -3);
-	echo '<table border="1">';
-	echo '<tr><th>AEC</th><th>Hostname/IP</th><th>Port</th><th>Compression Level</th><th>Action</th></tr>';
-	$strQuery = "SELECT * FROM conf_send WHERE active = 1 AND puid=\"" . $_GET['p'] . ";";
-	$result = $conn->query($strQuery);
-	while($row = mysqli_fetch_assoc($result)) {
-		echo "<tr>";
-		echo "<td>" . $row['send_aec'] . "</td>";
-		echo "<td>" . $row['send_hip'] . "</td>";
-		echo "<td>" . $row['send_port'] . "</td>";
-		echo "<td>" . $row['send_comp_level'] . "</td>";
-		echo '<td>Sent</td></tr>';
-	}
-	//echo '<form action="resend.php?p=' . $_GET['p'] . '" method="post">';
-	//echo '<table border="1">';
-	//echo "<tr><th>Destination AET</th><th>Destination</th><th>Port</th><th>Compress</th><th>Action</th></tr>";
-	$strQuery = "SELECT * FROM conf_send WHERE active = 1;";
-	$result = $conn->query($strQuery);
-	echo "</table><br>";
-	echo '</form>';
-
-/*	$intLC1=0;
-	$strURL='<a href="/primal/resend.php?p=' . $_GET["p"];
-	while (isset($_SESSION['PRIDESTHIP'][$intLC1])) {
-		$strURL=$strURL . "&d" . $intLC1 . "=" . $_GET['d' . $intLC1];
-		$intLC1++;
-	}
-	$strURL=$strURL . '&g=1">Execute</a>';
-	echo $strURL . "<br>";
-*/
-}
+echo '</table><br>';
 Display_Footer();
-echo '</div class="leftdiv">';
-if(isset($strOutput)) {
-	echo $strOutput;
-	unlink("/var/www/html/tmp/" . $row['ifilename'] . ".jpg");
+echo '</div>';
+
+//The right-hand panel: a file or an image.
+$strPanel = "";
+$strSOP = ($strDump != "") ? $strDump : $strView;
+if(!$bHaveFiles || !$bThisServer) {
+	if(isset($_GET['j']) || isset($_GET['k']) || $strSOP != "") {
+		$strPanel = "The study's files are " . ($bHaveFiles ? "on " . fH($strStudyServer) . "; open this page there to see them." : "no longer stored.");
+	}
+} elseif(isset($_GET['j'])) {
+	$strText = (string)@file_get_contents($strLocation . "/payload.json");
+	$arrJson = json_decode($strText, true);
+	$strPanel = '<table style="table-layout: fixed; width: 1000px"><tr><th>JSON Payload</th></tr><tr><td align="left"><pre>'
+		. fH($arrJson !== null ? json_encode($arrJson, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : $strText)
+		. '</pre></td></tr></table>';
+} elseif(isset($_GET['k'])) {
+	$strPanel = '<table style="table-layout: fixed; width: 1000px"><tr><th>PKG File</th></tr><tr><td align="left"><pre>'
+		. fH((string)@file_get_contents($strLocation . "/package.conf")) . '</pre></td></tr></table>';
+} elseif($strSOP != "") {
+	$intPos = -1;
+	foreach($arrImages as $intIdx => $image) {
+		if($image['SOPIUID'] == $strSOP) {
+			$intPos = $intIdx;
+		}
+	}
+	if($intPos < 0) {
+		$strPanel = "Open the image's series first.";
+	} else {
+		$image = $arrImages[$intPos];
+		$strFile = rtrim($image['ilocation'], '/') . '/' . $image['ifilename'];
+		$strNav = '(' . ($intPos + 1) . ' of ' . count($arrImages) . ')';
+		if($strView != "") {
+			$strLink = $strBase . '&e=' . urlencode($strOpen) . '&z=';
+			if($intPos > 0) {
+				$strNav = '<a href="' . $strLink . urlencode($arrImages[$intPos - 1]['SOPIUID']) . '">&lt;</a> ' . $strNav;
+			}
+			if($intPos < count($arrImages) - 1) {
+				$strNav .= ' <a href="' . $strLink . urlencode($arrImages[$intPos + 1]['SOPIUID']) . '">&gt;</a>';
+			}
+		}
+		$strPanel = '<table style="width: 100%"><tr><th>Series Description</th><th>Image number</th></tr><tr><td>';
+		foreach($arrSeries as $series) {
+			if($series['SERIUID'] == $strOpen) {
+				$strPanel .= fH($series['SeriesDesc']);
+			}
+		}
+		$strPanel .= '</td><td>' . $strNav . '</td></tr></table>';
+		if((string)$image['fkey'] != "" && (string)$image['fkey'] != "0") {
+			$strPanel .= "<br>This image is stored encrypted, so it can't be shown here.";
+		} elseif(!is_file($strFile)) {
+			$strPanel .= "<br>The file " . fH($strFile) . " is missing.";
+		} elseif($strDump != "") {
+			$arrOut = [];
+			exec(PRIMAL_BIN . "/dcmdump " . escapeshellarg($strFile) . " 2>&1", $arrOut, $intRet);
+			$strPanel .= '<pre>' . fH(implode("\n", $arrOut)) . '</pre><a href="' . $strBase . '&e=' . urlencode($strOpen) . '">Back</a><br><br>';
+		} else {
+			//Converted to a temporary JPEG, sent inline and deleted: no copies of patient images are left behind.
+			$strJpg = tempnam(sys_get_temp_dir(), 'primal');
+			$arrOut = [];
+			exec(PRIMAL_BIN . "/dcmj2pnm +oj " . escapeshellarg($strFile) . " " . escapeshellarg($strJpg) . " 2>&1", $arrOut, $intRet);
+			$strData = ($intRet == 0) ? @file_get_contents($strJpg) : false;
+			@unlink($strJpg);
+			if($strData !== false && $strData != "") {
+				$strPanel .= '<img src="data:image/jpeg;base64,' . base64_encode($strData) . '" alt="Image" width="600"><br>';
+			} else {
+				$strPanel .= '<pre>' . fH(implode("\n", $arrOut)) . '</pre>';
+			}
+		}
+	}
+}
+if($strPanel != "") {
+	echo '<div style="float:left; margin-left: 10px; border-style: solid; border-width: 3px;" id="divright">' . $strPanel . '</div>';
 }
 echo '</div>';
 echo '</BODY>';
 echo '</HTML>';
-
-function pretty_print($json_data) {
-	//Initialize variable for adding space
-	$space = 0;
-	$flag = false;
-	//loop for iterating the full json data
-	for($counter=0; $counter<strlen($json_data); $counter++) {
-		//Checking ending second and third brackets
-		if ( $json_data[$counter] == '}' || $json_data[$counter] == ']' ) {
-			$space--;
-			$strReturn.="\n";
-			$strReturn.=str_repeat(' ', ($space*2));
-		}
- 		//Checking for double quote(“) and comma (,)
-		if ( $json_data[$counter] == '"' && ($json_data[$counter-1] == ',' || $json_data[$counter-2] == ',') ) {
-			$strReturn.="\n";
-			$strReturn.=str_repeat(' ', ($space*2));
-		}
-		if ( $json_data[$counter] == '"' && !$flag ) {
-			if ( $json_data[$counter-1] == ':' || $json_data[$counter-2] == ':' )
-				//Add formatting for question and answer
-				$strReturn.='<span style="color:blue;font-weight:bold">';
-			else
-				//Add formatting for answer options
-				$strReturn.='<span style="color:red;">';
-		}
-		$strReturn.=$json_data[$counter];
-		//Checking conditions for adding closing span tag
-		if ( $json_data[$counter] == '"' && $flag )
-			$strReturn.='</span>';
-		if ( $json_data[$counter] == '"' )
-			$flag = !$flag;
-		//Checking starting second and third brackets
-		if ( $json_data[$counter] == '{' || $json_data[$counter] == '[' ) {
-			$space++;
-			$strReturn.="\n";
-			$strReturn.=str_repeat(' ', ($space*2));
-		}
-	}
-	$strReturn.="</pre>";
-
-	return $strReturn;
-}
 ?>

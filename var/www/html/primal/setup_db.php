@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.01
-	//2026-06-16
+	//Version 1.00.02
+	//2026-12-04
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -175,7 +175,7 @@ if($intDelete == 1) {
 echo '<br><br>';
 echo '<h2>Currently Implemented Config Items</h2>';
 echo '<ul>';
-echo '<li><strong>use_db</strong> - Use the DB for configuration values or /etc/primal/primal.conf  (only one will be used)</li>';
+echo '<li><strong>use_db</strong> - No longer used: receivers and destinations always come from the database (Setup), not /etc/primal/primal.conf</li>';
 echo '</ul>';
 echo '</form>';
 
