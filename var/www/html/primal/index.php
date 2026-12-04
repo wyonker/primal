@@ -1,833 +1,286 @@
 <?php
-    //License GPLv3
-	//Version 1.00.08
-	//2025-02-07
+	//License GPLv3
+	//Version 1.01.00
+	//2026-12-04
+	//The study list: one row per study received and destination sent to (a study not sent yet has one row).
+	//Studies are limited to the receivers in the user's rec_sec ("ALL" for every receiver).
 	session_start();
-    header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
-    header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
-    header( "Cache-Control: no-cache, must-revalidate" );
-    header( "Pragma: no-cache" );
+	header("Expires: Mon, 20 Dec 1998 01:00:00 GMT");
+	header("Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT");
+	header("Cache-Control: no-cache, must-revalidate");
+	header("Pragma: no-cache");
 
-if ($_SESSION['active'] != '1')
-{
-    header("Location: login.php");
-    exit();
+if(!isset($_SESSION['active']) || $_SESSION['active'] != '1') {
+	header("Location: login.php");
+	exit();
 }
 
-if (isset($_SESSION['obj']) || isset($_SESSION['obj1']))
-{
-    unset($_SESSION['obj']);
-    unset($_SESSION['obj1']);
+foreach(array('obj', 'obj1', 'cached_query', 'HAVECONFIG', 'PRIDESTHIP', 'PRIDESTAEC', 'PRIDESTPORT', 'PRIDESTCDCR', 'PRITAG', 'PRIQRTAG', 'result') as $strKey) {
+	unset($_SESSION[$strKey]);
 }
-if(isset($_POST['refresh']))
-{
-	if($_SESSION['refresh'] == 0)
-	{
-		$_SESSION['refresh'] = 10;
-	} elseif($_SESSION['refresh'] == 10) {
-		$_SESSION['refresh'] = 30;
-	} elseif($_SESSION['refresh'] == 30) {
-		$_SESSION['refresh'] = 300;
-	} else {
-		$_SESSION['refresh'] = 0;
-	}
-	unset($_POST['refresh']);
+
+if(isset($_POST['refresh'])) {
+	$arrNext = array(0 => 10, 10 => 30, 30 => 300);
+	$intNow = isset($_SESSION['refresh']) ? (int)$_SESSION['refresh'] : 0;
+	$_SESSION['refresh'] = isset($arrNext[$intNow]) ? $arrNext[$intNow] : 0;
 } elseif(!isset($_SESSION['refresh'])) {
 	$_SESSION['refresh'] = 0;
 }
-
-if(isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on') {
-	$strHTTP="https://";
-} else {
-	$strHTTP="http://";
-}
-
-
-if($_SESSION['refresh'] != 0)
-{
-	header( "Refresh: " . $_SESSION['refresh'] . '; URL=' . $strHTTP . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI']);
+if($_SESSION['refresh'] != 0) {
+	//Reload the same page (relative, so the Host header isn't echoed back).
+	header("Refresh: " . (int)$_SESSION['refresh'] . "; URL=index.php?" . http_build_query(array(
+		'c' => isset($_GET['c']) ? (int)$_GET['c'] : 0, 'o' => isset($_GET['o']) ? (int)$_GET['o'] : 0, 'p' => isset($_GET['p']) ? (int)$_GET['p'] : 0)));
 }
 
 require_once('config.php');
 require_once('functions.php');
 
-if(isset($_SESSION['HAVECONFIG']))
-	unset($_SESSION['HAVECONFIG']);
-if(isset($_SESSION['PRIDESTHIP']))
-	unset($_SESSION['PRIDESTHIP']);
-if(isset($_SESSION['PRIDESTAEC']))
-	unset($_SESSION['PRIDESTAEC']);
-if(isset($_SESSION['PRIDESTPORT']))
-	unset($_SESSION['PRIDESTPORT']);
-if(isset($_SESSION['PRIDESTCDCR']))
-	unset($_SESSION['PRIDESTCDCR']);
-if(isset($_SESSION['PRITAG']))
-	unset($_SESSION['PRITAG']);
-if(isset($_SESSION['PRIQRTAG']))
-	unset($_SESSION['PRIQRTAG']);
+function fH($strValue) {
+	return htmlspecialchars((string)$strValue, ENT_QUOTES);
+}
+function fQ($strValue) {
+	global $conn;
+	return "'" . $conn->real_escape_string((string)$strValue) . "'";
+}
 
-$intFilter = 0;
-if (isset($_POST['submit'])) {
-	if(!empty($_POST["input_pname"])) {
-		$_SESSION["input_pname"] = $_POST["input_pname"];
-		$intFilter = $intFilter + 1;
+//Filters: kept in the session until Clear.  A Query replaces all of them.
+$arrFilters = array('input_pname', 'input_pid', 'input_accn', 'input_puid', 'input_startdt', 'input_enddt');
+if(isset($_POST['submit'])) {
+	foreach($arrFilters as $strKey) {
+		$strValue = isset($_POST[$strKey]) ? trim((string)$_POST[$strKey]) : '';
+		if(($strKey == 'input_startdt' || $strKey == 'input_enddt') && !preg_match('/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/', $strValue)) {
+			$strValue = '';
+		}
+		if($strValue === '') {
+			unset($_SESSION[$strKey]);
+		} else {
+			$_SESSION[$strKey] = substr($strValue, 0, 128);
+		}
 	}
-	if(!empty($_POST["input_pid"])) {
-		$_SESSION["input_pid"] = $_POST["input_pid"];
-		$intFilter = $intFilter + 1;
-	}
-	if(!empty($_POST["input_accn"])) {
-		$_SESSION["input_accn"] = $_POST["input_accn"];
-		$intFilter = $intFilter + 1;
-	}
-	if(!empty($_POST["input_puid"])) {
-		$_SESSION["input_puid"] = $_POST["input_puid"];
-		$intFilter = $intFilter + 1;
-	}
-	if(!empty($_POST["input_startdt"])) {
-		$_SESSION["input_startdt"] = $_POST["input_startdt"];
-		$intFilter = $intFilter + 1;
-	}
-	if(!empty($_POST["input_enddt"])) {
-		$_SESSION["input_enddt"] = $_POST["input_enddt"];
-		$intFilter = $intFilter + 1;
+}
+if(isset($_POST['reset'])) {
+	foreach($arrFilters as $strKey) {
+		unset($_SESSION[$strKey]);
 	}
 }
 
-if (isset($_POST['reset'])) {
-	unset($_SESSION['cached_query']);
-	unset($_SESSION["input_pname"]);
-	unset($_SESSION["input_pid"]);
-	unset($_SESSION["input_accn"]);
-	unset($_SESSION["input_puid"]);
-	unset($_SESSION["input_startdt"]);
-	unset($_SESSION["input_enddt"]);
+//Sorting: c is the sort column, o=1 ascending (default descending).
+$arrSortColumns = array(0 => 'r.tstartrec', 1 => 'a.pname', 2 => 'a.pid', 3 => 't.AccessionNum', 4 => 'a.dob', 5 => 'pmod',
+	6 => 't.StudyDate', 7 => 'r.tendrec', 8 => 'r.rec_images', 9 => 's.tstartsend', 10 => 'r.senderAET');
+$intSortColumn = (isset($_GET['c']) && ctype_digit((string)$_GET['c']) && isset($arrSortColumns[(int)$_GET['c']])) ? (int)$_GET['c'] : 0;
+$intSortAsc = (isset($_GET['o']) && $_GET['o'] == '1') ? 1 : 0;
+
+$intPageSize = (isset($_SESSION['page_size']) && ctype_digit((string)$_SESSION['page_size'])) ? (int)$_SESSION['page_size'] : 30;
+if($intPageSize < 10 || $intPageSize > 100) {
+	$intPageSize = 30;
+}
+$intPage = (isset($_GET['p']) && ctype_digit((string)$_GET['p'])) ? (int)$_GET['p'] : 0;
+
+//Where: the user's receivers, then the filters.  A value with % is matched with LIKE.
+$arrWhere = array();
+$strRecSec = isset($_SESSION['rec_sec']) ? trim((string)$_SESSION['rec_sec']) : '';
+if(strtoupper($strRecSec) != 'ALL') {
+	$arrRecIDs = array();
+	foreach(preg_split('/\s+/', $strRecSec, -1, PREG_SPLIT_NO_EMPTY) as $strID) {
+		if(ctype_digit($strID)) {
+			$arrRecIDs[] = (int)$strID;
+		}
+	}
+	$arrWhere[] = count($arrRecIDs) > 0 ? 'r.rec_id IN (' . implode(',', array_unique($arrRecIDs)) . ')' : '1 = 0';
+}
+$arrMatch = array('input_pname' => 'a.pname', 'input_pid' => 'a.pid', 'input_accn' => 't.AccessionNum', 'input_puid' => 'r.puid');
+foreach($arrMatch as $strKey => $strColumn) {
+	if(!empty($_SESSION[$strKey])) {
+		$arrWhere[] = $strColumn . (strpos($_SESSION[$strKey], '%') === false ? ' = ' : ' LIKE ') . fQ($_SESSION[$strKey]);
+	}
+}
+if(!empty($_SESSION['input_startdt'])) {
+	$arrWhere[] = 'r.tstartrec >= ' . fQ($_SESSION['input_startdt']);
+}
+if(!empty($_SESSION['input_enddt'])) {
+	//The end date is the whole day.
+	$arrWhere[] = 'r.tstartrec < DATE_ADD(' . fQ($_SESSION['input_enddt']) . ', INTERVAL 1 DAY)';
+}
+$strFrom = ' FROM receive AS r'
+	. ' LEFT JOIN patient AS a ON a.id = r.upid'
+	. ' LEFT JOIN study AS t ON t.ID = r.studyID'
+	. ' LEFT JOIN process AS p ON p.puid = r.puid AND p.servername = r.servername'
+	. ' LEFT JOIN send AS s ON s.puid = r.puid AND s.servername = r.servername'
+	. (count($arrWhere) > 0 ? ' WHERE ' . implode(' AND ', $arrWhere) : '');
+
+$intTotal = 0;
+$result = $conn->query('SELECT COUNT(*) AS total' . $strFrom);
+if($result && ($row = $result->fetch_assoc())) {
+	$intTotal = (int)$row['total'];
+}
+$intPages = max(1, (int)ceil($intTotal / $intPageSize));
+if($intPage >= $intPages) {
+	$intPage = $intPages - 1;
 }
 
-echo <<<EOT
-<HTML lang="en">
-<!DOCTYPE html>
-<HEAD>
-	<!-- Written by Will Yonker-->
-	<TITLE>PRIMAL Web Interface</TITLE>
-	<link rel="stylesheet" href="default.css">
-EOT;
+$studies = array();
+$strQuery = 'SELECT r.puid, r.tstartrec, r.tendrec, r.rec_images, r.rerror, r.senderAET, a.pname, a.pid, a.dob AS pdob,'
+	. ' p.tstartproc, p.tendproc, p.perror, s.tdest, s.tstartsend, s.tendsend, s.timages, s.serror,'
+	. ' t.AccessionNum AS paccn, t.StudyDate AS sdatetime,'
+	. " (SELECT GROUP_CONCAT(DISTINCT e.Modality ORDER BY e.Modality SEPARATOR ' ') FROM series AS e WHERE e.puid = r.puid) AS pmod"
+	. $strFrom
+	. ' ORDER BY ' . $arrSortColumns[$intSortColumn] . ($intSortAsc ? ' ASC' : ' DESC') . ', r.puid, s.id'
+	. ' LIMIT ' . ($intPage * $intPageSize) . ', ' . $intPageSize;
+$result = $conn->query($strQuery);
+if($result) {
+	while($row = $result->fetch_assoc()) {
+		$studies[] = $row;
+	}
+} else {
+	$err_msg = 'The study list could not be read from the database.';
+	error_log('PRIMAL index.php: ' . $conn->error);
+}
 
+//Columns: page_columns gives each one's name and default order; user_columns the user's own (Visible 1 hides it).
+$ucolumns = array();
+$result = $conn->query('SELECT id, name, dorder FROM page_columns ORDER BY id;');
+while($result && ($row = $result->fetch_assoc())) {
+	$ucolumns[(int)$row['id']] = array('name' => $row['name'], 'order' => (int)$row['dorder'], 'visible' => 0);
+}
+$result = $conn->query('SELECT * FROM user_columns WHERE user_id = ' . fQ(isset($_SESSION['loginid']) ? $_SESSION['loginid'] : '') . ';');
+if($result && ($row = $result->fetch_assoc())) {
+	foreach($ucolumns as $intID => $arrColumn) {
+		if(isset($row['Column' . $intID . '_Visible'])) {
+			$ucolumns[$intID]['visible'] = (int)$row['Column' . $intID . '_Visible'];
+			$ucolumns[$intID]['order'] = (int)$row['Column' . $intID . '_Order'];
+		}
+	}
+}
+$arrShown = array();
+foreach($ucolumns as $intID => $arrColumn) {
+	if($arrColumn['visible'] == 0) {
+		$arrShown[$intID] = $arrColumn['order'];
+	}
+}
+asort($arrShown);
+
+echo '<!DOCTYPE html>';
+echo '<HTML lang="en">';
+echo '<HEAD>';
+echo '	<!-- Written by Will Yonker-->';
+echo '	<TITLE>PRIMAL Web Interface</TITLE>';
+echo '	<link rel="stylesheet" href="default.css">';
 echo '</HEAD>';
 echo '<BODY>';
 Display_Header2();
 echo '<br>';
-echo '<form action="index.php" method="post">';
-if($_SESSION['login_sec_level'] >= 250)
-{
-	echo '<div id="setup"><a href="' . $strHTTP . $_SERVER['HTTP_HOST'] . '/primal/setup.php">Setup</a></div>';
+echo '<form action="index.php?' . fH(http_build_query(array('c' => $intSortColumn, 'o' => $intSortAsc))) . '" method="post">';
+if(isset($_SESSION['login_sec_level']) && $_SESSION['login_sec_level'] >= 250) {
+	echo '<div id="setup"><a href="setup.php">Setup</a></div>';
 }
-echo '<button type="submit" name="refresh">Refresh ' . $_SESSION['refresh'] . 's</button>';
-
-unset($_SESSION["result"]);
-unset($studies);
-
-if(!isset($_SESSION['page_size']) || !ctype_digit($_SESSION['page_size'])) {
-	$_SESSION['page_size'] = 30;
-}
-if ($_SESSION['page_size'] < 20) {
-	$tempvar = 30;
-} else {
-	$tempvar = $_SESSION['page_size'];
-}
-if (!isset($_GET["p"]) || $_GET["p"] < 3) {
-	$tempvar2 = 6;
-} else {
-	$tempvar2 = $_GET["p"] + 4;
-}
-if (!isset($_GET["o"])) {
-	$sort_order = "DESC";
-	$intSortOrder = 1;
-} elseif ($_GET["o"] == 1) {
-	$sort_order = "ASC";
-	$intSortOrder = 0;
-} else {
-	$sort_order = "DESC";
-	$intSortOrder = 1;
-}
-
-//echo "Time Index before select count: " . xdebug_time_index() . "<br>";
-
-//$query="select a.puid, a.pname, a.pid, a.pdob, a.pmod, a.sdatetime, r.tstartrec, r.tendrec, r.rec_images, r.rerror, r.senderAET, p.tstartproc, p.tendproc, p.perror, s.tdest, s.tstartsend, s.tendsend, s.timages, s.serror, t.AccessionNum, t.StudyDate from patient as a left join receive as r on a.puid = r.puid left join process as p on a.puid = p.puid left join send as s on a.puid = s.puid left join study as t on a.puid = t.puid";
-$strQuery="select count(*) as total from send;";
-//$result = mysql_query($query);
-$result=$conn->query($strQuery);
-$qdata=mysqli_fetch_assoc($result);
-$num_rows = $qdata['total'];
-if($num_rows > 0) {
-	$total_pages = floor($num_rows/$_SESSION['page_size']);
-} else {
-	$total_pages = 1;
-}
-//echo "num_rows = " . $num_rows . " : total_pages = " . $total_pages . "<br>";
-if(!isset($_GET["c"]) || $_GET["c"] == 0) {
-	$sort_column = "r.tstartrec";
-} elseif($_GET["c"] == 1) {
-	$sort_column = "a.pname";
-} elseif($_GET["c"] == 2) {
-	$sort_column = "a.pid";
-} elseif($_GET["c"] == 3) {
-	$sort_column = "a.paccn";
-} elseif($_GET["c"] == 4) {
-	$sort_column = "a.pdob";
-} elseif($_GET["c"] == 5) {
-	$sort_column = "a.pmod";
-} elseif($_GET["c"] == 6) {
-	$sort_column = "a.sdatetime";
-} elseif($_GET["c"] == 7) {
-	$sort_column = "r.tendrec";
-} elseif($_GET["c"] == 8) {
-	$sort_column = "r.rec_images";
-} elseif($_GET["c"] == 9) {
-	$sort_column = "s.tstartsend";
-} else {
-	$sort_column = "r.tstartrec";
-}
-
-//echo "Time Index before select: " . xdebug_time_index() . "<br>";
-/*
-if($_SERVER['REQUEST_METHOD'] == 'POST')
-{
-	$query=Check_Input($sort_column, $sort_order, $tempvar, $tempvar2);
-} elseif(isset($_SESSION['cached_query'])) {
-	//$query=$_SESSION['cached_query'];
-} else {
-	$query="select a.puid, a.pname, a.pid, a.pdob, a.pmod, a.sdatetime, r.tstartrec, r.tendrec, r.rec_images, r.rerror, r.senderAET, ";
-	$query.="p.tstartproc, p.tendproc, p.perror, s.tdest, s.tstartsend, s.tendsend, s.timages, s.serror, t.AccessionNum, t.StudyModType, ";
-	$query.="t.StudyDate , t.sCaseID from patient as a left join receive as r on a.puid = r.puid left join process as p on a.puid = p.puid ";
-	$query.="left join send as s on a.puid = s.puid left join study as t on a.puid = t.puid order by " . $sort_column . " " . $sort_order;
-}
-*/
-if(!empty($_SESSION['cached_query'])) {
-	$query = $_SESSION['cached_query'];
-} else {
-	$query="SELECT a.puid, a.pname, a.pid, a.pdob, r.tstartrec, r.tendrec, r.rec_images, r.rerror, r.senderAET, ";
-	$query.="p.tstartproc, p.tendproc, p.perror, s.tdest, s.tstartsend, s.tendsend, s.timages, s.serror, t.AccessionNum, t.StudyModType, ";
-	$query.="t.StudyDate FROM receive AS r LEFT JOIN patient AS a ON a.puid = r.puid LEFT JOIN process AS p ON a.puid = p.puid ";
-	$query.="LEFT JOIN send AS s ON a.puid = s.puid LEFT JOIN study AS t ON a.puid = t.puid ";
-
-	if ($intFilter > 0) {
-		$query.=' where';
-	}
-	if(!empty($_SESSION["input_startdt"]) && !empty($_SESSION["input_enddt"])) {
-		$query.=' (r.tstartrec between "' . $_SESSION["input_startdt"] . '" and "' . $_SESSION["input_enddt"] . '")';
-	} elseif (!empty($_SESSION["input_startdt"])) {
-		$query.=' (r.tstartrec between "' . $_SESSION["input_startdt"] . '" and NOW())';
-	} elseif (!empty($_SESSION["input_enddt"])) {
-		$query.=' (r.tstartrec between NOW() and "' . $_SESSION["input_startdt"] . '")';
-	}
-	if(!empty($_SESSION["input_pname"])) {
-		$intPos = strpos($_SESSION["input_pname"], '%');
-		if($intPos === false) {
-			$query.=' a.pname = "' . $_SESSION["input_pname"] . '" ';
-		} else {
-			$query.=' a.pname like "' . $_SESSION["input_pname"] . '" ';
-		}
-	}
-	if(!empty($_SESSION["input_pid"])) {
-		$intPos = strpos($_SESSION["input_pid"], '%');
-		if($intPos === false) {
-			$query.=' a.pid = "' . $_SESSION["input_pid"] . '" ';
-		} else {
-			$query.=' a.pid like "' . $_SESSION["input_pid"] . '" ';
-		}
-	}
-	if(!empty($_SESSION["input_accn"])) {
-		$intPos = strpos($_SESSION["input_accn"], '%');
-		if($intPos === false) {
-			$query.=' t.AccessionNum = "' . $_SESSION["input_accn"] . '" ';
-		} else {
-			$query.=' t.AccessionNum like "' . $_SESSION["input_accn"] . '" ';
-		}
-	}
-	if(!empty($_SESSION["input_puid"])) {
-		$intPos = strpos($_SESSION["input_puid"], '%');
-		if($intPos === false) {
-			$query.=' a.puid = "' . $_SESSION["input_puid"] . '" ';
-		} else {
-			$query.=' a.puid like "' . $_SESSION["input_puid"] . '" ';
-		}
-	}
-	$query.="order by " . $sort_column . " " . $sort_order . " ";
-	$query.="limit " . ($tempvar * $tempvar2);
-	if($intFilter != 0) {
-		$_SESSION['cached_query'] = $query;
-	}
-}
-/*
-if(!empty($_POST["input_startdt"])) {
-	echo "<br>Start Receive date: " . $_POST["input_startdt"] . "<br>";
-}
-if(!empty($_POST["input_enddt"])) {
-	echo "<br>Start Receive date end range: " . $_POST["input_enddt"] . "<br>";
-}
-*/
-//echo "<br>query = " . $query . "<br>";
-//echo "query = " . $_SESSION["query"] . "</br>";
-$result = $conn->query($query);
-$lc1=0;
-if(!isset($_GET["p"]))
-	$_GET["p"] = 0;
-if(!isset($_get['o']))
-	$_GET['o']=0;
-if(!isset($_get['c']))
-	$_GET['c']=0;
-
-//We need to limit the amount of RAM used by this array.  
-//First let's set the first study we want to store to be from the page prior to the one we want on the screen ( in case of overlap)
-//The maximum should be taken care of by the limit on the query
-
-//echo "Time Index before sort: " . xdebug_time_index() . "<br>";
-
-while($row = mysqli_fetch_assoc($result)) {
-	//Per receiver security
-	$intPOS=strpos($row["puid"], "_");
-	$strRecName=substr($row["puid"], 0, ($intPOS));
-	$strRecName .= " ";
-    //Need to get the modality.
-	$query10="select Modality from series where puid = '" . $row["puid"] . "' group by Modality";
-	$result10 = $conn->query($query10);
-	unset($temppmod);
-	$temppmod="";
-	$intLC10=0;
-	while($row2 =  mysqli_fetch_assoc($result10)) {
-			$intLC10++;
-			if ($intLC10 > 1) {
-					$temppmod .= " " . $row2["Modality"];
-			} else {
-					$temppmod .= $row2["Modality"];
-			}
-	}
-	if(strpos($_SESSION['rec_sec'], $strRecName) !== FALSE) {
-		$studies[$lc1]["tstartrec"] = $row["tstartrec"];
-		$studies[$lc1]["pname"] = $row["pname"];
-		$studies[$lc1]["pid"] = $row["pid"];
-		$studies[$lc1]["paccn"] = $row["AccessionNum"];
-		$studies[$lc1]["pdob"] = $row["pdob"];
-		$studies[$lc1]["sdatetime"] = $row["StudyDate"];
-		$studies[$lc1]["tendrec"] = $row["tendrec"];
-		$studies[$lc1]["rec_images"] = $row["rec_images"];
-		$studies[$lc1]["tstartproc"] = $row["tstartproc"];
-		$studies[$lc1]["tendproc"] = $row["tendproc"];
-		$studies[$lc1]["tdest"] = $row["tdest"];
-		$studies[$lc1]["tstartsend"] = $row["tstartsend"];
-		$studies[$lc1]["tendsend"] = $row["tendsend"];
-		$studies[$lc1]["timages"] = $row["timages"];
-		$studies[$lc1]["puid"] = $row["puid"];
-		$studies[$lc1]["rerror"] = $row["rerror"];
-		$studies[$lc1]["perror"] = $row["perror"];
-		$studies[$lc1]["serror"] = $row["serror"];
-		$studies[$lc1]["senderAET"] = $row["senderAET"];
-		//$studies[$lc1]["pmod"] = $row["StudyModType"];
-		$studies[$lc1]["pmod"] = $temppmod;
-		//20250210 New section to combine accession lines
-		$ThisAccn = $row["AccessionNum"];
-
-		/*
-		if(is_null($row["StudyModType"])) {
-			$query4="select count(*) as total from study where puid = '" . $studies[$lc1]["puid"] . "';";
-			$result4=mysql_query($query4);
-			$qdata=mysql_fetch_assoc($result);
-			$is_empty_study = $qdata['total'];;
-			if($is_empty_study == 0) {
-				$query4="delete from patient where puid = '" . $studies[$lc1]["puid"] . "';";
-				$result4=mysql_query($query4);
-				$query4="delete from receive where puid = '" . $studies[$lc1]["puid"] . "';";
-				$result4=mysql_query($query4);
-				$query4="delete from process where puid = '" . $studies[$lc1]["puid"] . "';";
-				$result4=mysql_query($query4);
-				$query4="delete from send where puid = '" . $studies[$lc1]["puid"] . "';";
-				$result4=mysql_query($query4);
-				$query4="delete from series where puid = '" . $studies[$lc1]["puid"] . "';";
-				$result4=mysql_query($query4);
-				$query4="delete from image where puid = '" . $studies[$lc1]["puid"] . "';";
-				$result4=mysql_query($query4);
-				echo "Purghing puid " . $studies[$lc1]["puid"] . " from the database...<br>";
-			}
-			echo "Getting here for " . $studies[$lc1]["puid"] . "...<br>";
-			$query2="select Modality from series where puid ='" . $studies[$lc1]["puid"] . "';";
-			$result2 = mysql_query($query2);
-			$lc2=0;
-			while($row2 = mysql_fetch_assoc($result2)) {
-				if($lc2 > 0) {
-					if(strstr($studies[$lc1]["pmod"], $row2["Modality"]) === FALSE) {
-						$studies[$lc1]["pmod"] .= "/" . $row2["Modality"];
-					}
-				} else {
-					$studies[$lc1]["pmod"] = $row2["Modality"];
-				}
-				$lc2++;
-			}
-			$query3="update study set StudyModType ='" . $studies[$lc1]["pmod"] . "' where puid = '" . $studies[$lc1]["puid"] . "';";
-			$result3 = mysql_query($query3);
-		}
-		*/
-		$lc1++;
-	}
-	//$_SESSION["studies"] = $studies;
-}
-
-$count_rows=$lc1-1;
-//echo "Sorted " . $count_rows . " rows of data.<br>";
-
-if ($_GET["c"] >= 1 && $_GET["c"] <= 8)
-{
-	$sort_column = $_GET["c"];
-} else {
-	$sort_column = 0;
-}
-
-if ($_GET["o"] == "1")
-{
-	$sort_order = 1;
-} else {
-	$sort_order = 0;
-}
-
-/*
-if (isset($_GET["c"]))
-{
-	$studies=Sort_Data($studies, $sort_column, $sort_order);
-} else {
-	$studies=Sort_Data($studies, 0, 1);
-	$_GET["c"]=0;
-	$_GET["o"]=1;
-}
-*/
-
-//echo "Time Index before select from page_columns: " . xdebug_time_index() . "<br>";
-
-$lc21=0;
-$query="select * from page_columns;";
-$result = $conn->query($query);
-while($row = mysqli_fetch_assoc($result)) {
-    $ucolumns[$lc21]["id"] = $row["id"];
-    $ucolumns[$lc21]["name"] = $row["name"];
-    $ucolumns[$lc21]["dorder"] = $row["dorder"];
-    $ucolumns[$lc21]["order"] = $row["dorder"];
-    $ucolumns[$lc21]["visible"] = 0;
-
-    $lc21++;
-}
-
-$query="select * from user_columns where user_id = '" . $_SESSION['loginid'] . "';";
-$result = $conn->query($query);
-$num_rows = $result->num_rows;
-while($row = mysqli_fetch_assoc($result)) {
-    $lc22=0;
-    while($lc22 < count($ucolumns)) {
-        $ucolumns[$lc22]["visible"] = $row["Column" . $ucolumns[$lc22]["id"] . "_Visible"];
-        $ucolumns[$lc22]["order"] = $row["Column" . $ucolumns[$lc22]["id"] . "_Order"];
-        $lc22++;
-    }
-}
+echo '<button type="submit" name="refresh">Refresh ' . (int)$_SESSION['refresh'] . 's</button>';
 
 echo '<table border="1">';
 echo '<tr>';
-$lc23=0;
-while ($lc23 <= count($ucolumns)) {
-	$lc24=0;
-	while ($lc24 < count($ucolumns)) {
-		if ($lc23 == $ucolumns[$lc24]["order"]) {
-			Show_Headers($ucolumns[$lc24]["id"], $ucolumns, $sort_column, $intSortOrder);
-		}
-		$lc24++;
-	}
-	$lc23++;
+foreach($arrShown as $intID => $intOrder) {
+	Show_Header($intID, $intSortColumn, $intSortAsc, $intPage);
 }
-echo '</th>';
-
-
-if(!isset($_SESSION['page_size']) || !ctype_digit($_SESSION['page_size']))
-{
-	$_SESSION['page_size']=0;
-}
-
-$lc1=0;
-$lc1=(($_GET["p"]) * $_SESSION['page_size']);
-$pend=(($_GET["p"]+1) * $_SESSION['page_size']);
-if($pend == 0 || $pend > count($studies))
-{
-	$pend = count($studies);
-}
-
-while($lc1 < $pend) {
-	$temperror=0;
-	$temperror=$studies[$lc1]["rerror"] + $studies[$lc1]["perror"] + $studies[$lc1]["serror"];
+echo '</tr>';
+foreach($studies as $arrStudy) {
 	echo '<tr>';
-	$lc23=0;
-	while ($lc23 <= count($ucolumns)) {
-		$lc24=0;
-		while ($lc24 < count($ucolumns)) {
-			if ($lc23 == $ucolumns[$lc24]["order"]) {
-				Show_Rows($ucolumns[$lc24]["id"], $lc1, $studies, $ucolumns);
-			}
-			$lc24++;
-		}
-		$lc23++;
+	foreach($arrShown as $intID => $intOrder) {
+		Show_Cell($intID, $arrStudy);
 	}
 	echo '</tr>';
-
-	$lc1++;
 }
-echo '</table><br>';
+echo '</table>';
+echo '<div>' . $intTotal . ' row' . ($intTotal == 1 ? '' : 's') . '</div><br>';
 echo '<button type="submit" name="reset">Clear</button>';
 echo '<button type="submit" name="submit">Query</button>';
 echo '<br><br>';
-$start_page=$_GET["p"]-3;
-$end_page=$_GET["p"]+3;
-if($count_rows > $_SESSION['page_size'] && $_SESSION['page_size'] != 0) {
-	$count_pages = floor($count_rows/$_SESSION['page_size']);
-	$lc1=0;
-	echo '<a href="/primal/index.php?c=' . $_GET["c"] . '&o=' . $_GET["o"] . '&p=' . $lc1 . '">First</a> ';
-	if ($_GET["p"] > 0) {
-		echo '<a href="/primal/index.php?c=' . $_GET["c"] . '&o=' . $_GET["o"] . '&p=' . ($_GET["p"]-1) . '"> << </a> ';
+if($intPages > 1) {
+	$fLink = function($intTo, $strText) use ($intSortColumn, $intSortAsc) {
+		return '<a href="index.php?' . fH(http_build_query(array('c' => $intSortColumn, 'o' => $intSortAsc, 'p' => $intTo))) . '">' . $strText . '</a> ';
+	};
+	echo $fLink(0, 'First');
+	if($intPage > 0) {
+		echo $fLink($intPage - 1, '&lt;&lt;');
 	}
-	while($lc1 <= $count_pages)	{
-		if($lc1 >= $start_page && $lc1 <= $end_page) {
-			if($lc1 == $_GET["p"]) {
-				echo " <b>" . ($lc1+1) . "</b> " ;
-			} else {
-				echo '<a href="/primal/index.php?c=' . $_GET["c"] . '&o=' . $_GET["o"] . '&p=' . $lc1 . '">' . ($lc1+1) . '</a> ';
-			}
-		}
-		$lc1++;
+	for($lc1 = max(0, $intPage - 3); $lc1 <= min($intPages - 1, $intPage + 3); $lc1++) {
+		echo ($lc1 == $intPage) ? ' <b>' . ($lc1 + 1) . '</b> ' : $fLink($lc1, (string)($lc1 + 1));
 	}
-	if ($_GET["p"] < $count_pages) {
-		echo '<a href="/primal/index.php?c=' . $_GET["c"] . '&o=' . $_GET["o"] . '&p=' . ($_GET["p"]+1) . '"> >> </a> ';
+	if($intPage < $intPages - 1) {
+		echo $fLink($intPage + 1, '&gt;&gt;');
 	}
-	echo '<a href="/primal/index.php?c=' . $_GET["c"] . '&o=' . $_GET["o"] . '&p=' . ($total_pages) . '">Last</a> ';
+	echo $fLink($intPages - 1, 'Last');
 }
-if(isset($err_msg))
-	echo '<div style="color:#FF0000;"><blink>' . $err_msg . "</blink></div><br>";
-echo '   </form>';
+if(isset($err_msg)) {
+	echo '<div style="color:#FF0000;">' . fH($err_msg) . '</div><br>';
+}
+echo '</form>';
 Display_Footer();
 echo '</BODY>';
 echo '</HTML>';
-unset($studies);
 
-function Show_Headers($Column_Number, $ucolumns, $sort_column, $intSortOrder) {
-switch ($Column_Number) {
-case 1:
-	if($ucolumns[0]["visible"] == 0) {
-		if ($sort_column == 0 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=0&o=1&p=' . $_GET["p"] . '">Start Receive</a><br/>';
-			if(isset($_SESSION['input_startdt'])) {
-				echo '<input type="date" name="input_startdt" value="' . $_SESSION['input_startdt'] . '"/></br>';
-			} else {
-				echo '<input type="date" name="input_startdt" /></br>';
-			}
-			if(isset($_SESSION['input_enddt'])) {
-				echo '<input type="date" name="input_enddt" value="' . $_SESSION['input_enddt'] . '"/></br>';
-			} else {
-				echo '<input type="date" name="input_enddt" /></br>';
-			}
-		} else {
-			echo '<th><a href="/primal/index.php?c=0&o=0&p=' . $_GET["p"] . '">Start Receive</a><br/>';
-			if(isset($_SESSION['input_startdt'])) {
-				echo '<input type="date" name="input_startdt" value="' . $_SESSION['input_startdt'] . '"/></br>';
-			} else {
-				echo '<input type="date" name="input_startdt" /></br>';
-			}
-			if(isset($_SESSION['input_enddt'])) {
-				echo '<input type="date" name="input_enddt" value="' . $_SESSION['input_enddt'] . '"/></br>';
-			} else {
-				echo '<input type="date" name="input_enddt" /></br>';
-			}
+//A column heading: a link that sorts by it (ascending first, then descending), and its filter if it has one.
+function Show_Header($intID, $intSortColumn, $intSortAsc, $intPage) {
+	//Column id => array(heading, sort number or -1, filter field or '', filter type)
+	$arrHeaders = array(
+		1 => array('Start Receive', 0, 'dates', ''),
+		2 => array('Patient Name', 1, 'input_pname', 'text'),
+		3 => array('Patient ID', 2, 'input_pid', 'text'),
+		4 => array('Accession #', 3, 'input_accn', 'text'),
+		5 => array('DOB', 4, '', ''),
+		6 => array('MOD', 5, '', ''),
+		7 => array('Study Date', 6, '', ''),
+		8 => array('End Receive', 7, '', ''),
+		9 => array('#<br>images<br>rec', 8, '', ''),
+		10 => array('Start Process Date', -1, '', ''),
+		11 => array('End Process Date', -1, '', ''),
+		12 => array('Destination', -1, '', ''),
+		13 => array('Start Send Date', 9, '', ''),
+		14 => array('End Send Date', -1, '', ''),
+		15 => array('#<br>images<br>sent', -1, '', ''),
+		16 => array('PRIMAL ID', -1, 'input_puid', 'text'),
+		17 => array('Sender<br>AET', 10, '', ''));
+	if(!isset($arrHeaders[$intID])) {
+		return;
+	}
+	list($strTitle, $intSort, $strFilter, $strType) = $arrHeaders[$intID];
+	echo '<th>';
+	if($intSort >= 0) {
+		$intNext = ($intSort == $intSortColumn && $intSortAsc == 1) ? 0 : 1;
+		echo '<a href="index.php?' . fH(http_build_query(array('c' => $intSort, 'o' => $intNext, 'p' => $intPage))) . '">' . $strTitle . '</a>';
+	} else {
+		echo $strTitle;
+	}
+	if($strFilter == 'dates') {
+		foreach(array('input_startdt', 'input_enddt') as $strKey) {
+			echo '<br><input type="date" name="' . $strKey . '" value="' . fH(isset($_SESSION[$strKey]) ? $_SESSION[$strKey] : '') . '"/>';
 		}
+	} elseif($strFilter != '') {
+		echo '<br><input type="' . $strType . '" name="' . $strFilter . '" value="' . fH(isset($_SESSION[$strFilter]) ? $_SESSION[$strFilter] : '') . '"/>';
 	}
-break;
-case 2:
-	if($ucolumns[1]["visible"] == 0) {
-		if ($sort_column == 1 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=1&o=1&p=' . $_GET["p"] . '">Patient Name</a><br/>';
-			if(isset($_SESSION['input_pname']))	{
-				echo '<input type="text" name="input_pname" value="' . $_SESSION['input_pname'] . '"/></th>';
-			} else {
-				echo '<input type="text" name="input_pname" /></th>';
-			}
-		} else {
-			echo '<th><a href="/primal/index.php?c=1&o=0&p=' . $_GET["p"] . '">Patient Name</a><br/>';
-			if(isset($_SESSION['input_pname']))	{
-				echo '<input type="text" name="input_pname" value="' . $_SESSION['input_pname'] . '"/></th>';
-			} else {
-				echo '<input type="text" name="input_pname" /></th>';
-			}
-		}
-	}
-break;
-case 3:
-	if($ucolumns[2]["visible"] == 0) {
-		if ($sort_column == 2 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=2&o=1&p=' . $_GET["p"] . '">Patient ID</a></br>';
-			if(isset($_SESSION['input_pid'])) {
-				echo '<input type="text" name="input_pid" />' . $_SESSION["input_pid"] . '</th>';
-			} else {
-				echo '<input type="text" name="input_pid" /></th>';
-			}
-		} else {
-			echo '<th><a href="/primal/index.php?c=2&o=0&p=' . $_GET["p"] . '">Patient ID</a></br>';
-			if(isset($_SESSION['input_pid'])) {
-				echo '<input type="text" name="input_pid" />' . $_SESSION["input_pid"] . '</th>';
-			} else {
-				echo '<input type="text" name="input_pid" /></th>';
-			}
-		}
-	}
-break;
-case 4:
-	if($ucolumns[3]["visible"] == 0) {
-		if ($sort_column == 3 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=3&o=1&p=' . $_GET["p"] . '">Accession #</a></br>';
-			if(isset($_SESSION['input_accn'])) {
-				echo '<input type="text" name="input_accn" value="' . $_SESSION['input_accn'] . '"/></th>';
-			} else {
-				echo '<input type="text" name="input_accn" /></th>';
-			}
-		} else {
-			echo '<th><a href="/primal/index.php?c=3&o=0&p=' . $_GET["p"] . '">Accession #</a></br>';
-			if(isset($_SESSION['input_accn'])) {
-				echo '<input type="text" name="input_accn" value="' . $_SESSION['input_accn'] . '"/></th>';
-			} else {
-				echo '<input type="text" name="input_accn" /></th>';
-			}
-		}
-	}
-break;
-case 5:
-	if($ucolumns[4]["visible"] == 0) {
-		if ($sort_column == 4 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=4&o=1&p=' . $_GET["p"] . '">DOB</a></th>';
-		} else {
-			echo '<th><a href="/primal/index.php?c=4&o=0&p=' . $_GET["p"] . '">DOB</a></th>';
-		}
-	}
-break;
-case 6:
-	if($ucolumns[5]["visible"] == 0) {
-		if ($sort_column == 5 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=5&o=1&p=' . $_GET["p"] . '">MOD</a></th>';
-		} else {
-			echo '<th><a href="/primal/index.php?c=5&o=0&p=' . $_GET["p"] . '">MOD</a></th>';
-		}
-	}
-break;
-case 7:
-	if($ucolumns[6]["visible"] == 0) {
-		if ($sort_column == 6 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=6&o=1&p=' . $_GET["p"] . '">Study Date</a></th>';
-		} else {
-			echo '<th><a href="/primal/index.php?c=6&o=0&p=' . $_GET["p"] . '">Study Date</a></th>';
-		}
-	}
-break;
-case 8:
-	if($ucolumns[7]["visible"] == 0) {
-		if ($sort_column == 7 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=7&o=1&p=' . $_GET["p"] . '">End Receive</a></th>';
-		} else {
-			echo '<th><a href="/primal/index.php?c=7&o=0&p=' . $_GET["p"] . '">End Receive</a></th>';
-		}
-	}
-break;
-case 9:
-	if($ucolumns[8]["visible"] == 0) {
-		if ($sort_column == 8 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=8&o=1&p=' . $_GET["p"] . '">#<br>images<br>rec</a></th>';
-		} else {
-			echo '<th><a href="/primal/index.php?c=8&o=0&p=' . $_GET["p"] . '">#<br>images<br>rec</a></th>';
-		}
-	}
-break;
-case 10:
-	if($ucolumns[9]["visible"] == 0) {
-		echo '<th>Start Process Date</th>';
-	}
-break;
-case 11:
-	if($ucolumns[10]["visible"] == 0) {
-		echo '<th>End Process Date</th>';
-	}
-break;
-case 12:
-	if($ucolumns[11]["visible"] == 0) {
-		echo '<th>Destination</th>';
-	}
-break;
-case 13:
-	if($ucolumns[12]["visible"] == 0) {
-		if ($sort_column == 9 && $intSortOrder == 0) {
-			echo '<th><a href="/primal/index.php?c=9&o=1&p=' . $_GET["p"] . '">Start Send Date</a></th>';
-		} else {
-			echo '<th><a href="/primal/index.php?c=9&o=0&p=' . $_GET["p"] . '">Start Send Date</a></th>';
-		}
-	}
-break;
-case 14:
-	if($ucolumns[13]["visible"] == 0) {
-		echo '<th>End Send Date</th>';
-	}
-break;
-case 15:
-	if($ucolumns[14]["visible"] == 0) {
-		echo '<th>#<br>images<br>sent</th>';
-	}
-break;
-case 16:
-	if($ucolumns[15]["visible"] == 0) {
-		echo '<th>PRIMAL ID</BR>';
-		if(isset($_SESSION['input_puid'])) {
-			echo '<input type="text" name="input_puid" value="' . $_SESSION['input_puid'] . '"/></th>';
-		} else {
-			echo '<input type="text" name="input_puid" /></th>';
-		}
-	}
-break;
-case 17:
-	if($ucolumns[16]["visible"] == 0) {
-		if ($sort_column == 10 && $intSortOrder == 0) {
-			$bolSortOrder=1;
-		} else {
-			$bolSortOrder=0;
-		}
-		echo '<th><a href="/primal/index.php?c=10&o=' . $bolSortOrder . '&p=' . $_GET["p"] . '">Sender<br>AET</a></th>';
-	}
-}
+	echo '</th>';
 }
 
-function Show_Rows($Column_Number, $lc1, $studies, $ucolumns) {
-$temperror=$studies[$lc1]["serror"]+$studies[$lc1]["rerror"];
-switch ($Column_Number) {
-case 1:
-	if($ucolumns[0]["visible"] == 0) {
-		if($studies[$lc1]["rerror"] != 0) {
-			echo '<td bgcolor="#FF0000"><font color="#FFFFFF">' . $studies[$lc1]["tstartrec"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["tstartrec"] . '</td>';
-		}
+//A cell: red when the step it belongs to (receive, process or send) failed.
+function Show_Cell($intID, $arrStudy) {
+	//Column id => array(field, error field)
+	$arrCells = array(1 => array('tstartrec', 'rerror'), 2 => array('pname', ''), 3 => array('pid', ''), 4 => array('paccn', ''),
+		5 => array('pdob', ''), 6 => array('pmod', ''), 7 => array('sdatetime', ''), 8 => array('tendrec', 'rerror'),
+		9 => array('rec_images', 'rerror'), 10 => array('tstartproc', 'perror'), 11 => array('tendproc', 'perror'),
+		12 => array('tdest', 'serror'), 13 => array('tstartsend', 'serror'), 14 => array('tendsend', 'serror'),
+		15 => array('timages', 'serror'), 16 => array('puid', ''), 17 => array('senderAET', 'rerror'));
+	if(!isset($arrCells[$intID])) {
+		return;
 	}
-break;
-case 2:
-	if($ucolumns[1]["visible"] == 0) {
-		echo '<td><a href="/primal/resend.php?p=' . $studies[$lc1]["puid"] . '"> ' . $studies[$lc1]["pname"] . '</a></td>';
+	list($strField, $strError) = $arrCells[$intID];
+	$strValue = fH(isset($arrStudy[$strField]) ? $arrStudy[$strField] : '');
+	if($intID == 2) {
+		//The patient name opens the study (resend.php).
+		$strText = ($strValue === '') ? '(no name)' : $strValue;
+		$strValue = '<a href="resend.php?' . fH(http_build_query(array('p' => $arrStudy['puid']))) . '">' . $strText . '</a>';
 	}
-break;
-case 3:
-	if($ucolumns[2]["visible"] == 0) {
-		echo '<td>' . $studies[$lc1]["pid"] . '</td>';
-	}
-break;
-case 4:
-	if($ucolumns[3]["visible"] == 0) {
-		echo '<td>' . $studies[$lc1]["paccn"] . '</td>';
-	}
-break;
-case 5:
-	if($ucolumns[4]["visible"] == 0) {
-		echo '<td>' . $studies[$lc1]["pdob"] . '</td>';
-	}
-break;
-case 6:
-	if($ucolumns[5]["visible"] == 0) {
-		echo '<td>' . $studies[$lc1]["pmod"] . '</td>';
-	}
-break;
-case 7:
-	if($ucolumns[6]["visible"] == 0) {
-		echo '<td>' . $studies[$lc1]["sdatetime"] . '</td>';
-	}
-break;
-case 8:
-	if($ucolumns[7]["visible"] == 0) {
-		if($studies[$lc1]["rerror"] != 0) {
-			echo '<td bgcolor="#FF0000">' . $studies[$lc1]["tendrec"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["tendrec"] . '</td>';
-		}
-	}
-break;
-case 9:
-	if($ucolumns[8]["visible"] == 0) {
-		if($studies[$lc1]["rerror"] != 0) {
-			echo '<td bgcolor="#FF0000">' . $studies[$lc1]["rec_images"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["rec_images"] . '</td>';
-		}
-	}
-break;
-case 10:
-	if($ucolumns[9]["visible"] == 0) {
-		if($studies[$lc1]["perror"] != 0) {
-			echo '<td bgcolor="#FF0000"><font color="#FFFFFF">' . $studies[$lc1]["tstartproc"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["tstartproc"] . '</td>';
-		}
-	}
-break;
-case 11:
-	if($ucolumns[10]["visible"] == 0) {
-		if($studies[$lc1]["perror"] != 0) {
-			echo '<td bgcolor="#FF0000"><font color="#FFFFFF">' . $studies[$lc1]["tendproc"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["tendproc"] . '</td>';
-		}
-	}
-break;
-case 12:
-	if($ucolumns[11]["visible"] == 0) {
-		if($studies[$lc1]["serror"] != 0) {
-			echo '<td bgcolor="#FF0000"><font color="#FFFFFF">' . $studies[$lc1]["tdest"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["tdest"] . '</td>';
-		}
-	}
-break;
-case 13:
-	if($ucolumns[12]["visible"] == 0) {
-		if($studies[$lc1]["serror"] != 0) {
-			echo '<td bgcolor="#FF0000"><font color="#FFFFFF">' . $studies[$lc1]["tstartsend"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["tstartsend"] . '</td>';
-		}
-	}
-break;
-case 14:
-	if($ucolumns[13]["visible"] == 0) {
-		if($studies[$lc1]["serror"] != 0) {
-			echo '<td bgcolor="#FF0000"><font color="#FFFFFF">' . $studies[$lc1]["tendsend"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["tendsend"] . '</td>';
-		}
-	}
-break;
-case 15:
-	if($ucolumns[14]["visible"] == 0) {
-		if($studies[$lc1]["serror"] != 0) {
-			echo '<td bgcolor="#FF0000"><font color="#FFFFFF">' . $studies[$lc1]["timages"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["timages"] . '</td>';
-		}
-	}
-break;
-case 16:
-	if($ucolumns[15]["visible"] == 0) {
-		echo '<td>' . $studies[$lc1]["puid"] . '</td>';
-	}
-break;
-case 17:
-	if($ucolumns[16]["visible"] == 0) {
-		if($studies[$lc1]["rerror"] != 0) {
-			echo '<td bgcolor="#FF0000"><font color="#FFFFFF">' . $studies[$lc1]["senderAET"] . '</td>';
-		} else {
-			echo '<td>' . $studies[$lc1]["senderAET"] . '</td>';
-		}
+	if($strError != '' && !empty($arrStudy[$strError])) {
+		echo '<td bgcolor="#FF0000"><font color="#FFFFFF">' . $strValue . '</font></td>';
+	} else {
+		echo '<td>' . $strValue . '</td>';
 	}
 }
-}
-
 ?>

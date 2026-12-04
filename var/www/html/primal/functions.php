@@ -1,6 +1,6 @@
 <?php
 	// License GPLv3
-	//Version 1.00.14
+	//Version 1.00.15
 	//2026-12-04
 
 //Where PRIMAL is installed (prim_server, the DCMTK programs, script rules) and where it keeps study data
@@ -92,25 +92,13 @@ function Display_Footer() {
 		}
 	}
 	echo "<br>";
-	if (! isset($SESSION['versionnum'])) {
-		$fpVersionFile = fopen('/etc/primal/primal.version', 'r');
-		$strLine = fgets($fpVersionFile, 4096);
-		$pos = strpos($strLine, "version");
-		if($pos !== false) {
-			$SESSION['versionnum'] = substr($strLine, $pos + 1);
-		}
-		$pos = strpos($strLine, "date");
-		if($pos !== false) {
-			$SESSION['versiondate'] = substr($strLine, $pos + 1);
-		}
-		fclose($fpVersionFile);
-		if (! isset($SESSION['versionnum'])) {
-			$SESSION['versionnum'] = file_get_contents('/etc/primal/primal.version');
-			$SESSION['versionndate'] = "2022-01-01";
-		}
+	//primal.version: the version on the first line, and optionally a date on the second.
+	$arrVersion = @file('/etc/primal/primal.version', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+	$strVersion = ($arrVersion !== false && isset($arrVersion[0])) ? trim($arrVersion[0]) : 'unknown';
+	echo "Version: " . htmlspecialchars($strVersion) . "<br>";
+	if($arrVersion !== false && isset($arrVersion[1]) && trim($arrVersion[1]) !== '') {
+		echo "Date: " . htmlspecialchars(trim($arrVersion[1])) . "<br>";
 	}
-	echo "Version: " . $SESSION['versionnum'] . "<br>";
-	echo "Date: " . $SESSION['versiondate'] . "<br>";
 }
 
 function Error_Message($ERR_NUM) {
@@ -134,20 +122,11 @@ function run_query($query) {
     return $result;
 }
 
+//Logins and user changes go to PHP's error log (php-fpm: /var/log/php-fpm/www-error.log), which the web
+//server can always write.  The old logs/ folder under the web root was never created by the install.
 function write_to_log($message1) {
-    //Need to write the log file here.
-    $the_date = date("Ymd");
-    $to_write = "Date/Time: " . date("Ymd:His") . " Username: <b>" . $_SESSION['login_username'] . "</b> " . $temp_stuff . " " . $message1 . "<br /><br />";
-    $filename = "logs/" . $the_date . ".logs";
-    if (!$handle = fopen($filename, 'a')) {
-        echo "Cannot open file ($filename)";
-    } else {
-        if (fwrite($handle, $to_write) === FALSE)
-        {
-            echo "Cannot write to file ($filename)";
-            fclose($handle);
-        }
-    }
+    $strUser = isset($_SESSION['login_username']) ? $_SESSION['login_username'] : '-';
+    error_log("PRIMAL web: user " . str_replace(array("\r", "\n"), ' ', $strUser) . ": " . str_replace(array("\r", "\n"), ' ', $message1));
 }
 
 function Sort_Data($studies, $sort_column, $sort_order) {

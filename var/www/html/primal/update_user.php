@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
+	//Version 1.01.01
 	//2026-12-04
 	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
 	//and study-list columns.
@@ -68,26 +68,26 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		unset($_POST["add_user_name"]);
 	}
 	if (!ctype_alnum($_POST['add_loginid'])) {
-		$_SESSION['add_error'] .= "Error:  Login ID must contain only alpha/numeric characters.  Please try again...<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Login ID must contain only alpha/numeric characters.  Please try again...<br>";
 	} elseif(strlen($_POST['add_loginid']) > 63) {
-		$_SESSION['add_error'] .= "Error:  Login Id can not be longer than 63 characters.  Please try again...<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Login Id can not be longer than 63 characters.  Please try again...<br>";
 	}
 	if ($_POST['add_login_sec_level'] < 1 || $_POST['add_login_sec_level'] > 254 || !is_numeric($_POST['add_login_sec_level'])) {
 		if($_POST['add_login_sec_level'] > 254 && $_POST['add_loginid'] != 'primal')
-			$_SESSION['add_error'] .= "Error:  Secuirty Level must be a number from 1 - 254.  Please try again...<br>";
+			$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Secuirty Level must be a number from 1 - 254.  Please try again...<br>";
 	} elseif ($_POST['add_login_sec_level'] > $_SESSION['login_sec_level']) {
-		$_SESSION['add_error'] .= "Error:  Cannot grant a user more permissions than yourself.  Please try again...<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Cannot grant a user more permissions than yourself.  Please try again...<br>";
 	}
 	$aValid = array('-', '_', ' ', '.'); 
 	if (!isset($_POST["add_user_name"]) || !ctype_alnum(str_replace($aValid, 'A', $_POST['add_user_name']))) {
-		$_SESSION['add_error'] .= "Error:  User Name can not be blank and must contain only alpha/number charctersi (including -, _, ., and space.   Please try again...<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  User Name can not be blank and must contain only alpha/number charctersi (including -, _, ., and space.   Please try again...<br>";
 	} elseif (strlen($_POST["add_user_name"]) > 127) {
-		$_SESSION['add_error'] .= "Error:  User name can not be longer than 127 characters.  Please try again...<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  User name can not be longer than 127 characters.  Please try again...<br>";
 	}
 	if(!isset($_POST['add_page_size']))	{
 		$_POST['add_page_size'] = 0;
 	} elseif(!ctype_digit($_POST['add_page_size']) || $_POST['add_page_size'] < 0 || $_POST['add_page_size'] > 1000) {
-		$_SESSION['add_error'] .= "Error:  Page_Size must be a number from 0 to 1000<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Page_Size must be a number from 0 to 1000<br>";
 	}
     if($has_migration > 0) {
         if(isset($_POST['access_migration'])) {
@@ -122,10 +122,10 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
         }
 	}
 	if(!isset($_POST["add_active"]) || !in_array((string)$_POST["add_active"], ["-1", "0", "1"], true)) {
-		$_SESSION['add_error'] .= "Error:  Active must be -1, 0 or 1.<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Active must be -1, 0 or 1.<br>";
 	}
 	if(!isset($_SESSION['orig_loginid'])) {
-		$_SESSION['add_error'] .= "Error:  Open the user from the Setup page first.<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Open the user from the Setup page first.<br>";
 	}
 	if(!isset($_SESSION['add_error'])) {
 		if(isset($_POST["update"])) {
@@ -158,9 +158,9 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	$result = $conn->query($query);
 	$num_rows = $result->num_rows;
 	if($num_rows > 1) {
-		$_SESSION['add_error'] .= "Error:  Multiple results found for selected user.  Please contact your administrator...<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Multiple results found for selected user.  Please contact your administrator...<br>";
 	} elseif($num_rows < 1) {
-		$_SESSION['add_error'] .= "Error:  Username not found.  Please try again.  If this error persists, please contact your administrator.<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Username not found.  Please try again.  If this error persists, please contact your administrator.<br>";
 	}
 	if(!isset($_SESSION['add_error'])) {
 		$row = mysqli_fetch_assoc($result);
@@ -184,7 +184,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		unset($_POST["add_password2"]);
 	} 
 	if($_POST['add_login_sec_level'] > $_SESSION['login_sec_level']) {
-		$_SESSION['add_error'] .= "Error:  Cannot modify a user with more permissions than yourself.  Please try again...<br>";
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Cannot modify a user with more permissions than yourself.  Please try again...<br>";
 	}
 	if (isset($_GET["c"])) {
 		if (isset($_GET["h"])) {
