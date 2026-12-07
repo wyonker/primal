@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 1.00.01
-#2026-12-03
+#Version 1.00.02
+#2026-12-07
 # Author:  Will Yonker
 # License GPLv3
 #
@@ -9,10 +9,18 @@
 #   packaging/rpm/build_rpms.bash [target ...]   build in clean mock build roots, one per target
 #                                                (default: almalinux-9-x86_64 almalinux-10-x86_64)
 #   packaging/rpm/build_rpms.bash --local        build on this machine with rpmbuild; installs the
-#                                                built primal-dcmtk-devel with sudo (needed to build
-#                                                prim_server) and needs the BuildRequires installed
+#                                                built primal-dcmtk and -devel (needed to build
+#                                                prim_server; with sudo unless run as root) and needs
+#                                                the BuildRequires installed.  install.bash uses this.
+#   --dcmtk <file>                               the DCMTK source (dcmtk-<version>.tar.gz) to build
+#                                                from; otherwise dcmtk-<version>.tar.gz in the top
+#                                                folder or packaging/rpm/out, else it is downloaded
+#   --reuse-dcmtk                                with --local: use the primal-dcmtk packages the last
+#                                                --local build left in out/local instead of compiling
+#                                                DCMTK again (only prim_server is built)
 #
-# mock: dnf install mock (EPEL) and add yourself to the mock group.  Results go to packaging/rpm/out/<target>/.
+# mock: dnf install mock (EPEL) and add yourself to the mock group.  Results go to packaging/rpm/out/<target>/
+# (out/local/ with --local).
 # The primal version is etc/primal/primal.version; DCMTK's version and SHA-256 are install.bash's.
 
 set -eu
@@ -33,32 +41,67 @@ fDie() { echo "ERROR:  $1" >&2; exit 1; }
 grep -q "^%global dcmtk_version $DCMTK_VERSION\$" "$HERE/primal.spec" || fDie "primal.spec's dcmtk_version is not $DCMTK_VERSION."
 
 LOCAL=0
+REUSE=0
 TARGETS=""
-for ARG in "$@"
+DCMTK_GIVEN=""
+while [ $# -gt 0 ]
 do
-	case "$ARG" in
+	case "$1" in
 		--local) LOCAL=1 ;;
-		-*) fDie "Unknown option $ARG" ;;
-		*) TARGETS="$TARGETS $ARG" ;;
+		--dcmtk)
+			[ $# -ge 2 ] || fDie "--dcmtk needs the path to dcmtk-${DCMTK_VERSION}.tar.gz."
+			DCMTK_GIVEN="$2"; shift ;;
+		--reuse-dcmtk) REUSE=1 ;;
+		-*) fDie "Unknown option $1" ;;
+		*) TARGETS="$TARGETS $1" ;;
 	esac
+	shift
 done
 TARGETS=${TARGETS:-"almalinux-9-x86_64 almalinux-10-x86_64"}
+[ $REUSE -eq 0 ] || [ $LOCAL -eq 1 ] || fDie "--reuse-dcmtk works only with --local."
+
+#--reuse-dcmtk: keep the primal-dcmtk packages an earlier --local build left in out/local (same DCMTK
+#version, built for this release) instead of compiling DCMTK again; only prim_server is built.
+REUSE_DIR="$OUT/dcmtk-reuse"
+if [ $REUSE -eq 1 ]
+then
+	DIST=$(rpm --eval '%{?dist}')
+	REUSE_RPM=$(ls "$OUT"/local/primal-dcmtk-${DCMTK_VERSION}-*${DIST}.x86_64.rpm 2>/dev/null | head -1)
+	REUSE_DEVEL=$(ls "$OUT"/local/primal-dcmtk-devel-${DCMTK_VERSION}-*${DIST}.x86_64.rpm 2>/dev/null | head -1)
+	[ -n "$REUSE_RPM" ] && [ -n "$REUSE_DEVEL" ] || fDie "--reuse-dcmtk: no primal-dcmtk ${DCMTK_VERSION} and -devel for this release (${DIST#.}) in $OUT/local."
+	rm -rf "$REUSE_DIR"; mkdir -p "$REUSE_DIR"
+	cp "$REUSE_RPM" "$REUSE_DEVEL" "$REUSE_DIR/"
+	cp "$OUT"/local/primal-dcmtk-${DCMTK_VERSION}-*.src.rpm "$REUSE_DIR/" 2>/dev/null || true
+	echo "== Reusing $(basename "$REUSE_RPM") and $(basename "$REUSE_DEVEL")"
+fi
 
 rm -rf "$TOP"
 mkdir -p "$TOP"/{SOURCES,SPECS,SRPMS,RPMS,BUILD,BUILDROOT}
 
 echo "== Sources"
 DCMTK_TGZ="$OUT/dcmtk-${DCMTK_VERSION}.tar.gz"
-if [ ! -e "$DCMTK_TGZ" ] && [ -e "$REPO/dcmtk-${DCMTK_VERSION}.tar.gz" ]
+if [ $REUSE -eq 1 ]
+then
+	: #DCMTK is not compiled, so its source isn't needed.
+elif [ -n "$DCMTK_GIVEN" ]
+then
+	#The given file is checked before it is used, and never deleted.
+	[ -f "$DCMTK_GIVEN" ] || fDie "$DCMTK_GIVEN is not a file."
+	echo "${DCMTK_SHA256}  $DCMTK_GIVEN" | sha256sum -c --status || fDie "$DCMTK_GIVEN is not DCMTK ${DCMTK_VERSION} (its SHA-256 does not match)."
+	[ "$(readlink -f "$DCMTK_GIVEN")" == "$(readlink -f "$DCMTK_TGZ" 2>/dev/null)" ] || cp "$DCMTK_GIVEN" "$DCMTK_TGZ"
+elif [ ! -e "$DCMTK_TGZ" ] && [ -e "$REPO/dcmtk-${DCMTK_VERSION}.tar.gz" ]
 then
 	cp "$REPO/dcmtk-${DCMTK_VERSION}.tar.gz" "$DCMTK_TGZ"
 fi
-if [ ! -e "$DCMTK_TGZ" ]
+if [ $REUSE -eq 0 ]
 then
-	curl -fL --retry 3 -o "$DCMTK_TGZ.part" "$DCMTK_URL" && mv "$DCMTK_TGZ.part" "$DCMTK_TGZ"
+	if [ ! -e "$DCMTK_TGZ" ]
+	then
+		curl -fL --retry 3 -o "$DCMTK_TGZ.part" "$DCMTK_URL" && mv "$DCMTK_TGZ.part" "$DCMTK_TGZ"
+	fi
+	echo "${DCMTK_SHA256}  $DCMTK_TGZ" | sha256sum -c --status || { rm -f "$DCMTK_TGZ"; fDie "dcmtk-${DCMTK_VERSION}.tar.gz does not match its SHA-256; deleted it.  Run again to download it."; }
+	cp "$DCMTK_TGZ" "$TOP/SOURCES/"
 fi
-echo "${DCMTK_SHA256}  $DCMTK_TGZ" | sha256sum -c --status || { rm -f "$DCMTK_TGZ"; fDie "dcmtk-${DCMTK_VERSION}.tar.gz does not match its SHA-256; deleted it.  Run again to download it."; }
-cp "$DCMTK_TGZ" "$TOP/SOURCES/"
 
 #The files the packages are built from, as they are in this working tree.
 FILES="LICENSE etc/primal/primal.db etc/primal/primal.version etc/primal/keyimage.conf.example
@@ -72,22 +115,34 @@ cp "$HERE/primal-dcmtk.spec" "$TOP/SPECS/"
 { echo "%global primal_version $VERSION"; cat "$HERE/primal.spec"; } > "$TOP/SPECS/primal.spec"
 
 echo "== Source RPMs"
-rpmbuild -bs --define "_topdir $TOP" "$TOP/SPECS/primal-dcmtk.spec" >/dev/null
+[ $REUSE -eq 1 ] || rpmbuild -bs --define "_topdir $TOP" "$TOP/SPECS/primal-dcmtk.spec" >/dev/null
 rpmbuild -bs --define "_topdir $TOP" "$TOP/SPECS/primal.spec" >/dev/null
-SRPM_DCMTK=$(ls "$TOP"/SRPMS/primal-dcmtk-*.src.rpm)
+SRPM_DCMTK=$(ls "$TOP"/SRPMS/primal-dcmtk-*.src.rpm 2>/dev/null || true)
 SRPM_PRIMAL=$(ls "$TOP"/SRPMS/primal-${VERSION}-*.src.rpm)
 ls -1 "$TOP/SRPMS"
 
 if [ $LOCAL -eq 1 ]
 then
 	echo "== rpmbuild on this machine"
-	rpmbuild --rebuild --define "_topdir $TOP" "$SRPM_DCMTK"
-	sudo dnf install -y "$TOP"/RPMS/x86_64/primal-dcmtk-${DCMTK_VERSION}-*.rpm "$TOP"/RPMS/x86_64/primal-dcmtk-devel-${DCMTK_VERSION}-*.rpm
+	SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
+	if [ $REUSE -eq 1 ]
+	then
+		#Installed so prim_server builds against it (nothing to do if these are installed already).
+		$SUDO dnf install -y "$REUSE_DIR"/primal-dcmtk-*.x86_64.rpm
+	else
+		rpmbuild --rebuild --define "_topdir $TOP" "$SRPM_DCMTK"
+		$SUDO dnf install -y "$TOP"/RPMS/x86_64/primal-dcmtk-${DCMTK_VERSION}-*.rpm "$TOP"/RPMS/x86_64/primal-dcmtk-devel-${DCMTK_VERSION}-*.rpm
+	fi
 	rpmbuild --rebuild --define "_topdir $TOP" "$SRPM_PRIMAL"
 	DEST="$OUT/local"
 	rm -rf "$DEST"; mkdir -p "$DEST"
 	find "$TOP/RPMS" -name '*.rpm' -exec cp {} "$DEST/" \;
 	cp "$TOP"/SRPMS/*.src.rpm "$DEST/"
+	if [ $REUSE -eq 1 ]
+	then
+		cp "$REUSE_DIR"/*.rpm "$DEST/"
+		rm -rf "$REUSE_DIR"
+	fi
 	echo "== Packages in $DEST"
 	ls -1 "$DEST"
 	exit 0

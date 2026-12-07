@@ -30,7 +30,12 @@ Building the RPMs
      sees the new packages as an update.  If a build fails, the error is in out/<target>/mock.log
      and the build.log files under out/<target>/repo.
   build_rpms.bash --local builds with rpmbuild on the machine itself instead (it needs the build
-  requirements installed, and installs primal-dcmtk-devel with sudo).
+  requirements installed, and installs primal-dcmtk and -devel, with sudo unless run as root).
+  install.bash (in the top folder) does all of this on the server it runs on: it installs the build
+  requirements, asks for the DCMTK source (or, after an earlier run, whether to use that DCMTK build
+  again instead of compiling it), builds with --local, installs the packages and sets the
+  server up (its name, the databases and their login, the web server).  The packages it builds stay
+  in packaging/rpm/out/local for other servers of the same release.
 
 New server
   1. Copy the three packages to the server and install them from that folder:
@@ -61,7 +66,8 @@ New server
   Web logins and user changes are logged in PHP's error log (/var/log/php-fpm/www-error.log).
 
 Server set up by install.bash
-  The packages use the same folders as install.bash 22 and later.  Before installing them, remove
+  install.bash 25 and later install through these packages.  Before installing them by hand on a
+  server set up by install.bash 22-24 (which use the same folders), remove
   /etc/systemd/system/prim_server.service (install.bash's copy, which would override the packaged one)
   and run systemctl daemon-reload.  A server still using /home/dicom is moved with migrate_layout.bash
   from the PRIMAL source.  Web users' receiver access is by receiver id (conf_rec): check each user's

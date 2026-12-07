@@ -1,9 +1,20 @@
 #!/bin/bash
-#Version 24
-#2026-12-04
+#Version 25
+#2026-12-07
 # Author:  Will Yonker
 # License GPLv3
 
+# Installs or upgrades PRIMAL on this server from the PRIMAL source folder, through RPM packages:
+#   1. checks for the packages needed to build the RPMs and installs any that are missing
+#   2. asks for the DCMTK source (dcmtk-<version>.tar.gz), or, when an earlier run built DCMTK, whether to
+#      use that build again instead of compiling it (about 15 minutes)
+#   3. builds the RPMs on this server (packaging/rpm/build_rpms.bash --local; they are kept in
+#      packaging/rpm/out/local, to install on other servers of the same release)
+#   4. installs them (primal-dcmtk, primal-server, primal-web) and sets the server up: its name, the
+#      databases and their login, Mirth Connect, the web server and the firewall.
+# Run it again to upgrade: it builds the packages from the source as it is now and installs them.
+# For an unattended run, set PRIMAL_DCMTK_TGZ=<file>, PRIMAL_REUSE_DCMTK=yes or no, and PRIMAL_SERVERNAME=<name>.
+#
 # Layout (version 22 and later):
 #   /opt/primal          programs: bin/ (prim_server and the DCMTK tools), lib64/, etc/dcmtk, share/,
 #                        scripts/ (script rules)
@@ -12,24 +23,20 @@
 # A server set up by an older install.bash (everything under /home/dicom) is moved with
 # migrate_layout.bash, run once after this script.
 
+cd "$(dirname "$0")" || exit 1
 CURDIR=`pwd`
 PRIMAL_ROOT="/opt/primal"
 PRIMAL_DATA="/var/opt/primal"
+RPM_DIR="$CURDIR/packaging/rpm"
+RPM_OUT="$RPM_DIR/out/local"
 
-# DCMTK is downloaded and built by this script.  It is pinned to one tested release; to upgrade,
-# change the version and SHA-256 together, after testing prim_server against the new release.
+# DCMTK is built into the primal-dcmtk package.  It is pinned to one tested release; to upgrade,
+# change the version and SHA-256 together (packaging/rpm/build_rpms.bash reads them from here, and
+# primal-dcmtk.spec and primal.spec must match), after testing prim_server against the new release.
 DCMTK_VERSION="3.7.1"
 DCMTK_SHA256="eb8ea1ae79a8423033efec28ebb2306a2bbb9d59bad1c6e529f3d50015276afc"
 DCMTK_URL="https://dicom.offis.de/download/dcmtk/dcmtk${DCMTK_VERSION//./}/dcmtk-${DCMTK_VERSION}.tar.gz"
-DCMTK_SRC="dcmtk-${DCMTK_VERSION}"
-DCMTK_BUILD="dcmtk-${DCMTK_VERSION}-build"
-# DCMTK's "make install" puts everything under this prefix: programs in bin, libraries in lib64,
-# .cfg files in etc/dcmtk-<version> and dictionaries in share/dcmtk-<version>.  prim_server and the
-# web pages use $DCMTK_PREFIX/bin and $DCMTK_PREFIX/etc/dcmtk (a symlink to the current version).
-# PRIMAL's own copy, so it never mixes with another DCMTK on the server; its programs find its
-# libraries through their built-in run path (RPATH), not the system library path.
-DCMTK_PREFIX="$PRIMAL_ROOT"
-ISNEW=3
+ISNEW=1
 
 clear
 USERNAME=`whoami`
@@ -46,7 +53,7 @@ echo "Checking SELinux status"
 		echo "SELinux is enabled.  Disabling..."
 		setenforce 0
 	else
-		echo "SELinux is dsiabled.  Good."
+		echo "SELinux is disabled.  Good."
 	fi
 	ISENABLED=`cat /etc/selinux/config|grep "^SELINUX="|cut -d "=" -f2|tr '[:upper:]' '[:lower:]'`
 	if [ "$ISENABLED" != "disabled" ]
@@ -58,146 +65,310 @@ echo "Checking SELinux status"
 	fi
 	sleep 1
 
-OSVER=0
-TEMPOSVER=`grep -c "CentOS Linux release 7" /etc/redhat-release`
-if [ $TEMPOSVER -gt 0 ]
+#The packages are built for, and on, RHEL 9 or 10 and the releases built from them (AlmaLinux, Rocky).
+OSVER=`rpm --eval '%{?rhel}' 2>/dev/null`
+if [ "$OSVER" != "9" ] && [ "$OSVER" != "10" ]
 then
-	echo "CentOS 7 found."
-	OSVER=1
-fi
-TEMPOSVER=`grep -c "Red Hat Enterprise Linux release 7" /etc/redhat-release`
-if [ $TEMPOSVER -gt 0 ]
-then
-	echo "RHEL 7 found."
-	OSVER=1
-fi
-TEMPOSVER=`grep -c "Red Hat Enterprise Linux release 8" /etc/redhat-release`
-if [ $TEMPOSVER -gt 0 ]
-then
-	echo "RHEL 8 found."
-	OSVER=8
-fi
-TEMPOSVER=`grep -c "Red Hat Enterprise Linux release 9" /etc/redhat-release`
-if [ $TEMPOSVER -gt 0 ]
-then
-	echo "RHEL 9 found."
-	OSVER=9
-fi
-TEMPOSVER=`grep -c "Red Hat Enterprise Linux release 10" /etc/redhat-release`
-if [ $TEMPOSVER -gt 0 ]
-then
-	echo "RHEL 10 found."
-	OSVER=10
-fi
-TEMPOSVER=`grep -c "AlmaLinux release 9" /etc/redhat-release`
-if [ $TEMPOSVER -gt 0 ]
-then
-	echo "AlmaLinux 9 found."
-	OSVER=2
-fi
-TEMPOSVER=`grep -c "AlmaLinux release 10" /etc/redhat-release`
-if [ $TEMPOSVER -gt 0 ]
-then
-	echo "AlmaLinux 10 found."
-	OSVER=10
-fi
-sleep 3
-if [ $OSVER -lt 1 ]
-then
-	echo "This script is for CentOS 7, RHEL 7, RHEL 8, RHEL 9, RHEL 10, AlmaLinux 9 or AlmaLinux 10.  Exiting..."
+	echo "This script is for RHEL 9 or 10 (or AlmaLinux or Rocky Linux 9 or 10).  `head -1 /etc/redhat-release 2>/dev/null` is not one.  Exiting..."
 	exit 1
 fi
+echo "`head -1 /etc/redhat-release` found."
 
-echo "Installing any packages that are missing."
-if [ $OSVER -eq 1 ]
-then
-	./install_packages.bash
-else
-	./install_packages_rhel8.bash
-fi
-sleep 1
-if [ ! -e "/usr/include/libssh.h" ]
-then
-	echo "/usr/linclude/libssh.h not found where we need it.  Copying..."
-	find / -iname "libssh.h" -type f -exec cp {}  /usr/include/ \;
-fi
-
-if [ $OSVER -eq 1 ]
-then
-	echo "Enabling devtoolset-8"
-	source scl_source enable devtoolset-8
-
-	echo "Setting devtooset-8 as the default"
-	ISTHERE=`grep -c "source scl_source enable devtoolset-8" /root/.bashrc`
-	if [ $ISTHERE -lt 1 ]
+echo "Checking for the packages needed to build and run PRIMAL"
+	#The build requirements of both packages (except primal-dcmtk-devel, built here first), rpm-build to
+	#build them, and the database server PRIMAL is set up with.  All are in the BaseOS and AppStream
+	#repositories.
+	NEEDED="rpm-build mariadb-server"
+	for SPEC in "$RPM_DIR/primal-dcmtk.spec" "$RPM_DIR/primal.spec"
+	do
+		NEEDED="$NEEDED `sed -n 's/^BuildRequires:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$SPEC" | grep -v '^primal-' | tr '\n' ' '`"
+	done
+	MISSING=""
+	for PKG in $NEEDED
+	do
+		if ! rpm -q --whatprovides "$PKG" >/dev/null 2>&1
+		then
+			MISSING="$MISSING $PKG"
+		fi
+	done
+	if [ -n "$MISSING" ]
 	then
-		echo "source scl_source enable devtoolset-8" >> /root/.bashrc
+		echo "Installing:$MISSING"
+		dnf install -y $MISSING
+		STILL=""
+		for PKG in $MISSING
+		do
+			if ! rpm -q --whatprovides "$PKG" >/dev/null 2>&1
+			then
+				STILL="$STILL $PKG"
+			fi
+		done
+		if [ -n "$STILL" ]
+		then
+			echo "ERROR:  These packages could not be installed:$STILL"
+			echo "        They are in the BaseOS and AppStream repositories; check that dnf can reach them"
+			echo "        (on RHEL, that the server is registered).  Exiting..."
+			exit 1
+		fi
 	else
-		echo "devtoolset-8 is already the default."
+		echo "All of them are installed."
 	fi
-	sleep 1
-fi
 
-echo "Finding g++"
-#prim_server needs C++20: use the newest g++ found, version 10 or later.
-GPATH="0"
-GVERSION=0
-LIST=`find / -xdev -name "g++" -type f 2>/dev/null`
-for i in $LIST
-do
-	THISVERSION=`$i -dumpversion 2>/dev/null|cut -d '.' -f1`
-	if [ -n "$THISVERSION" ] && [ "$THISVERSION" -ge 10 ] 2>/dev/null && [ "$THISVERSION" -gt $GVERSION ]
+#DCMTK built by an earlier run of this script (same version, for this release) can be used again instead
+#of being compiled for about 15 minutes; prim_server is built either way.  Nothing is reused without a
+#"yes": PRIMAL_REUSE_DCMTK=yes or no answers it for an unattended run.
+REUSE_DCMTK=0
+DIST=`rpm --eval '%{?dist}'`
+OLD_DCMTK=`ls "$RPM_OUT"/primal-dcmtk-${DCMTK_VERSION}-*${DIST}.x86_64.rpm 2>/dev/null | head -1`
+OLD_DEVEL=`ls "$RPM_OUT"/primal-dcmtk-devel-${DCMTK_VERSION}-*${DIST}.x86_64.rpm 2>/dev/null | head -1`
+if [ -n "$OLD_DCMTK" ] && [ -n "$OLD_DEVEL" ]
+then
+	echo "DCMTK ${DCMTK_VERSION} was built by this script before, on `rpm -qp --qf '%{BUILDTIME:date}' "$OLD_DCMTK" 2>/dev/null`:"
+	echo "  $OLD_DCMTK"
+	echo "Use that build again (only prim_server is compiled, a minute or two), or compile DCMTK again"
+	echo "(about 15 minutes)?"
+	LC=0
+	while [ $LC -lt 3 ]
+	do
+		LC=$((LC+1))
+		if [ -n "${PRIMAL_REUSE_DCMTK:-}" ]
+		then
+			ANSWER="$PRIMAL_REUSE_DCMTK"
+		else
+			ANSWER=""
+			read -p "Use the earlier DCMTK build? {yes/no}: " ANSWER
+		fi
+		ANSWER=`echo "$ANSWER"|tr '[:upper:]' '[:lower:]'`
+		if [ "$ANSWER" == "yes" ]
+		then
+			REUSE_DCMTK=1
+			break
+		elif [ "$ANSWER" == "no" ]
+		then
+			break
+		fi
+		echo "Please answer yes or no."
+		[ -z "${PRIMAL_REUSE_DCMTK:-}" ] || break
+	done
+	if [ $REUSE_DCMTK -eq 1 ]
 	then
-		GPATH=$i
-		GVERSION=$THISVERSION
+		echo "Using the earlier DCMTK build."
+	else
+		echo "DCMTK will be compiled again."
 	fi
-done
-if [ "$GPATH" == "0" ]
-then
-	echo "ERROR:  No g++ found that is version 10 or higher (prim_server needs C++20).  Exiting..."
-	exit 1
-fi
-echo "Using $GPATH (version $GVERSION)"
-
-echo "Restarting MariaDB"
-	systemctl enable mariadb.service
-	systemctl restart mariadb.service
-	sleep 1
-
-echo "Checking for PRIMAL directory in /etc"
-if [ ! -d "/etc/primal" ]
-then
-    echo "Creating /etc/primal directory"
-    mkdir /etc/primal
-    sleep 1
-    if [ ! -d "/etc/primal" ]
-    then
-        echo "ERROR:  Could not create the /etc/primal directory.  Exiting."
-        exit 1
-    fi
-else
-    echo "Good, directory exists."
-	sleep 1
 fi
 
-#Receivers and destinations are configured in the database (the web Setup page).  The old
-#/etc/primal/primal.conf is no longer installed or read; one left on an older server is harmless.
-
-if [ ! -e "/etc/primal/primal.db" ]
+DCMTK_TGZ=""
+if [ $REUSE_DCMTK -eq 0 ]
 then
-    echo "Creating sample primal.db file"
-    cp etc/primal/primal.db /etc/primal/
-	ISNEW=2
-    if [ ! -e "/etc/primal/primal.db" ]
-    then
-        echo "ERROR:  Could not create /etc/primal/primal.db file.  Exiting."
-        exit 1
-    fi
-else
-    echo "Good, file exists too."
+echo "DCMTK ${DCMTK_VERSION} source"
+	#PRIMAL_DCMTK_TGZ=<file> answers this for an unattended run.  A file already here is offered first.
+	DEFAULT_TGZ=""
+	for TRY in "$CURDIR/dcmtk-${DCMTK_VERSION}.tar.gz" "$RPM_DIR/out/dcmtk-${DCMTK_VERSION}.tar.gz"
+	do
+		if [ -f "$TRY" ] && echo "${DCMTK_SHA256}  $TRY" | sha256sum -c --status
+		then
+			DEFAULT_TGZ="$TRY"
+			break
+		fi
+	done
+	LC=0
+	while [ $LC -lt 3 ]
+	do
+		LC=$((LC+1))
+		if [ -n "${PRIMAL_DCMTK_TGZ:-}" ]
+		then
+			ANSWER="$PRIMAL_DCMTK_TGZ"
+		else
+			echo "Enter the path of dcmtk-${DCMTK_VERSION}.tar.gz (from $DCMTK_URL)."
+			if [ -n "$DEFAULT_TGZ" ]
+			then
+				read -e -p "DCMTK source [$DEFAULT_TGZ]: " ANSWER
+				ANSWER="${ANSWER:-$DEFAULT_TGZ}"
+			else
+				read -e -p "DCMTK source (leave empty to download it): " ANSWER
+			fi
+		fi
+		ANSWER="${ANSWER/#\~/$HOME}"
+		if [ -z "$ANSWER" ]
+		then
+			#build_rpms.bash downloads it and checks it.
+			echo "It will be downloaded."
+			break
+		elif [ ! -f "$ANSWER" ]
+		then
+			echo "$ANSWER is not a file."
+		elif ! echo "${DCMTK_SHA256}  $ANSWER" | sha256sum -c --status
+		then
+			echo "$ANSWER is not DCMTK ${DCMTK_VERSION}: its SHA-256 checksum does not match.  It may be another"
+			echo "version, incomplete, or tampered with."
+		else
+			DCMTK_TGZ="$ANSWER"
+			echo "Using $DCMTK_TGZ (checksum verified)."
+			break
+		fi
+		if [ -n "${PRIMAL_DCMTK_TGZ:-}" ] || [ $LC -ge 3 ]
+		then
+			echo "ERROR:  No usable DCMTK source.  Exiting..."
+			exit 1
+		fi
+	done
+fi
+
+echo "Building the PRIMAL packages"
+	BUILD_LOG="$RPM_DIR/out/install_build.log"
+	mkdir -p "$RPM_DIR/out"
+	#Measured on 4-core, 7 GB test servers: about 13 minutes (20 with two building on one host), almost all
+	#of it compiling DCMTK; with the earlier DCMTK build, under half a minute.
+	if [ $REUSE_DCMTK -eq 1 ]
+	then
+		echo "prim_server is compiled now, against the earlier DCMTK build.  This takes a minute or two."
+	else
+		echo "DCMTK ${DCMTK_VERSION} and prim_server are compiled now.  This takes about 15 minutes on a server"
+		echo "with 4 cores (this one has `nproc`), longer with fewer."
+	fi
+	echo "To follow it:  tail -f $BUILD_LOG"
+	BUILD_START=`date +%s`
+	if [ $REUSE_DCMTK -eq 1 ]
+	then
+		"$RPM_DIR/build_rpms.bash" --local --reuse-dcmtk > "$BUILD_LOG" 2>&1
+	elif [ -n "$DCMTK_TGZ" ]
+	then
+		"$RPM_DIR/build_rpms.bash" --local --dcmtk "$DCMTK_TGZ" > "$BUILD_LOG" 2>&1
+	else
+		"$RPM_DIR/build_rpms.bash" --local > "$BUILD_LOG" 2>&1
+	fi
+	if [ $? -ne 0 ]
+	then
+		tail -25 "$BUILD_LOG"
+		echo "ERROR:  The packages did not build; the whole log is $BUILD_LOG.  Exiting..."
+		exit 1
+	fi
+	PKG_DCMTK=`ls "$RPM_OUT"/primal-dcmtk-${DCMTK_VERSION}-*.x86_64.rpm 2>/dev/null | head -1`
+	PKG_SERVER=`ls "$RPM_OUT"/primal-server-*.x86_64.rpm 2>/dev/null | head -1`
+	PKG_WEB=`ls "$RPM_OUT"/primal-web-*.noarch.rpm 2>/dev/null | head -1`
+	if [ -z "$PKG_DCMTK" ] || [ -z "$PKG_SERVER" ] || [ -z "$PKG_WEB" ]
+	then
+		echo "ERROR:  The build did not leave the three packages in $RPM_OUT (log: $BUILD_LOG).  Exiting..."
+		exit 1
+	fi
+	BUILD_SECONDS=$(( `date +%s` - BUILD_START ))
+	echo "Built in $((BUILD_SECONDS / 60)) minutes $((BUILD_SECONDS % 60)) seconds (in $RPM_OUT):"
+	for PKG in "$PKG_DCMTK" "$PKG_SERVER" "$PKG_WEB"
+	do
+		echo "  `basename "$PKG"`"
+	done
+
+#A server PRIMAL was installed on before has its configuration already.
+if [ -e "/etc/primal/primal.db" ]
+then
 	ISNEW=1
-	sleep 1
+else
+	ISNEW=2
 fi
+
+#prim_server is started by systemd (prim_server.service).  Remove what earlier versions added to start
+#the old receiver pipeline at boot and to run its helpers from cron.
+if [ -e "/etc/rc.d/rc.local" ] && grep -q "/home/dicom/startup.bash" /etc/rc.d/rc.local
+then
+	echo "Removing the old PRIMAL startup lines from rc.local"
+	sed -i '\#/home/dicom/startup.bash#d; /^ulimit -q 3276800$/d' /etc/rc.d/rc.local
+fi
+if [ -e "/var/spool/cron/root" ] && grep -q "rec_check" /var/spool/cron/root
+then
+	echo "Removing rec_check from root's crontab"
+	sed -i '/rec_check/d' /var/spool/cron/root
+fi
+#prim_server removes old studies from each receiver's sent folder itself (the receiver's "Store sent files"
+#setting, ret_period, in minutes), so age.bash, which used the old primal.conf's PRIRET days, is removed.
+if [ -e "/var/spool/cron/root" ] && grep -q "age.bash" /var/spool/cron/root
+then
+	echo "Removing age.bash from root's crontab: prim_server now removes old sent studies, using each"
+	echo "receiver's 'Store sent files' setting (minutes) on the web page."
+	sed -i '/age.bash/d' /var/spool/cron/root
+fi
+
+echo "Stopping the old PRIMAL services"
+	#The old receiver scripts and services would compete with prim_server for the same ports and studies.
+	if [ -x /home/dicom/startup.bash ]
+	then
+		(cd /home/dicom && ./startup.bash stop ALL) >/dev/null 2>&1
+	fi
+	pkill -f '/home/dicom/scp.bash' 2>/dev/null
+	for SVC in prim_qr_server prim_receive_server prim_send_server prim_process_server
+	do
+		if [ -e "/etc/systemd/system/$SVC.service" ]
+		then
+			echo "Retiring $SVC"
+			systemctl disable --now "$SVC.service" >/dev/null 2>&1
+			rm -f "/etc/systemd/system/$SVC.service"
+		fi
+		rm -f "/usr/local/bin/$SVC"
+	done
+	rm -f /usr/local/bin/prim_send_worker /usr/local/bin/prim_store_server /usr/local/bin/prim_server
+	#Remove DCMTK copies and old dictionaries that earlier PRIMAL installs put in /home/dicom.
+	rm -f /home/dicom/bin/storescp /home/dicom/bin/storescu /home/dicom/bin/primalscu /home/dicom/bin/dcmdump /home/dicom/bin/dcmodify /home/dicom/bin/dcmsend /home/dicom/bin/*.cfg
+	rm -fr /home/dicom/share/dcmtk
+	#prim_server is started again at the end, once the database is ready.
+	if systemctl is-active --quiet prim_server.service
+	then
+		systemctl stop prim_server.service
+	fi
+	#install.bash 22-24 wrote its own unit here, which would override the packaged one.
+	if [ -e /etc/systemd/system/prim_server.service ] && ! rpm -qf /etc/systemd/system/prim_server.service >/dev/null 2>&1
+	then
+		echo "Removing /etc/systemd/system/prim_server.service (the package installs its own)"
+		systemctl disable prim_server.service >/dev/null 2>&1
+		rm -f /etc/systemd/system/prim_server.service
+	fi
+	systemctl daemon-reload
+
+echo "Installing the PRIMAL packages"
+	#A package of the same version already installed (a rebuild) is reinstalled, so its files are replaced.
+	TOINSTALL=""
+	TOREINSTALL=""
+	for PKG in "$PKG_DCMTK" "$PKG_SERVER" "$PKG_WEB"
+	do
+		if rpm -q "`rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$PKG" 2>/dev/null`" >/dev/null 2>&1
+		then
+			TOREINSTALL="$TOREINSTALL $PKG"
+		else
+			TOINSTALL="$TOINSTALL $PKG"
+		fi
+	done
+	if [ -n "$TOINSTALL" ] && ! dnf install -y $TOINSTALL
+	then
+		echo "ERROR:  The packages could not be installed (see above).  Exiting..."
+		exit 1
+	fi
+	if [ -n "$TOREINSTALL" ] && ! dnf reinstall -y $TOREINSTALL
+	then
+		echo "ERROR:  The packages could not be reinstalled (see above).  Exiting..."
+		exit 1
+	fi
+	for PKG in primal-dcmtk primal-server primal-web
+	do
+		echo "  `rpm -q $PKG`"
+	done
+	#Earlier versions copied the web pages in themselves: remove pages no package installs any more (a
+	#file a package owns stays, and so does the database login in config.php).
+	for FILE in /var/www/html/primal/*
+	do
+		case "`basename "$FILE"`" in
+			config.php|config.php.rpmnew|config.php.rpmsave|tmp) continue ;;
+		esac
+		if ! rpm -qf "$FILE" >/dev/null 2>&1
+		then
+			echo "Removing old web file $FILE"
+			rm -rf "$FILE"
+		fi
+	done
+	#Earlier versions gave /etc/primal to apache.  primal.db holds the database password: root and the
+	#primal group (which apache is in) only, as the package sets it.
+	chown -R root:root /etc/primal
+	chmod 755 /etc/primal
+	chown root:primal /etc/primal/primal.db
+	chmod 640 /etc/primal/primal.db
 
 #This server's name in the PRIMAL database (SERVERNAME in /etc/primal/primal.db).  Several servers can
 #share one database, so each needs its own name, and it must not change once the server is in use
@@ -240,204 +411,10 @@ else
 	echo "This server's name is $NEWNAME (written to /etc/primal/primal.db)."
 fi
 
-if [ -e "/etc/primal/primal.version" ]
-then
-	rm -f /etc/primal/primal.version
-fi
-cp etc/primal/primal.version /etc/primal/
-echo "Changing ownership and permissions on /etc/primal to apache (for web edits)"
-	chown apache.apache -R /etc/primal
-	chmod 755 -R /etc/primal
-
-#prim_server is started by systemd (prim_server.service, below).  Remove what earlier versions added to
-#start the old receiver pipeline at boot and to run its helpers from cron.
-if [ -e "/etc/rc.d/rc.local" ] && grep -q "/home/dicom/startup.bash" /etc/rc.d/rc.local
-then
-	echo "Removing the old PRIMAL startup lines from rc.local"
-	sed -i '\#/home/dicom/startup.bash#d; /^ulimit -q 3276800$/d' /etc/rc.d/rc.local
-fi
-if [ -e "/var/spool/cron/root" ] && grep -q "rec_check" /var/spool/cron/root
-then
-	echo "Removing rec_check from root's crontab"
-	sed -i '/rec_check/d' /var/spool/cron/root
-fi
-#prim_server removes old studies from each receiver's sent folder itself (the receiver's "Store sent files"
-#setting, ret_period, in minutes), so age.bash, which used the old primal.conf's PRIRET days, is removed.
-if [ -e "/var/spool/cron/root" ] && grep -q "age.bash" /var/spool/cron/root
-then
-	echo "Removing age.bash from root's crontab: prim_server now removes old sent studies, using each"
-	echo "receiver's 'Store sent files' setting (minutes) on the web page."
-	sed -i '/age.bash/d' /var/spool/cron/root
-fi
-
-echo "Creating the PRIMAL folders"
-	#Programs: owned by root, not writable by the web server.
-	mkdir -p "$PRIMAL_ROOT/bin" "$PRIMAL_ROOT/scripts" "$PRIMAL_ROOT/share"
-	chown root:root "$PRIMAL_ROOT" "$PRIMAL_ROOT/bin" "$PRIMAL_ROOT/scripts" "$PRIMAL_ROOT/share"
-	chmod 755 "$PRIMAL_ROOT" "$PRIMAL_ROOT/bin" "$PRIMAL_ROOT/scripts" "$PRIMAL_ROOT/share"
-	cp -p home/dicom/install/install.sql "$PRIMAL_ROOT/share/install.sql"
-	chmod 644 "$PRIMAL_ROOT/share/install.sql"
-	#Database backup, upgrade and restore.
-	install -o root -g root -m 755 home/dicom/install/primal_db.bash "$PRIMAL_ROOT/bin/primal_db"
-	#Scripts that come with PRIMAL, for script rules.  A rule runs one only if it names it.
-	install -o root -g root -m 755 home/source/get_key_image.bash "$PRIMAL_ROOT/scripts/get_key_image.bash"
-	install -o root -g root -m 644 etc/primal/keyimage.conf.example /etc/primal/keyimage.conf.example
-	#Study data: written by prim_server (root); the web pages read it (resend, image view).
-	for DIR in inbound processing outbound sent hold error archive
-	do
-		mkdir -p "$PRIMAL_DATA/$DIR"
-	done
-	chown root:root "$PRIMAL_DATA" "$PRIMAL_DATA"/*
-	chmod 755 "$PRIMAL_DATA" "$PRIMAL_DATA"/*
-	mkdir -p /var/log/primal
-	chmod 755 /var/log/primal
-	#root's shell finds prim_server and the DCMTK tools.
-	echo 'export PATH='"$PRIMAL_ROOT"'/bin:$PATH' > /etc/profile.d/primal.sh
-	chmod 644 /etc/profile.d/primal.sh
-
-echo "Installing web componet"
-	if [ ! -e "/var/www/html/primal" ]
-	then
-		mkdir /var/www/html/primal
-	fi
-	rm -fr /var/www/html/primal/*
-	cp -p var/www/html/primal/* /var/www/html/primal/
-	mkdir -p /var/www/html/primal/tmp
-	#The pages are read-only to the web server; it writes only its tmp folder (resend.php's image views).
-	chown -R root:root /var/www/html/primal
-	find /var/www/html/primal -type d -exec chmod 755 {} \;
-	find /var/www/html/primal -type f -exec chmod 644 {} \;
-	chown apache:apache /var/www/html/primal/tmp
-	chmod 755 /var/www/html/primal/tmp
-
-echo "Downloading DCMTK ${DCMTK_VERSION}."
-if [ ! -e "${DCMTK_SRC}.tar.gz" ]
-then
-	curl -fL --retry 3 -o "${DCMTK_SRC}.tar.gz.part" "$DCMTK_URL" && mv "${DCMTK_SRC}.tar.gz.part" "${DCMTK_SRC}.tar.gz"
-	if [ ! -e "${DCMTK_SRC}.tar.gz" ]
-	then
-		rm -f "${DCMTK_SRC}.tar.gz.part"
-		echo "ERROR:  Could not download DCMTK from $DCMTK_URL.  Exiting..."
-		exit 1
-	fi
-fi
-echo "${DCMTK_SHA256}  ${DCMTK_SRC}.tar.gz" | sha256sum -c --status
-if [ $? -ne 0 ]
-then
-	echo "ERROR:  ${DCMTK_SRC}.tar.gz does not match the expected SHA-256 checksum.  It may be corrupt or tampered with."
-	echo "        Delete it and run the install again.  Exiting..."
-	exit 1
-fi
-
-echo "Building DCMTK ${DCMTK_VERSION}."
-rm -fr "$DCMTK_SRC" "$DCMTK_BUILD"
-tar -xzf "${DCMTK_SRC}.tar.gz"
-mkdir "$DCMTK_BUILD"
-cd "$DCMTK_BUILD"
-cmake -D CMAKE_CXX_STANDARD=20 -D DCMTK_ENABLE_BUILTIN_OFICONV_DATA:BOOL=ON -D DCMTK_ENABLE_PRIVATE_TAGS=ON -D DCMTK_ENABLE_STL=ON -D DCMTK_WITH_PNG=ON -D DCMTK_WITH_TIFF=ON -D DCMTK_WITH_XML=ON -D DCMTK_WITH_OPENSSL=ON -D BUILD_SHARED_LIBS:BOOL=ON -D CMAKE_CXX_COMPILER="$GPATH" -D CMAKE_INSTALL_PREFIX="$DCMTK_PREFIX" -D CMAKE_INSTALL_LIBDIR=lib64 -D CMAKE_INSTALL_RPATH="$DCMTK_PREFIX/lib64" "../$DCMTK_SRC"
-if [ $? -ne 0 ]
-then
-	echo "ERROR:  DCMTK cmake configuration failed.  Exiting..."
-	exit 1
-fi
-make -j4 install
-if [ $? -ne 0 ]
-then
-	echo "ERROR:  DCMTK build failed.  Exiting..."
-	exit 1
-fi
-ldconfig
-cd $CURDIR
-
-#Check that the DCMTK programs PRIMAL runs were installed, and point the version-free etc/dcmtk
-#symlink at this version's .cfg files.
-for TOOL in storescp storescu dcmdump dcmodify dcmsend
-do
-	if [ ! -x "$DCMTK_PREFIX/bin/$TOOL" ]
-	then
-		echo "ERROR:  $DCMTK_PREFIX/bin/$TOOL was not installed by DCMTK ${DCMTK_VERSION}.  Exiting..."
-		exit 1
-	fi
-done
-if [ ! -e "$DCMTK_PREFIX/etc/dcmtk-${DCMTK_VERSION}/storescp.cfg" ]
-then
-	echo "ERROR:  $DCMTK_PREFIX/etc/dcmtk-${DCMTK_VERSION}/storescp.cfg was not installed.  Exiting..."
-	exit 1
-fi
-ln -sfn "dcmtk-${DCMTK_VERSION}" "$DCMTK_PREFIX/etc/dcmtk"
-
-#Remove DCMTK copies and old dictionaries that earlier PRIMAL installs put in /home/dicom.
-rm -f /home/dicom/bin/storescp /home/dicom/bin/storescu /home/dicom/bin/primalscu /home/dicom/bin/dcmdump /home/dicom/bin/dcmodify /home/dicom/bin/dcmsend /home/dicom/bin/*.cfg
-rm -fr /home/dicom/share/dcmtk
-
-echo "Building prim_server"
-	#prim_server replaces the old prim_receive_server, prim_process_server, prim_send_server,
-	#prim_send_worker and prim_qr_server services and the /home/dicom receiver scripts.  It is linked
-	#against PRIMAL's DCMTK, found through its run path.
-	cd home/source
-	rm -f prim_server
-	"$GPATH" -std=c++20 -O2 -Wall -pthread -DPRIMAL_WITH_MYSQL -I"$DCMTK_PREFIX/include" `mysql_config --cflags` \
-		-o prim_server prim_server.cpp file_crypto.cpp \
-		-L"$DCMTK_PREFIX/lib64" -Wl,-rpath,"$DCMTK_PREFIX/lib64" -ldcmdata -loflog -lofstd -loficonv \
-		`mysql_config --libs` -lssl -lcrypto -lrt -lpcre2-8
-	if [ ! -x prim_server ]
-	then
-		echo "ERROR:  prim_server did not build.  Exiting..."
-		exit 1
-	fi
-	cd $CURDIR
-
-echo "Stopping the old PRIMAL services"
-	#The old receiver scripts and services would compete with prim_server for the same ports and studies.
-	if [ -x /home/dicom/startup.bash ]
-	then
-		(cd /home/dicom && ./startup.bash stop ALL) >/dev/null 2>&1
-	fi
-	pkill -f '/home/dicom/scp.bash' 2>/dev/null
-	for SVC in prim_qr_server prim_receive_server prim_send_server prim_process_server
-	do
-		if [ -e "/etc/systemd/system/$SVC.service" ]
-		then
-			echo "Retiring $SVC"
-			systemctl disable --now "$SVC.service" >/dev/null 2>&1
-			rm -f "/etc/systemd/system/$SVC.service"
-		fi
-		rm -f "/usr/local/bin/$SVC"
-	done
-	rm -f /usr/local/bin/prim_send_worker /usr/local/bin/prim_store_server
-	systemctl daemon-reload
-
-echo "Installing prim_server"
-	if systemctl is-active --quiet prim_server.service
-	then
-		systemctl stop prim_server.service
-	fi
-	install -o root -g root -m 755 home/source/prim_server "$PRIMAL_ROOT/bin/prim_server"
-	#The copy earlier versions installed in /usr/local/bin.
-	rm -f /usr/local/bin/prim_server
-	#prim_server stops cleanly on SIGTERM: it stops its storescp listeners and lets each thread finish
-	#its current step.  KillMode=mixed sends SIGTERM to prim_server only, so it can do that itself;
-	#anything still running after TimeoutStopSec (longer than the 10-minute script-rule timeout) is
-	#killed.  The web page's Start/Stop/Restart uses systemctl through /etc/sudoers.d/primal.
-	cat > /etc/systemd/system/prim_server.service <<UNIT
-[Unit]
-Description=PRIMAL Server
-Wants=network-online.target
-After=network-online.target mariadb.service
-
-[Service]
-ExecStart=$PRIMAL_ROOT/bin/prim_server
-Restart=always
-RestartSec=10
-KillMode=mixed
-TimeoutStopSec=11min
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-	systemctl daemon-reload
-	systemctl enable prim_server.service
-	#Started at the end, once the database is ready (an upgrade drops and reloads it below).
+echo "Starting MariaDB"
+	systemctl enable mariadb.service
+	systemctl restart mariadb.service
+	sleep 1
 
 echo "Checking to see if HL7 software is installed"
 HASHL7=`rpm -qa|grep mirthconnect|wc -l`
@@ -449,7 +426,12 @@ else
 	echo "HL7 software not found.  Do you want to install? {yes/no}"
 	read USER_INPUT
 	USER_INPUT=`echo "$USER_INPUT"|tr '[:upper:]' '[:lower:]'`
-	if [ "$USER_INPUT" == "yes" ]
+	if [ "$USER_INPUT" == "yes" ] && ! ls home/hl7/packages/*.rpm >/dev/null 2>&1
+	then
+		echo "The Mirth Connect packages are not in this source (home/hl7/packages).  Install Mirth Connect"
+		echo "yourself, then run this script again to give it access to the mirth_primal database."
+		sleep 3
+	elif [ "$USER_INPUT" == "yes" ]
 	then
 		rpm -Uvh home/hl7/packages/*.rpm
 		HASHL7=`rpm -qa|grep mirthconnect|wc -l`
@@ -498,37 +480,22 @@ echo "Creating or upgrading the databases (primal, mirth_primal, primpsg)..."
 	fi
 
 
-echo "Allowing the web interface to start, stop and restart prim_server"
-	#Only these exact systemctl commands, in a drop-in file checked with visudo before it is installed.
-	#apache can't change what they run, unlike the old rule for /home/dicom/startup.bash.
+#The web interface starts, stops and restarts prim_server through /etc/sudoers.d/primal (from the
+#primal-web package).  Remove the old rule that let apache run /home/dicom/startup.bash (a script apache
+#owns) as root.
+if grep -q "^apache ALL=(ALL) NOPASSWD: /home/dicom/startup.bash$" /etc/sudoers
+then
 	SUDOTMP=`mktemp`
-	cat > "$SUDOTMP" <<'SUDO'
-# PRIMAL web interface: start, stop and restart prim_server (setup_restart.php).  Installed by install.bash.
-Cmnd_Alias PRIMAL_SERVICE = /usr/bin/systemctl --no-block start prim_server.service,                             /usr/bin/systemctl --no-block stop prim_server.service,                             /usr/bin/systemctl --no-block restart prim_server.service,                             /usr/bin/systemctl reset-failed prim_server.service
-apache ALL=(root) NOPASSWD: PRIMAL_SERVICE
-SUDO
+	grep -v "^apache ALL=(ALL) NOPASSWD: /home/dicom/startup.bash$" /etc/sudoers > "$SUDOTMP"
 	if visudo -cqf "$SUDOTMP"
 	then
-		install -o root -g root -m 0440 "$SUDOTMP" /etc/sudoers.d/primal
-		echo "Installed /etc/sudoers.d/primal"
+		install -o root -g root -m 0440 "$SUDOTMP" /etc/sudoers
+		echo "Removed the old startup.bash rule from /etc/sudoers"
 	else
-		echo "Error:  /etc/sudoers.d/primal failed the visudo check; the web page can't control prim_server."
+		echo "Error:  could not remove the old startup.bash rule from /etc/sudoers; please remove it with visudo."
 	fi
 	rm -f "$SUDOTMP"
-	#Remove the old rule that let apache run /home/dicom/startup.bash (a script apache owns) as root.
-	if grep -q "^apache ALL=(ALL) NOPASSWD: /home/dicom/startup.bash$" /etc/sudoers
-	then
-		SUDOTMP=`mktemp`
-		grep -v "^apache ALL=(ALL) NOPASSWD: /home/dicom/startup.bash$" /etc/sudoers > "$SUDOTMP"
-		if visudo -cqf "$SUDOTMP"
-		then
-			install -o root -g root -m 0440 "$SUDOTMP" /etc/sudoers
-			echo "Removed the old startup.bash rule from /etc/sudoers"
-		else
-			echo "Error:  could not remove the old startup.bash rule from /etc/sudoers; please remove it with visudo."
-		fi
-		rm -f "$SUDOTMP"
-	fi
+fi
 
 echo "Modifying Firewalld"
 	firewall-cmd --zone=internal --add-service=http
@@ -543,8 +510,9 @@ echo "Yea well, firewalld must die anyway..."
 	systemctl stop firewalld
 
 echo "Restarting Apache"
-	systemctl enable httpd.service
-	systemctl restart httpd.service
+	#php-fpm runs the pages; httpd starts it too, but it is enabled in its own right.
+	systemctl enable httpd.service php-fpm.service
+	systemctl restart php-fpm.service httpd.service
 
 echo "Setting up DB access for background process"
 	ISCLEAN=0
@@ -590,12 +558,13 @@ echo "Setting up DB access for background process"
 	#prim_server reads the database login from primal.db.
 	sed -i "s/^DBUSER=.*/DBUSER=$USER_INPUT/; s/^DBPASS=.*/DBPASS=$USER_INPUT2/" /etc/primal/primal.db
 
-echo "fs.file-max = 100000" >> /etc/sysctl.conf
-sed -i 's/# End of file//g' /etc/security/limits.conf 
-sed -i '/* soft nproc/d' /etc/security/limits.conf 
-sed -i '/* hard nproc/d' /etc/security/limits.conf 
-sed -i '/* soft nofile/d' /etc/security/limits.conf 
-sed -i '/* hard nofile/d' /etc/security/limits.conf 
+#Open file and process limits (added once).
+grep -q "^fs.file-max = 100000$" /etc/sysctl.conf || echo "fs.file-max = 100000" >> /etc/sysctl.conf
+sed -i 's/# End of file//g' /etc/security/limits.conf
+sed -i '/* soft nproc/d' /etc/security/limits.conf
+sed -i '/* hard nproc/d' /etc/security/limits.conf
+sed -i '/* soft nofile/d' /etc/security/limits.conf
+sed -i '/* hard nofile/d' /etc/security/limits.conf
 
 echo " * soft nproc 65535
  * hard nproc 65535
@@ -603,24 +572,16 @@ echo " * soft nproc 65535
  * hard nofile 65535
 # End of file" >> /etc/security/limits.conf
 
-echo "/var/log/primal/*.log {
-    missingok
-    notifempty
-	compress
-	copytruncate
-	maxsize 1G
-	rotate 5
-	weekly
-}" > /etc/logrotate.d/primal
-
 echo "Starting prim_server"
+	systemctl enable prim_server.service
 	systemctl reset-failed prim_server.service >/dev/null 2>&1
 	systemctl restart prim_server.service
 
 if [ $ISNEW -eq 2 ]
 then
 	echo "PRIMAL installation is complete.  Set up receivers and destinations in the web interface:"
-	echo "http://`hostname`/primal/ (username and password primal/primal).  Their folders default to $PRIMAL_DATA."
+	echo "http://`hostname`/primal/ (username and password primal/primal: change that password first)."
+	echo "Their folders default to $PRIMAL_DATA."
 else
 	echo "PRIMAL upgrade complete."
 	for DIR in inbound processing outbound sent hold error archive receive process send
@@ -633,3 +594,4 @@ else
 		fi
 	done
 fi
+echo "The packages are in $RPM_OUT: install them on other RHEL $OSVER servers with dnf (see packaging/rpm/README.rpm)."
