@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.00.02, 2026-12-03
+Version 1.00.03, 2026-12-07
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -8,8 +8,34 @@ Packages
   primal-web     The web pages in /var/www/html/primal and the sudo rule that lets them start, stop
                  and restart prim_server.
 
+Building the RPMs
+  Build on an AlmaLinux or RHEL 9/10 machine (one machine can build for both).  The packages are built
+  by mock, in a clean build root for each target, so the build machine needs none of PRIMAL's
+  build requirements.
+  1. Install mock and let your user run it (log out and back in afterwards for the group):
+       sudo dnf install epel-release
+       sudo dnf install mock createrepo_c
+       sudo usermod -a -G mock $USER
+  2. Clone the PRIMAL repository on that machine and, from its top folder, build for the release
+     your servers run (with no target, both are built):
+       packaging/rpm/build_rpms.bash almalinux-9-x86_64
+       packaging/rpm/build_rpms.bash almalinux-10-x86_64
+     The first build downloads DCMTK (internet access needed; or put dcmtk-3.7.1.tar.gz in the top
+     folder first) and compiles it, which takes a while.  Its SHA-256 is checked.
+  3. The packages are in packaging/rpm/out/<target>/:
+       primal-dcmtk-3.7.1-1.<dist>.x86_64.rpm         (primal-dcmtk-devel is only for building)
+       primal-server-<version>-1.<dist>.x86_64.rpm
+       primal-web-<version>-1.<dist>.noarch.rpm
+     The version is etc/primal/primal.version; raise it for each release you hand out, so dnf
+     sees the new packages as an update.  If a build fails, the error is in out/<target>/mock.log
+     and the build.log files under out/<target>/repo.
+  build_rpms.bash --local builds with rpmbuild on the machine itself instead (it needs the build
+  requirements installed, and installs primal-dcmtk-devel with sudo).
+
 New server
-  1. dnf install primal-server primal-web mariadb-server
+  1. Copy the three packages to the server and install them from that folder:
+       dnf install ./primal-dcmtk-3*.x86_64.rpm ./primal-server-*.x86_64.rpm \
+                   ./primal-web-*.noarch.rpm mariadb-server
   2. Create the databases (primal, mirth_primal, primpsg) and the login.  primal_db creates them,
      or, on a server that already has them, backs them up and keeps their rows (see Updates):
        systemctl enable --now mariadb
@@ -24,19 +50,28 @@ New server
   4. Several servers sharing one database: give each a SERVERNAME= in /etc/primal/primal.db before
      starting it.  On a single server it may be left out and the hostname is used, unless the
      hostname is a generic one such as localhost.localdomain: then set SERVERNAME= as well.
-  5. systemctl enable --now prim_server
-  6. Set up receivers and destinations in the web interface (http://<server>/primal/).  Their folders
-     default to /var/opt/primal.
+  5. systemctl enable --now prim_server httpd php-fpm
+  6. The packages open no firewall ports.  Open the web server and each receiver's DICOM port:
+       firewall-cmd --permanent --add-service=http
+       firewall-cmd --permanent --add-port=104/tcp
+       firewall-cmd --reload
+  7. Log in to the web interface (http://<server>/primal/) as primal / primal and change that
+     password first.  Then set up receivers and destinations.  Their folders default to
+     /var/opt/primal.
+  Web logins and user changes are logged in PHP's error log (/var/log/php-fpm/www-error.log).
 
 Server set up by install.bash
-  The packages use the same folders as install.bash 22.  Before installing them, remove
+  The packages use the same folders as install.bash 22 and later.  Before installing them, remove
   /etc/systemd/system/prim_server.service (install.bash's copy, which would override the packaged one)
   and run systemctl daemon-reload.  A server still using /home/dicom is moved with migrate_layout.bash
-  from the PRIMAL source.
+  from the PRIMAL source.  Web users' receiver access is by receiver id (conf_rec): check each user's
+  receivers in Setup after the move.
 
 Updates
-  dnf upgrade primal-*   restarts prim_server.  primal.db, config.php, the sudo rule and DCMTK's .cfg
-  files keep local changes (a changed packaged version is saved next to them as .rpmnew).
+  Copy the new packages to the server and install them from that folder:
+       dnf upgrade ./primal-*.rpm
+  This restarts prim_server.  primal.db, config.php, the sudo rule and DCMTK's .cfg files keep local
+  changes (a changed packaged version is saved next to them as .rpmnew).
   When an update changes the database layout (install.sql), run afterwards:
        primal_db upgrade
   It stops prim_server (and Mirth Connect), backs up the three databases, loads the new layout and
