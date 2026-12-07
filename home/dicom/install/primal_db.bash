@@ -1,5 +1,5 @@
 #!/bin/bash
-#Version 1.00.02
+#Version 1.00.03
 #2026-12-07
 # Author:  Will Yonker
 # License GPLv3
@@ -98,14 +98,16 @@ fBackup()
 		[ $N -le 99 ] || fDie "Cannot create a backup folder in $BACKUP_ROOT."
 		BACKUP_DIR="$BACKUP_ROOT/${STAMP}_$N"
 	done
-	#Scheduled events are backed up too, unless the event scheduler is disabled in the server's settings
-	#(event_scheduler=DISABLED): then mysqldump can't list them (error 1577), and no event can run on this
-	#server anyway.  PRIMAL's own databases have none.
-	local EVENTS="--events"
-	if [ "$(fSql "SELECT @@GLOBAL.event_scheduler;" 2>/dev/null)" == "DISABLED" ]
+	#Scheduled events are backed up too, if MariaDB can list them.  It can't (error 1577, "event scheduler
+	#is disabled") when the scheduler is disabled in its settings, or when its own events table
+	#(mysql.event) is missing or damaged; event_scheduler may still say OFF then, so listing them is the
+	#test.  No event can run on such a server, and PRIMAL's own databases have none.
+	local EVENTS="--events" ERR
+	if ! ERR=$(mysql -N -B -e "SELECT COUNT(*) FROM information_schema.EVENTS;" 2>&1 >/dev/null)
 	then
 		EVENTS="--skip-events"
-		echo "  (The event scheduler is disabled on this server, so events are not backed up.)"
+		echo "  (MariaDB can't list scheduled events here, so they are not backed up: ${ERR##*: }"
+		echo "   If this server should have events, run mariadb-upgrade to repair MariaDB's own tables.)"
 	fi
 	for DB in $DBS
 	do
