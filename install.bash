@@ -46,6 +46,31 @@ then
     exit 1
 fi
 
+echo "Checking the permissions of the scripts this one runs"
+	#A copy that lost its execute permission (copied from Windows or a zip file, or checked out where git
+	#doesn't mark it executable) can't be run.  They are set to 775: read, write and run for the owner and
+	#group, read and run for others.  build_rpms.bash builds the packages; migrate_layout.bash is run by
+	#hand afterwards on a server that still has PRIMAL data under /home/dicom.
+	for SCRIPT in "$RPM_DIR/build_rpms.bash" "$CURDIR/migrate_layout.bash"
+	do
+		if [ ! -f "$SCRIPT" ]
+		then
+			echo "ERROR:  $SCRIPT is missing from this PRIMAL source.  Exiting..."
+			exit 1
+		fi
+		MODE=`stat -c '%a' "$SCRIPT"`
+		if [ "$MODE" != "775" ]
+		then
+			if chmod 775 "$SCRIPT"
+			then
+				echo "Set $SCRIPT to 775 (it was $MODE)."
+			else
+				echo "ERROR:  Could not set $SCRIPT to 775.  Exiting..."
+				exit 1
+			fi
+		fi
+	done
+
 echo "Checking SELinux status"
 	ISENABLED=`/usr/sbin/getenforce 2>&1`
 	if [ "$ISENABLED" != "Disabled" ]
