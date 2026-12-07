@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 1.00.01
-#2026-12-03
+#Version 1.00.02
+#2026-12-07
 # Author:  Will Yonker
 # License GPLv3
 #
@@ -98,6 +98,15 @@ fBackup()
 		[ $N -le 99 ] || fDie "Cannot create a backup folder in $BACKUP_ROOT."
 		BACKUP_DIR="$BACKUP_ROOT/${STAMP}_$N"
 	done
+	#Scheduled events are backed up too, unless the event scheduler is disabled in the server's settings
+	#(event_scheduler=DISABLED): then mysqldump can't list them (error 1577), and no event can run on this
+	#server anyway.  PRIMAL's own databases have none.
+	local EVENTS="--events"
+	if [ "$(fSql "SELECT @@GLOBAL.event_scheduler;" 2>/dev/null)" == "DISABLED" ]
+	then
+		EVENTS="--skip-events"
+		echo "  (The event scheduler is disabled on this server, so events are not backed up.)"
+	fi
 	for DB in $DBS
 	do
 		if ! fExists "$DB"
@@ -106,7 +115,7 @@ fBackup()
 			continue
 		fi
 		F="$BACKUP_DIR/$DB.sql.gz"
-		mysqldump --single-transaction --routines --triggers --events --hex-blob --complete-insert "$DB" | gzip > "$F" \
+		mysqldump --single-transaction --routines --triggers $EVENTS --hex-blob --complete-insert "$DB" | gzip > "$F" \
 			|| fDie "The backup of $DB failed (see above).  Nothing was changed."
 		zcat "$F" | tail -1 | grep -q '^-- Dump completed' || fDie "The backup of $DB ($F) is incomplete.  Nothing was changed."
 		echo "  $DB: $F ($(du -h "$F" | cut -f1))"
