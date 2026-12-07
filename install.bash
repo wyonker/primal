@@ -6,8 +6,8 @@
 
 # Installs or upgrades PRIMAL on this server from the PRIMAL source folder, through RPM packages:
 #   1. checks for the packages needed to build the RPMs and installs any that are missing
-#   2. asks for the DCMTK source (dcmtk-<version>.tar.gz), or, when an earlier run built DCMTK, whether to
-#      use that build again instead of compiling it (about 15 minutes)
+#   2. asks for the DCMTK source (dcmtk-<version>.tar.gz; one found in /opt is offered first), or, when an
+#      earlier run built DCMTK, whether to use that build again instead of compiling it (about 15 minutes)
 #   3. builds the RPMs on this server (packaging/rpm/build_rpms.bash --local; they are kept in
 #      packaging/rpm/out/local, to install on other servers of the same release)
 #   4. installs them (primal-dcmtk, primal-server, primal-web) and sets the server up: its name, the
@@ -172,8 +172,31 @@ echo "DCMTK ${DCMTK_VERSION} source"
 			break
 		fi
 	done
+	#A DCMTK source kept in /opt is offered before the path is asked for: each dcmtk*.tar.gz found there
+	#(three folders deep at most) that is this version, one at a time.  Only a "yes" uses one.
+	if [ -z "${PRIMAL_DCMTK_TGZ:-}" ]
+	then
+		while IFS= read -r -u 3 FOUND
+		do
+			if ! echo "${DCMTK_SHA256}  $FOUND" | sha256sum -c --status
+			then
+				echo "Found $FOUND, but it is not DCMTK ${DCMTK_VERSION} (its SHA-256 checksum does not match)."
+				continue
+			fi
+			echo "Found $FOUND (DCMTK ${DCMTK_VERSION}, checksum verified)."
+			ANSWER=""
+			read -p "Use it? {yes/no}: " ANSWER
+			ANSWER=`echo "$ANSWER"|tr '[:upper:]' '[:lower:]'`
+			if [ "$ANSWER" == "yes" ] || [ "$ANSWER" == "y" ]
+			then
+				DCMTK_TGZ="$FOUND"
+				echo "Using $DCMTK_TGZ."
+				break
+			fi
+		done 3< <(find /opt -maxdepth 3 -type f -name 'dcmtk*.tar.gz' 2>/dev/null | sort)
+	fi
 	LC=0
-	while [ $LC -lt 3 ]
+	while [ -z "$DCMTK_TGZ" ] && [ $LC -lt 3 ]
 	do
 		LC=$((LC+1))
 		if [ -n "${PRIMAL_DCMTK_TGZ:-}" ]
