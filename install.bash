@@ -1,19 +1,21 @@
 #!/bin/bash
-#Version 25
+#Version 26
 #2026-12-07
 # Author:  Will Yonker
 # License GPLv3
 
 # Installs or upgrades PRIMAL on this server from the PRIMAL source folder, through RPM packages:
 #   1. checks for the packages needed to build the RPMs and installs any that are missing
-#   2. asks for the DCMTK source (dcmtk-<version>.tar.gz; one found in /opt is offered first), or, when an
-#      earlier run built DCMTK, whether to use that build again instead of compiling it (about 15 minutes)
+#   2. offers to keep an installed primal-dcmtk, or to use DCMTK an earlier run built, instead of compiling
+#      DCMTK (about 15 minutes); otherwise asks for its source (dcmtk-<version>.tar.gz; one found in /opt
+#      is offered first)
 #   3. builds the RPMs on this server (packaging/rpm/build_rpms.bash --local; they are kept in
 #      packaging/rpm/out/local, to install on other servers of the same release)
 #   4. installs them (primal-dcmtk, primal-server, primal-web) and sets the server up: its name, the
 #      databases and their login, Mirth Connect, the web server and the firewall.
 # Run it again to upgrade: it builds the packages from the source as it is now and installs them.
-# For an unattended run, set PRIMAL_DCMTK_TGZ=<file>, PRIMAL_REUSE_DCMTK=yes or no, and PRIMAL_SERVERNAME=<name>.
+# For an unattended run, set PRIMAL_USE_INSTALLED_DCMTK and PRIMAL_REUSE_DCMTK (yes or no),
+# PRIMAL_DCMTK_TGZ=<file> and PRIMAL_SERVERNAME=<name>.
 #
 # Layout (version 22 and later):
 #   /opt/primal          programs: bin/ (prim_server and the DCMTK tools), lib64/, etc/dcmtk, share/,
@@ -139,52 +141,84 @@ echo "Checking for the packages needed to build and run PRIMAL"
 		echo "All of them are installed."
 	fi
 
-#DCMTK built by an earlier run of this script (same version, for this release) can be used again instead
-#of being compiled for about 15 minutes; prim_server is built either way.  Nothing is reused without a
-#"yes": PRIMAL_REUSE_DCMTK=yes or no answers it for an unattended run.
+#Asks a yes/no question ($1); the environment variable named $2, when set, answers it for an unattended
+#run.  Only "yes" counts: anything else is asked again, and after three tries (or a set variable that
+#isn't yes or no) the answer is no.  Returns 0 for yes.
+fAskYesNo()
+{
+	local ANSWER LC=0 PRESET="${!2:-}"
+	while [ $LC -lt 3 ]
+	do
+		LC=$((LC+1))
+		if [ -n "$PRESET" ]
+		then
+			ANSWER="$PRESET"
+		else
+			ANSWER=""
+			read -p "$1 {yes/no}: " ANSWER
+		fi
+		ANSWER=`echo "$ANSWER"|tr '[:upper:]' '[:lower:]'`
+		if [ "$ANSWER" == "yes" ]
+		then
+			return 0
+		elif [ "$ANSWER" == "no" ]
+		then
+			return 1
+		fi
+		echo "Please answer yes or no."
+		[ -z "$PRESET" ] || return 1
+	done
+	return 1
+}
+
+#DCMTK doesn't have to be compiled (about 15 minutes) every time.  Offered, in this order, each only with
+#a "yes":
+#  1. the primal-dcmtk already installed on this server (same DCMTK version, with primal-dcmtk-devel,
+#     which prim_server is built against): kept as it is; no DCMTK package is built or installed.
+#     PRIMAL_USE_INSTALLED_DCMTK=yes or no answers it for an unattended run.
+#  2. the DCMTK packages an earlier run of this script built (same version, for this release), in
+#     packaging/rpm/out/local: installed again.  PRIMAL_REUSE_DCMTK=yes or no answers it.
+#prim_server is built either way.
+USE_INSTALLED_DCMTK=0
 REUSE_DCMTK=0
+if rpm -q "primal-dcmtk-${DCMTK_VERSION}" >/dev/null 2>&1
+then
+	if rpm -q "primal-dcmtk-devel-${DCMTK_VERSION}" >/dev/null 2>&1
+	then
+		echo "`rpm -q "primal-dcmtk-${DCMTK_VERSION}"` is installed on this server (since `rpm -q --qf '%{INSTALLTIME:date}' "primal-dcmtk-${DCMTK_VERSION}"`)."
+		echo "Keep it (only prim_server is compiled, a minute or two), or build DCMTK again?"
+		if fAskYesNo "Use the installed DCMTK package?" PRIMAL_USE_INSTALLED_DCMTK
+		then
+			USE_INSTALLED_DCMTK=1
+			echo "Using the installed DCMTK package."
+		fi
+	else
+		echo "primal-dcmtk ${DCMTK_VERSION} is installed, but primal-dcmtk-devel (which prim_server is built against)"
+		echo "is not, so the installed package can't be used as it is."
+	fi
+fi
 DIST=`rpm --eval '%{?dist}'`
 OLD_DCMTK=`ls "$RPM_OUT"/primal-dcmtk-${DCMTK_VERSION}-*${DIST}.x86_64.rpm 2>/dev/null | head -1`
 OLD_DEVEL=`ls "$RPM_OUT"/primal-dcmtk-devel-${DCMTK_VERSION}-*${DIST}.x86_64.rpm 2>/dev/null | head -1`
-if [ -n "$OLD_DCMTK" ] && [ -n "$OLD_DEVEL" ]
+if [ $USE_INSTALLED_DCMTK -eq 0 ] && [ -n "$OLD_DCMTK" ] && [ -n "$OLD_DEVEL" ]
 then
 	echo "DCMTK ${DCMTK_VERSION} was built by this script before, on `rpm -qp --qf '%{BUILDTIME:date}' "$OLD_DCMTK" 2>/dev/null`:"
 	echo "  $OLD_DCMTK"
 	echo "Use that build again (only prim_server is compiled, a minute or two), or compile DCMTK again"
 	echo "(about 15 minutes)?"
-	LC=0
-	while [ $LC -lt 3 ]
-	do
-		LC=$((LC+1))
-		if [ -n "${PRIMAL_REUSE_DCMTK:-}" ]
-		then
-			ANSWER="$PRIMAL_REUSE_DCMTK"
-		else
-			ANSWER=""
-			read -p "Use the earlier DCMTK build? {yes/no}: " ANSWER
-		fi
-		ANSWER=`echo "$ANSWER"|tr '[:upper:]' '[:lower:]'`
-		if [ "$ANSWER" == "yes" ]
-		then
-			REUSE_DCMTK=1
-			break
-		elif [ "$ANSWER" == "no" ]
-		then
-			break
-		fi
-		echo "Please answer yes or no."
-		[ -z "${PRIMAL_REUSE_DCMTK:-}" ] || break
-	done
-	if [ $REUSE_DCMTK -eq 1 ]
+	if fAskYesNo "Use the earlier DCMTK build?" PRIMAL_REUSE_DCMTK
 	then
+		REUSE_DCMTK=1
 		echo "Using the earlier DCMTK build."
-	else
-		echo "DCMTK will be compiled again."
 	fi
+fi
+if [ $USE_INSTALLED_DCMTK -eq 0 ] && [ $REUSE_DCMTK -eq 0 ] && { rpm -q "primal-dcmtk-${DCMTK_VERSION}" >/dev/null 2>&1 || [ -n "$OLD_DCMTK" ]; }
+then
+	echo "DCMTK will be compiled again."
 fi
 
 DCMTK_TGZ=""
-if [ $REUSE_DCMTK -eq 0 ]
+if [ $REUSE_DCMTK -eq 0 ] && [ $USE_INSTALLED_DCMTK -eq 0 ]
 then
 echo "DCMTK ${DCMTK_VERSION} source"
 	#PRIMAL_DCMTK_TGZ=<file> answers this for an unattended run.  A file already here is offered first.
@@ -268,7 +302,10 @@ echo "Building the PRIMAL packages"
 	mkdir -p "$RPM_DIR/out"
 	#Measured on 4-core, 7 GB test servers: about 13 minutes (20 with two building on one host), almost all
 	#of it compiling DCMTK; with the earlier DCMTK build, under half a minute.
-	if [ $REUSE_DCMTK -eq 1 ]
+	if [ $USE_INSTALLED_DCMTK -eq 1 ]
+	then
+		echo "prim_server is compiled now, against the installed DCMTK package.  This takes a minute or two."
+	elif [ $REUSE_DCMTK -eq 1 ]
 	then
 		echo "prim_server is compiled now, against the earlier DCMTK build.  This takes a minute or two."
 	else
@@ -277,7 +314,10 @@ echo "Building the PRIMAL packages"
 	fi
 	echo "To follow it:  tail -f $BUILD_LOG"
 	BUILD_START=`date +%s`
-	if [ $REUSE_DCMTK -eq 1 ]
+	if [ $USE_INSTALLED_DCMTK -eq 1 ]
+	then
+		"$RPM_DIR/build_rpms.bash" --local --installed-dcmtk > "$BUILD_LOG" 2>&1
+	elif [ $REUSE_DCMTK -eq 1 ]
 	then
 		"$RPM_DIR/build_rpms.bash" --local --reuse-dcmtk > "$BUILD_LOG" 2>&1
 	elif [ -n "$DCMTK_TGZ" ]
@@ -292,17 +332,26 @@ echo "Building the PRIMAL packages"
 		echo "ERROR:  The packages did not build; the whole log is $BUILD_LOG.  Exiting..."
 		exit 1
 	fi
-	PKG_DCMTK=`ls "$RPM_OUT"/primal-dcmtk-${DCMTK_VERSION}-*.x86_64.rpm 2>/dev/null | head -1`
 	PKG_SERVER=`ls "$RPM_OUT"/primal-server-*.x86_64.rpm 2>/dev/null | head -1`
 	PKG_WEB=`ls "$RPM_OUT"/primal-web-*.noarch.rpm 2>/dev/null | head -1`
-	if [ -z "$PKG_DCMTK" ] || [ -z "$PKG_SERVER" ] || [ -z "$PKG_WEB" ]
+	#The packages to install: primal-dcmtk too, unless the installed one is kept.
+	PKGS=("$PKG_SERVER" "$PKG_WEB")
+	if [ $USE_INSTALLED_DCMTK -eq 0 ]
 	then
-		echo "ERROR:  The build did not leave the three packages in $RPM_OUT (log: $BUILD_LOG).  Exiting..."
-		exit 1
+		PKG_DCMTK=`ls "$RPM_OUT"/primal-dcmtk-${DCMTK_VERSION}-*.x86_64.rpm 2>/dev/null | head -1`
+		PKGS=("$PKG_DCMTK" "$PKG_SERVER" "$PKG_WEB")
 	fi
+	for PKG in "${PKGS[@]}"
+	do
+		if [ -z "$PKG" ]
+		then
+			echo "ERROR:  The build did not leave the packages in $RPM_OUT (log: $BUILD_LOG).  Exiting..."
+			exit 1
+		fi
+	done
 	BUILD_SECONDS=$(( `date +%s` - BUILD_START ))
 	echo "Built in $((BUILD_SECONDS / 60)) minutes $((BUILD_SECONDS % 60)) seconds (in $RPM_OUT):"
-	for PKG in "$PKG_DCMTK" "$PKG_SERVER" "$PKG_WEB"
+	for PKG in "${PKGS[@]}"
 	do
 		echo "  `basename "$PKG"`"
 	done
@@ -375,7 +424,7 @@ echo "Installing the PRIMAL packages"
 	#A package of the same version already installed (a rebuild) is reinstalled, so its files are replaced.
 	TOINSTALL=""
 	TOREINSTALL=""
-	for PKG in "$PKG_DCMTK" "$PKG_SERVER" "$PKG_WEB"
+	for PKG in "${PKGS[@]}"
 	do
 		if rpm -q "`rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$PKG" 2>/dev/null`" >/dev/null 2>&1
 		then

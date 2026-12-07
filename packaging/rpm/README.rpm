@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.00.03, 2026-12-07
+Version 1.00.04, 2026-12-07
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -32,10 +32,10 @@ Building the RPMs
   build_rpms.bash --local builds with rpmbuild on the machine itself instead (it needs the build
   requirements installed, and installs primal-dcmtk and -devel, with sudo unless run as root).
   install.bash (in the top folder) does all of this on the server it runs on: it installs the build
-  requirements, asks for the DCMTK source (or, after an earlier run, whether to use that DCMTK build
-  again instead of compiling it), builds with --local, installs the packages and sets the
-  server up (its name, the databases and their login, the web server).  The packages it builds stay
-  in packaging/rpm/out/local for other servers of the same release.
+  requirements, asks for the DCMTK source (or first whether to keep an installed primal-dcmtk, or to
+  use the DCMTK an earlier run built, instead of compiling it), builds with --local, installs the
+  packages and sets the server up (its name, the databases and their login, the web server).  The
+  packages it builds stay in packaging/rpm/out/local for other servers of the same release.
 
 New server
   1. Copy the three packages to the server and install them from that folder:

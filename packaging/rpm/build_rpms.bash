@@ -1,5 +1,5 @@
 #!/bin/bash
-#Version 1.00.02
+#Version 1.00.03
 #2026-12-07
 # Author:  Will Yonker
 # License GPLv3
@@ -18,6 +18,9 @@
 #   --reuse-dcmtk                                with --local: use the primal-dcmtk packages the last
 #                                                --local build left in out/local instead of compiling
 #                                                DCMTK again (only prim_server is built)
+#   --installed-dcmtk                            with --local: build prim_server against the
+#                                                primal-dcmtk and -devel installed on this machine;
+#                                                no DCMTK package is built
 #
 # mock: dnf install mock (EPEL) and add yourself to the mock group.  Results go to packaging/rpm/out/<target>/
 # (out/local/ with --local).
@@ -42,6 +45,7 @@ grep -q "^%global dcmtk_version $DCMTK_VERSION\$" "$HERE/primal.spec" || fDie "p
 
 LOCAL=0
 REUSE=0
+INSTALLED=0
 TARGETS=""
 DCMTK_GIVEN=""
 while [ $# -gt 0 ]
@@ -52,6 +56,7 @@ do
 			[ $# -ge 2 ] || fDie "--dcmtk needs the path to dcmtk-${DCMTK_VERSION}.tar.gz."
 			DCMTK_GIVEN="$2"; shift ;;
 		--reuse-dcmtk) REUSE=1 ;;
+		--installed-dcmtk) INSTALLED=1 ;;
 		-*) fDie "Unknown option $1" ;;
 		*) TARGETS="$TARGETS $1" ;;
 	esac
@@ -59,11 +64,28 @@ do
 done
 TARGETS=${TARGETS:-"almalinux-9-x86_64 almalinux-10-x86_64"}
 [ $REUSE -eq 0 ] || [ $LOCAL -eq 1 ] || fDie "--reuse-dcmtk works only with --local."
+[ $INSTALLED -eq 0 ] || [ $LOCAL -eq 1 ] || fDie "--installed-dcmtk works only with --local."
+[ $REUSE -eq 0 ] || [ $INSTALLED -eq 0 ] || fDie "Use --reuse-dcmtk or --installed-dcmtk, not both."
+#1 when DCMTK is not compiled in this build.
+SKIP_DCMTK=$(( REUSE + INSTALLED ))
 
 #--reuse-dcmtk: keep the primal-dcmtk packages an earlier --local build left in out/local (same DCMTK
 #version, built for this release) instead of compiling DCMTK again; only prim_server is built.
+#--installed-dcmtk: build prim_server against the primal-dcmtk and -devel already installed on this
+#machine (same DCMTK version); DCMTK packages an earlier build left in out/local are kept there.
 REUSE_DIR="$OUT/dcmtk-reuse"
-if [ $REUSE -eq 1 ]
+rm -rf "$REUSE_DIR"
+if [ $INSTALLED -eq 1 ]
+then
+	rpm -q "primal-dcmtk-${DCMTK_VERSION}" "primal-dcmtk-devel-${DCMTK_VERSION}" >/dev/null \
+		|| fDie "--installed-dcmtk: primal-dcmtk ${DCMTK_VERSION} and primal-dcmtk-devel ${DCMTK_VERSION} must both be installed."
+	echo "== Using the installed $(rpm -q "primal-dcmtk-${DCMTK_VERSION}") and $(rpm -q "primal-dcmtk-devel-${DCMTK_VERSION}")"
+	if ls "$OUT"/local/primal-dcmtk-*${DCMTK_VERSION}-*.rpm >/dev/null 2>&1
+	then
+		mkdir -p "$REUSE_DIR"
+		cp "$OUT"/local/primal-dcmtk-*${DCMTK_VERSION}-*.rpm "$REUSE_DIR/"
+	fi
+elif [ $REUSE -eq 1 ]
 then
 	DIST=$(rpm --eval '%{?dist}')
 	REUSE_RPM=$(ls "$OUT"/local/primal-dcmtk-${DCMTK_VERSION}-*${DIST}.x86_64.rpm 2>/dev/null | head -1)
@@ -80,7 +102,7 @@ mkdir -p "$TOP"/{SOURCES,SPECS,SRPMS,RPMS,BUILD,BUILDROOT}
 
 echo "== Sources"
 DCMTK_TGZ="$OUT/dcmtk-${DCMTK_VERSION}.tar.gz"
-if [ $REUSE -eq 1 ]
+if [ $SKIP_DCMTK -eq 1 ]
 then
 	: #DCMTK is not compiled, so its source isn't needed.
 elif [ -n "$DCMTK_GIVEN" ]
@@ -93,7 +115,7 @@ elif [ ! -e "$DCMTK_TGZ" ] && [ -e "$REPO/dcmtk-${DCMTK_VERSION}.tar.gz" ]
 then
 	cp "$REPO/dcmtk-${DCMTK_VERSION}.tar.gz" "$DCMTK_TGZ"
 fi
-if [ $REUSE -eq 0 ]
+if [ $SKIP_DCMTK -eq 0 ]
 then
 	if [ ! -e "$DCMTK_TGZ" ]
 	then
@@ -115,7 +137,7 @@ cp "$HERE/primal-dcmtk.spec" "$TOP/SPECS/"
 { echo "%global primal_version $VERSION"; cat "$HERE/primal.spec"; } > "$TOP/SPECS/primal.spec"
 
 echo "== Source RPMs"
-[ $REUSE -eq 1 ] || rpmbuild -bs --define "_topdir $TOP" "$TOP/SPECS/primal-dcmtk.spec" >/dev/null
+[ $SKIP_DCMTK -eq 1 ] || rpmbuild -bs --define "_topdir $TOP" "$TOP/SPECS/primal-dcmtk.spec" >/dev/null
 rpmbuild -bs --define "_topdir $TOP" "$TOP/SPECS/primal.spec" >/dev/null
 SRPM_DCMTK=$(ls "$TOP"/SRPMS/primal-dcmtk-*.src.rpm 2>/dev/null || true)
 SRPM_PRIMAL=$(ls "$TOP"/SRPMS/primal-${VERSION}-*.src.rpm)
@@ -129,6 +151,9 @@ then
 	then
 		#Installed so prim_server builds against it (nothing to do if these are installed already).
 		$SUDO dnf install -y "$REUSE_DIR"/primal-dcmtk-*.x86_64.rpm
+	elif [ $INSTALLED -eq 1 ]
+	then
+		: #prim_server builds against the installed primal-dcmtk-devel (checked above).
 	else
 		rpmbuild --rebuild --define "_topdir $TOP" "$SRPM_DCMTK"
 		$SUDO dnf install -y "$TOP"/RPMS/x86_64/primal-dcmtk-${DCMTK_VERSION}-*.rpm "$TOP"/RPMS/x86_64/primal-dcmtk-devel-${DCMTK_VERSION}-*.rpm
@@ -138,9 +163,9 @@ then
 	rm -rf "$DEST"; mkdir -p "$DEST"
 	find "$TOP/RPMS" -name '*.rpm' -exec cp {} "$DEST/" \;
 	cp "$TOP"/SRPMS/*.src.rpm "$DEST/"
-	if [ $REUSE -eq 1 ]
+	if [ -d "$REUSE_DIR" ]
 	then
-		cp "$REUSE_DIR"/*.rpm "$DEST/"
+		cp "$REUSE_DIR"/*.rpm "$DEST/" 2>/dev/null || true
 		rm -rf "$REUSE_DIR"
 	fi
 	echo "== Packages in $DEST"
