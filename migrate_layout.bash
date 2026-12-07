@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 1.00.00
-#2026-12-03
+#Version 1.00.01
+#2026-12-07
 # Author:  Will Yonker
 # License GPLv3
 #
@@ -19,13 +19,18 @@
 #   3. Updates the paths in the database: the receivers' folders (conf_rec), their destinations' archive
 #      folders (conf_send.send_arc_dir), and this server's study locations (receive.fullpath,
 #      image.ilocation, send.slocation).  Log paths under /home/dicom/logs become /var/log/primal.
-#   4. Starts prim_server.
+#   4. Removes the old .bash scripts in /home/dicom and its program folders (bin, scripts, install, ...),
+#      the old pipeline prim_server replaces; data folders are not searched.  First,
+#      any script this server's active script rules use that is only in /home/dicom/scripts is copied to
+#      /opt/primal/scripts, where prim_server runs them; if a copy fails, no scripts are removed.
+#   5. Starts prim_server.
 # Paths outside /home/dicom are left alone.  Running it again only does what is still left to do.
-# The old programs and scripts in /home/dicom are not touched.
+# The old programs other than the .bash scripts (bin, share, ...) are not touched.
 
 OLD_ROOT="/home/dicom"
 NEW_DATA="/var/opt/primal"
 NEW_LOGS="/var/log/primal"
+SCRIPT_DIR="/opt/primal/scripts"
 DBCONF="${PRIMAL_DB_CONF:-/etc/primal/primal.db}"
 LOG="/var/log/primal/migrate_layout.log"
 #Folders in /home/dicom that hold programs, not data.
@@ -249,6 +254,59 @@ OTHER=`fSql "SELECT DISTINCT p FROM (SELECT rec_dir p FROM conf_rec WHERE conf_r
 if [ -n "$OTHER" ]
 then
 	fLog "NOTE:  these folders are outside $OLD_ROOT and stay where they are: $OTHER"
+fi
+
+#The old bash pipeline (startup.bash, scp.bash, process.bash, ...) is replaced by prim_server; remove its
+#scripts.  First copy the scripts this server's script rules use to the folder prim_server runs them from.
+fLog "Checking the scripts this server's script rules use."
+RULESCRIPTS=`fSql "SELECT DISTINCT TRIM(p.proc_tag) FROM conf_proc p JOIN conf_rec r ON r.conf_rec_id = p.conf_rec_id
+	WHERE p.active = 1 AND p.proc_type = 'script' AND (p.conf_rec_id IN ($RECIDS) OR r.conf_name = '!Global!');"` \
+	|| fDie "Could not read the script rules (conf_proc)."
+SCRIPTFAILED=0
+for SCRIPT in $RULESCRIPTS
+do
+	case "$SCRIPT" in */*|.|..) continue ;; esac
+	if [ -f "$SCRIPT_DIR/$SCRIPT" ]
+	then
+		continue
+	fi
+	if [ ! -f "$OLD_ROOT/scripts/$SCRIPT" ]
+	then
+		fLog "NOTE:  a script rule runs $SCRIPT, but it is not in $SCRIPT_DIR or $OLD_ROOT/scripts."
+		continue
+	fi
+	if [ $DOIT -eq 0 ]
+	then
+		fLog "Would copy $OLD_ROOT/scripts/$SCRIPT to $SCRIPT_DIR (a script rule uses it)."
+		continue
+	fi
+	mkdir -p "$SCRIPT_DIR"
+	if cp -p "$OLD_ROOT/scripts/$SCRIPT" "$SCRIPT_DIR/$SCRIPT" && chown root:root "$SCRIPT_DIR/$SCRIPT" && chmod 755 "$SCRIPT_DIR/$SCRIPT"
+	then
+		fLog "Copied $OLD_ROOT/scripts/$SCRIPT to $SCRIPT_DIR (a script rule uses it)."
+	else
+		fLog "ERROR:  could not copy $OLD_ROOT/scripts/$SCRIPT to $SCRIPT_DIR."
+		SCRIPTFAILED=1
+	fi
+done
+#Only files, only in /home/dicom itself and its program folders (never a data folder); find doesn't follow links.
+OLDSCRIPTS=`{ find "$OLD_ROOT" -maxdepth 1 -name '*.bash' -type f
+	for NAME in $NOT_DATA; do [ -d "$OLD_ROOT/$NAME" ] && [ ! -L "$OLD_ROOT/$NAME" ] && find "$OLD_ROOT/$NAME" -name '*.bash' -type f; done
+	} 2>/dev/null | sort`
+if [ $SCRIPTFAILED -ne 0 ]
+then
+	fLog "ERROR:  the old .bash scripts in $OLD_ROOT were left in place, because a script could not be copied (see above)."
+elif [ -n "$OLDSCRIPTS" ]
+then
+	NOLD=`echo "$OLDSCRIPTS" | wc -l`
+	if [ $DOIT -eq 0 ]
+	then
+		fLog "Would remove $NOLD old .bash script(s) from $OLD_ROOT:"
+		echo "$OLDSCRIPTS" | sed 's/^/    /'
+	else
+		echo "$OLDSCRIPTS" | while read -r F; do rm -f "$F" && echo "`date '+%Y-%m-%d %H:%M:%S'`   Removed $F" >> "$LOG"; done
+		fLog "Removed $NOLD old .bash script(s) from $OLD_ROOT (listed in $LOG)."
+	fi
 fi
 
 if command -v restorecon >/dev/null 2>&1 && [ $DOIT -eq 1 ]
