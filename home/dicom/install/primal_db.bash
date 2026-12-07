@@ -1,5 +1,5 @@
 #!/bin/bash
-#Version 1.00.03
+#Version 1.00.04
 #2026-12-07
 # Author:  Will Yonker
 # License GPLv3
@@ -98,16 +98,30 @@ fBackup()
 		[ $N -le 99 ] || fDie "Cannot create a backup folder in $BACKUP_ROOT."
 		BACKUP_DIR="$BACKUP_ROOT/${STAMP}_$N"
 	done
-	#Scheduled events are backed up too, if MariaDB can list them.  It can't (error 1577, "event scheduler
-	#is disabled") when the scheduler is disabled in its settings, or when its own events table
-	#(mysql.event) is missing or damaged; event_scheduler may still say OFF then, so listing them is the
-	#test.  No event can run on such a server, and PRIMAL's own databases have none.
-	local EVENTS="--events" ERR
+	#Stored functions and procedures (routines) and scheduled events are backed up too, if MariaDB can list
+	#them; mysqldump stops if it can't.  It can't when MariaDB's own tables for them (mysql.proc,
+	#mysql.event) are missing, damaged or from an older version (errors such as 1728 or 1805, "the table
+	#is probably corrupted"), usually after MariaDB was upgraded, or its data copied, without running
+	#mariadb-upgrade; or, for events, when the scheduler is disabled in its settings (error 1577).
+	#Listing them, as mysqldump does, is the test.  PRIMAL's own databases have neither, so they are
+	#skipped then, with a note.
+	local ROUTINES="--routines" EVENTS="--events" ERR SKIPPED=""
+	if ! ERR=$(mysql -N -B -e "SHOW FUNCTION STATUS WHERE Db = 'mysql'; SHOW PROCEDURE STATUS WHERE Db = 'mysql';" 2>&1 >/dev/null)
+	then
+		ROUTINES="--skip-routines"
+		SKIPPED="stored functions and procedures"
+		echo "  (MariaDB can't list stored functions and procedures here: ${ERR##*: })"
+	fi
 	if ! ERR=$(mysql -N -B -e "SELECT COUNT(*) FROM information_schema.EVENTS;" 2>&1 >/dev/null)
 	then
 		EVENTS="--skip-events"
-		echo "  (MariaDB can't list scheduled events here, so they are not backed up: ${ERR##*: }"
-		echo "   If this server should have events, run mariadb-upgrade to repair MariaDB's own tables.)"
+		SKIPPED="${SKIPPED:+$SKIPPED and }scheduled events"
+		echo "  (MariaDB can't list scheduled events here: ${ERR##*: })"
+	fi
+	if [ -n "$SKIPPED" ]
+	then
+		echo "  So $SKIPPED are not backed up (PRIMAL's databases have none).  To repair MariaDB's own"
+		echo "  tables, run mariadb-upgrade and then systemctl restart mariadb."
 	fi
 	for DB in $DBS
 	do
@@ -117,7 +131,7 @@ fBackup()
 			continue
 		fi
 		F="$BACKUP_DIR/$DB.sql.gz"
-		mysqldump --single-transaction --routines --triggers $EVENTS --hex-blob --complete-insert "$DB" | gzip > "$F" \
+		mysqldump --single-transaction $ROUTINES --triggers $EVENTS --hex-blob --complete-insert "$DB" | gzip > "$F" \
 			|| fDie "The backup of $DB failed (see above).  Nothing was changed."
 		zcat "$F" | tail -1 | grep -q '^-- Dump completed' || fDie "The backup of $DB ($F) is incomplete.  Nothing was changed."
 		echo "  $DB: $F ($(du -h "$F" | cut -f1))"
