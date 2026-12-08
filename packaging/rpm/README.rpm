@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.00.05, 2026-12-08
+Version 1.00.06, 2026-12-08
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -41,17 +41,24 @@ New server
   1. Copy the three packages to the server and install them from that folder:
        dnf install ./primal-dcmtk-3*.x86_64.rpm ./primal-server-*.x86_64.rpm \
                    ./primal-web-*.noarch.rpm mariadb-server
-  2. Create the databases (primal, mirth_primal, primpsg) and the login.  primal_db creates them,
-     or, on a server that already has them, brings them up to date and keeps their rows (see Updates):
+  2. Create the databases (primal, mirth_primal, primpsg) and two logins: one for prim_server and
+     one for the web pages, so the web pages can be locked out on their own
+     (ALTER USER 'primal_web'@'localhost' ACCOUNT LOCK) while prim_server carries on.  primal_db
+     creates the databases, or, on a server that already has them, brings them up to date and keeps
+     their rows (see Updates):
        systemctl enable --now mariadb
        /opt/primal/bin/primal_db upgrade
        mysql -e "CREATE USER 'primal'@'localhost' IDENTIFIED BY '<password>';
                  GRANT ALL ON primal.* TO 'primal'@'localhost';
-                 GRANT ALL ON mirth_primal.* TO 'primal'@'localhost';"
+                 GRANT ALL ON mirth_primal.* TO 'primal'@'localhost';
+                 CREATE USER 'primal_web'@'localhost' IDENTIFIED BY '<another password>';
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON primal.* TO 'primal_web'@'localhost';"
      With Mirth Connect, also grant its login the HL7 database:
        mysql -e "GRANT ALL ON mirth_primal.* TO 'mirth'@'localhost';"
-  3. Put that login in /etc/primal/primal.db (DBUSER, DBPASS) and in
-     /var/www/html/primal/config.php ($DBUser, $DBPass, $DBName).
+  3. Put the first login in /etc/primal/primal.db (DBUSER, DBPASS) and the second in
+     /var/www/html/primal/config.php ($DBUser, $DBPass, and $DBName = "primal"), along with the LDAP
+     settings.  The web pages show a "Not set up yet" page until config.php has a login.  Don't use
+     MariaDB's root login in either file: the web pages can't log in as root without a password.
   4. Several servers sharing one database: give each a SERVERNAME= in /etc/primal/primal.db before
      starting it.  On a single server it may be left out and the hostname is used, unless the
      hostname is a generic one such as localhost.localdomain: then set SERVERNAME= as well.

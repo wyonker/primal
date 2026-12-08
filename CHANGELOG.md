@@ -16,7 +16,7 @@ two headings:
 
 - *Database* – the database step this version adds, if any (see below).
 - *Upgrade notes* – anything to do by hand on an existing server, such as editing primal.db or
-  running newsetup.php.  If there is nothing, leave it out.
+  config.php.  If there is nothing, leave it out.
 
 **Database changes.** The database's layout has a version, DBVER: a whole number in the `config`
 table.  `primal_db upgrade` (run by install.bash) only changes the database when its DBVER is older
@@ -66,6 +66,48 @@ finds one.
   marked failed.  Before, it was marked sent, and the study was moved to sent_dir, although nothing
   was sent.  This covered types 2 (SCP) and 3 (FTP), which are not implemented, and `dicom`, the
   install.sql default.
+
+- install.bash 28 leaves the firewall alone.  It used to add rules to firewalld's `internal` zone and
+  then stop and disable firewalld; on later runs it printed "Waiting on dbus connection... /
+  FirewallD is not running" six times.
+
+- install.bash 28 keeps the database logins it finds, and gives prim_server and the web pages separate
+  logins, so the web can be locked out (`ALTER USER primal_web@localhost ACCOUNT LOCK`) while
+  prim_server carries on.
+  - Before: it asked for a username and password on every run and wrote them into primal.db, and
+    it never set up the web pages' login.  Run with no answers, it set DBUSER and DBPASS to empty and
+    gave MariaDB's anonymous login (no name, no password) all privileges on `primal` and
+    `mirth_primal`.
+  - prim_server (primal.db) gets all privileges on `primal` and `mirth_primal`; its default login is
+    `primal`.  The web pages (config.php) get only SELECT, INSERT, UPDATE and DELETE on `primal`;
+    their default login is `primal_web`.
+  - For each file:
+    - a login that works is kept (config.php's is tried as apache, the way the web pages connect, so
+      root with no password, which only works for programs running as root, does not count)
+    - a login that is set but doesn't work is given access (created, or its password set to the
+      file's, and granted), and the file is left as it is
+    - primal.db with no login: install.bash asks, or uses `PRIMAL_DBUSER`/`PRIMAL_DBPASS`, or the
+      login `primal` with a generated password
+    - config.php with no login, or with prim_server's login: it gets `primal_web` with a generated
+      password
+  - It removes any access to the PRIMAL databases that the anonymous login has.
+  - It never writes MariaDB's own logins (`root`, `mysql`, `mariadb.sys`) into either file, and
+    never creates them or changes their password.  One that someone put in a file by hand is kept if
+    it works, even if both files name it.
+  - The database must be `primal`: install.bash stops if primal.db's `DBNAME` is anything else, warns
+    if config.php's `$DBName` is, and never grants any other database.
+
+- The web pages no longer write config.php.  newsetup.php (shown while config.php has no login) and
+  error.php (shown when the login in config.php doesn't work) had forms that anyone could submit,
+  with no login.  They took any login, including root, and wrote what was typed into config.php
+  unchecked, so a form could put PHP code into it.  Only config.php being read-only to the web
+  server (root:apache 0640) stopped them.  Both pages now say to run install.bash, or to edit
+  config.php by hand.  error.php's form also put the database password into the page.
+  README.rpm's manual steps now set up the two logins.
+
+**Upgrade notes:** install.bash no longer turns firewalld off, and it no longer turns it back on
+either.  A server it set up before still has firewalld stopped and disabled.  To run it, enable it
+and open the web server and each receiver's DICOM port (see packaging/rpm/README.rpm).
 
 **Database:** DBVER 3 → 4, step `db/004.sql`:
 - adds `receive.group_puid` and the indexes `group_puid` and `studyID`

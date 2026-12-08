@@ -1,5 +1,5 @@
 #!/bin/bash
-#Version 27
+#Version 28
 #2026-12-08
 # Author:  Will Yonker
 # License GPLv3
@@ -12,10 +12,13 @@
 #   3. builds the RPMs on this server (packaging/rpm/build_rpms.bash --local; they are kept in
 #      packaging/rpm/out/local, to install on other servers of the same release)
 #   4. installs them (primal-dcmtk, primal-server, primal-web) and sets the server up: its name, the
-#      databases and their login, Mirth Connect, the web server and the firewall.
+#      databases and their login, Mirth Connect and the web server.  It leaves the firewall alone: open
+#      the web server and each receiver's DICOM port yourself if firewalld is running (see
+#      packaging/rpm/README.rpm).
 # Run it again to upgrade: it builds the packages from the source as it is now and installs them.
 # For an unattended run, set PRIMAL_USE_INSTALLED_DCMTK and PRIMAL_REUSE_DCMTK (yes or no),
-# PRIMAL_DCMTK_TGZ=<file> and PRIMAL_SERVERNAME=<name>.
+# PRIMAL_DCMTK_TGZ=<file>, PRIMAL_SERVERNAME=<name>, and PRIMAL_DBUSER and PRIMAL_DBPASS (the database login
+# to set up when neither /etc/primal/primal.db nor the web config.php has one).
 #
 # Layout (version 22 and later):
 #   /opt/primal          programs: bin/ (prim_server and the DCMTK tools), lib64/, etc/dcmtk, share/,
@@ -595,66 +598,262 @@ then
 	rm -f "$SUDOTMP"
 fi
 
-echo "Modifying Firewalld"
-	firewall-cmd --zone=internal --add-service=http
-	firewall-cmd --zone=internal --add-port=104/tcp
-	firewall-cmd --zone=internal --add-port=2002/tcp
-	firewall-cmd --permanent --zone=internal --add-service=http
-	firewall-cmd --permanent --zone=internal --add-port=104/tcp
-	firewall-cmd --permanent --zone=internal --add-port=2002/tcp
-
-echo "Yea well, firewalld must die anyway..."
-	systemctl disable firewalld
-	systemctl stop firewalld
-
 echo "Restarting Apache"
 	#php-fpm runs the pages; httpd starts it too, but it is enabled in its own right.
 	systemctl enable httpd.service php-fpm.service
 	systemctl restart php-fpm.service httpd.service
 
-echo "Setting up DB access for background process"
-	ISCLEAN=0
-	LC=0
-	while [ $ISCLEAN -lt 1 ] && [ $LC -lt 3 ]
-	do
-		clear
-		echo "Please enter the username for DB access"
-		read USER_INPUT
-		ISCLEAN=`echo "$USER_INPUT"|grep -c -E "^[a-zA-Z0-9]+$"`
-		if [ $ISCLEAN -lt 1 ]
-		then
-			echo "Error:  Username can only be alpha or numeric characters."
-			sleep 3
-		fi
-		LC=$((LC+1))
-	done
-
-	ISCLEAN=0
-	LC=0
-	while [ $ISCLEAN -lt 1 ] && [ $LC -lt 3 ]
-	do
-		clear
-		echo "Please enter the password for DB access"
-		read USER_INPUT2
-		ISCLEAN=`echo "$USER_INPUT2"|grep -c -E "^[a-zA-Z0-9]+$"`
-		if [ $ISCLEAN -lt 1 ]
-		then
-			echo "Error:  Password can only be alpha or numeric characters."
-			sleep 3
-		fi
-		LC=$((LC+1))
-	done
-
-	echo "grant all privileges on primal.* to '$USER_INPUT'@'localhost' identified by '$USER_INPUT2' with grant option;"|mysql -u root
-	#prim_server reads the HL7 database with the same login.
-	echo "grant all privileges on mirth_primal.* to '$USER_INPUT'@'localhost' with grant option;"|mysql -u root
-	#Mirth Connect writes HL7 results with its own login, when it has one.
-	if [ "`echo "SELECT COUNT(*) FROM mysql.user WHERE user = 'mirth' AND host = 'localhost';"|mysql -u root -N`" -gt 0 ]
+#The database logins.  prim_server and the web pages each have their own, so the web can be locked out
+#(ALTER USER <login> ACCOUNT LOCK, or REVOKE) while prim_server carries on:
+#  - prim_server's: DBUSER and DBPASS in /etc/primal/primal.db.  All privileges on primal and
+#    mirth_primal (it also reads the HL7 results there).  Default login primal.
+#  - the web pages': $DBUser and $DBPass in config.php.  Only SELECT, INSERT, UPDATE and DELETE on primal:
+#    the pages read and change rows, nothing else.  Default login primal_web.
+#For each file:
+#  - its login works (it can read the primal database): left as it is
+#  - it has a login that doesn't work: that login is given access (created, or its password set to the
+#    one in the file, and granted), and the file is left as it is
+#  - it has no login (empty, or config.php's placeholder "test"): a login is set up for it.  For primal.db
+#    it is asked for, or, with no one to ask, PRIMAL_DBUSER (default primal) with PRIMAL_DBPASS (default
+#    a generated password).  For config.php it is primal_web with a generated password.
+#  - config.php has the same login as primal.db: config.php gets primal_web instead, so the two stay
+#    apart.  Unless it is one of MariaDB's own logins someone put in both by hand: then both are left.
+#Nothing here ever writes MariaDB's own logins (root, mysql, mariadb.sys) into either file, or creates or
+#changes them; one put in a file by hand is kept if it works.  Logins are only given access on this server
+#(DBHOST localhost or 127.0.0.1).  The database must be primal (DBNAME, $DBName): it is the one PRIMAL
+#creates and upgrades, and nothing else is ever granted.
+PRIMAL_DB_FILE=/etc/primal/primal.db
+PRIMAL_WEB_CONF=/var/www/html/primal/config.php
+#KEY= from primal.db.
+fDbConf() { sed -n "s/^[[:space:]]*$1[[:space:]]*=//p" "$PRIMAL_DB_FILE" 2>/dev/null | tr -d '\r' | head -1; }
+#$Name = "value"; from config.php, with PHP's \\, \" and \$ undone.
+fWebConf()
+{
+	local V
+	V=`sed -n "s/^[[:space:]]*\\\$$1[[:space:]]*=[[:space:]]*\"\(.*\)\";.*/\1/p" "$PRIMAL_WEB_CONF" 2>/dev/null | head -1`
+	V=${V//\\\\/$'\001'}
+	V=${V//\\\"/\"}
+	V=${V//\\\$/\$}
+	printf '%s' "${V//$'\001'/\\}"
+}
+#Sets KEY=value in primal.db (value $2, taken as it is).  The file keeps its owner and mode.
+fSetDbConf()
+{
+	local TMP
+	TMP=`mktemp` || return 1
+	V="$2" awk -v k="$1" 'BEGIN { v = ENVIRON["V"] }
+		$0 ~ "^[[:space:]]*" k "[[:space:]]*=" { if(!done) print k "=" v; done = 1; next }
+		{ print }
+		END { if(!done) print k "=" v }' "$PRIMAL_DB_FILE" > "$TMP" && cat "$TMP" > "$PRIMAL_DB_FILE"
+	local RC=$?
+	rm -f "$TMP"
+	return $RC
+}
+#Sets $Name = "value"; in config.php (value $2, escaped for PHP).  The file keeps its owner and mode.
+fSetWebConf()
+{
+	local TMP E="$2"
+	E=${E//\\/\\\\}
+	E=${E//\"/\\\"}
+	E=${E//\$/\\\$}
+	TMP=`mktemp` || return 1
+	V="$E" awk -v k="$1" 'BEGIN { v = ENVIRON["V"] }
+		$0 ~ "^[[:space:]]*\\$" k "[[:space:]]*=" { if(!done) print "    $" k " = \"" v "\";"; done = 1; next }
+		{ print }' "$PRIMAL_WEB_CONF" > "$TMP" && cat "$TMP" > "$PRIMAL_WEB_CONF"
+	local RC=$?
+	rm -f "$TMP"
+	return $RC
+}
+#Can login $1 with password $2 read database $3 on host $4?  Only that login is tried (--no-defaults: not
+#root's own settings).  $5 web: tried as apache, as the web pages run (MariaDB lets a program running as
+#root in as root without a password, but not apache), otherwise as root, as prim_server runs.
+fLoginWorks()
+{
+	[ -n "$1" ] || return 1
+	if [ "${5:-}" == "web" ] && id apache >/dev/null 2>&1
 	then
-		echo "grant all privileges on mirth_primal.* to 'mirth'@'localhost' with grant option;"|mysql -u root
+		MYSQL_PWD="$2" runuser -u apache -- mysql --no-defaults -h "${4:-localhost}" -u "$1" -N -B -e "SELECT 1 FROM config LIMIT 1;" "${3:-primal}" >/dev/null 2>&1
+	else
+		MYSQL_PWD="$2" mysql --no-defaults -h "${4:-localhost}" -u "$1" -N -B -e "SELECT 1 FROM config LIMIT 1;" "${3:-primal}" >/dev/null 2>&1
 	fi
-	#prim_server reads the database login from primal.db.
-	sed -i "s/^DBUSER=.*/DBUSER=$USER_INPUT/; s/^DBPASS=.*/DBPASS=$USER_INPUT2/" /etc/primal/primal.db
+}
+#$1 quoted for SQL inside '...'.
+fSqlQ() { local S=${1//\\/\\\\}; printf '%s' "${S//\'/\\\'}"; }
+#Is $1 one of MariaDB's own logins (or empty)?
+fOwnLogin() { case "$1" in root|mysql|mariadb.sys|"") return 0 ;; esac; return 1; }
+#A generated password: 24 letters and digits.
+fNewPassword() { tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24; }
+#Gives login $1 (password $2) access on host $4, then checks that it works.  $5 is server (all privileges on
+#primal and mirth_primal) or web (SELECT, INSERT, UPDATE, DELETE on primal).  $3 is the database the file
+#names, which must be primal.
+fGrantLogin()
+{
+	local U=$1 P=$2 D=${3:-primal} H=${4:-localhost} ROLE=$5 GH UQ
+	case "$H" in
+		localhost|"") GH=localhost ;;
+		127.0.0.1) GH=127.0.0.1 ;;
+		*) echo "  It is a login on $H, not this server: give it access there."; return 1 ;;
+	esac
+	if fOwnLogin "$U"
+	then
+		echo "  Not changing MariaDB's own login '$U': PRIMAL needs a login of its own."
+		return 1
+	fi
+	if [ "$D" != "primal" ]
+	then
+		echo "  Not granting the database '$D': PRIMAL's database is primal."
+		return 1
+	fi
+	UQ="'`fSqlQ "$U"`'@'$GH'"
+	if [ "$ROLE" == "web" ]
+	then
+		mysql -e "CREATE USER IF NOT EXISTS $UQ IDENTIFIED BY '`fSqlQ "$P"`'; ALTER USER $UQ IDENTIFIED BY '`fSqlQ "$P"`';
+			GRANT SELECT, INSERT, UPDATE, DELETE ON primal.* TO $UQ;" || return 1
+	else
+		mysql -e "CREATE USER IF NOT EXISTS $UQ IDENTIFIED BY '`fSqlQ "$P"`'; ALTER USER $UQ IDENTIFIED BY '`fSqlQ "$P"`';
+			GRANT ALL PRIVILEGES ON primal.* TO $UQ; GRANT ALL PRIVILEGES ON mirth_primal.* TO $UQ;" || return 1
+	fi
+	fLoginWorks "$U" "$P" primal "$H" "$ROLE"
+}
+
+echo "Checking the database logins"
+	#install.bash 27 and earlier, run with no answers to its login questions, gave MariaDB's anonymous login
+	#(no name, no password) the PRIMAL databases: take that back.
+	mysql -N -B -e "SELECT host, db FROM mysql.db WHERE user = '' AND db IN ('primal', 'mirth_primal', 'primpsg');" | while read -r AHOST ADB
+	do
+		echo "  Removing the anonymous login's access to $ADB (from an earlier install run with no login given)"
+		mysql -e "REVOKE ALL PRIVILEGES ON \`$ADB\`.* FROM ''@'`fSqlQ "$AHOST"`';" 2>/dev/null
+		mysql -e "REVOKE GRANT OPTION ON \`$ADB\`.* FROM ''@'`fSqlQ "$AHOST"`';" 2>/dev/null
+	done
+
+	PUSER=`fDbConf DBUSER`; PPASS=`fDbConf DBPASS`; PNAME=`fDbConf DBNAME`; PHOST=`fDbConf DBHOST`
+	PNAME=${PNAME:-primal}; PHOST=${PHOST:-localhost}
+	WUSER=`fWebConf DBUser`; WPASS=`fWebConf DBPass`; WNAME=`fWebConf DBName`; WHOST=`fWebConf DBHost`
+	WHOST=${WHOST:-localhost}
+	#config.php as packaged ("test") has no login yet.
+	if [ "$WUSER" == "test" ]
+	then
+		WUSER=""
+	fi
+	#PRIMAL's database is primal: prim_server must use it.
+	if [ "$PNAME" != "primal" ]
+	then
+		echo "Error:  DBNAME in $PRIMAL_DB_FILE is '$PNAME', but PRIMAL's database is primal.  Set DBNAME=primal,"
+		echo "then run this again.  Exiting..."
+		exit 1
+	fi
+
+	#1. prim_server's login (primal.db).
+	if [ -n "$PUSER" ]
+	then
+		if fLoginWorks "$PUSER" "$PPASS" "$PNAME" "$PHOST"
+		then
+			echo "  primal.db: the login $PUSER works; kept."
+		else
+			echo "  primal.db: the login $PUSER cannot read the primal database; giving it access."
+			if ! fGrantLogin "$PUSER" "$PPASS" "$PNAME" "$PHOST" server
+			then
+				echo "Error:  Could not give $PUSER access to primal.  Fix DBUSER and DBPASS in $PRIMAL_DB_FILE, then run this again.  Exiting..."
+				exit 1
+			fi
+			echo "  primal.db: $PUSER has access now."
+		fi
+	else
+		#No login: ask, or use PRIMAL_DBUSER / PRIMAL_DBPASS, or primal and a generated password.
+		PUSER=${PRIMAL_DBUSER:-}
+		PPASS=${PRIMAL_DBPASS:-}
+		if [ -n "$PUSER" ] && fOwnLogin "$PUSER"
+		then
+			echo "Error:  PRIMAL_DBUSER is MariaDB's own login $PUSER; PRIMAL needs a login of its own.  Exiting..."
+			exit 1
+		fi
+		if [ -z "$PUSER" ] && [ -t 0 ]
+		then
+			for LC in 1 2 3
+			do
+				read -p "Database login for prim_server [primal]: " PUSER
+				PUSER=${PUSER:-primal}
+				[[ "$PUSER" =~ ^[A-Za-z0-9_]{1,32}$ ]] && ! fOwnLogin "$PUSER" && [ "$PUSER" != "$WUSER" ] && break
+				echo "  Use letters, digits and _ only (up to 32): a login of PRIMAL's own (not root or mysql), not the"
+				echo "  web pages' login."
+				PUSER=""
+			done
+			for LC in 1 2 3
+			do
+				read -s -p "Its password (leave empty to generate one): " PPASS
+				echo
+				[ -z "$PPASS" ] || [[ "$PPASS" =~ ^[A-Za-z0-9]{8,64}$ ]] && break
+				echo "  Use 8 to 64 letters and digits."
+				PPASS=""
+			done
+		fi
+		PUSER=${PUSER:-primal}
+		if [ -z "$PPASS" ]
+		then
+			PPASS=`fNewPassword`
+			echo "  Generated a password for the database login $PUSER (it is in $PRIMAL_DB_FILE)."
+		fi
+		PNAME=primal; PHOST=localhost
+		if ! fGrantLogin "$PUSER" "$PPASS" "$PNAME" "$PHOST" server
+		then
+			echo "Error:  Could not set up the database login $PUSER.  Exiting..."
+			exit 1
+		fi
+		fSetDbConf DBUSER "$PUSER" && fSetDbConf DBPASS "$PPASS" && fSetDbConf DBNAME "$PNAME" && fSetDbConf DBHOST "$PHOST" \
+			|| { echo "Error:  Could not write $PRIMAL_DB_FILE.  Exiting..."; exit 1; }
+		echo "  primal.db: set up the database login $PUSER."
+	fi
+
+	#2. The web pages' login (config.php), apart from prim_server's.
+	if [ ! -e "$PRIMAL_WEB_CONF" ]
+	then
+		echo "  config.php: not found ($PRIMAL_WEB_CONF); is primal-web installed?"
+	elif [ -n "$WUSER" ] && [ "$WNAME" != "primal" ]
+	then
+		echo "  config.php: WARNING: \$DBName is '$WNAME', but PRIMAL's database is primal.  Not changed and nothing"
+		echo "  granted; set \$DBName = \"primal\"; in $PRIMAL_WEB_CONF."
+	elif [ -n "$WUSER" ] && [ "$WUSER" == "$PUSER" ] && fOwnLogin "$WUSER"
+	then
+		#Put in both files by hand: left as it is.
+		echo "  config.php: WARNING: the web pages use MariaDB's own login $WUSER, as prim_server does.  Left as it is;"
+		echo "  give config.php a login of its own to be able to lock the web pages out on their own."
+	elif [ -n "$WUSER" ] && [ "$WUSER" != "$PUSER" ]
+	then
+		if fLoginWorks "$WUSER" "$WPASS" "$WNAME" "$WHOST" web
+		then
+			echo "  config.php: the login $WUSER works; kept."
+		else
+			echo "  config.php: the login $WUSER cannot read the primal database; giving it access."
+			if fGrantLogin "$WUSER" "$WPASS" "$WNAME" "$WHOST" web
+			then
+				echo "  config.php: $WUSER has access now."
+			else
+				echo "  config.php: WARNING: could not give $WUSER access; fix \$DBUser and \$DBPass in $PRIMAL_WEB_CONF."
+			fi
+		fi
+	else
+		#No login, or prim_server's: the web pages get their own, primal_web.
+		if [ -n "$WUSER" ]
+		then
+			echo "  config.php: the web pages use prim_server's login $WUSER; giving them their own."
+		fi
+		NEWWUSER=primal_web
+		[ "$NEWWUSER" != "$PUSER" ] || NEWWUSER=primal_www
+		NEWWPASS=`fNewPassword`
+		if fGrantLogin "$NEWWUSER" "$NEWWPASS" primal localhost web \
+			&& fSetWebConf DBHost localhost && fSetWebConf DBUser "$NEWWUSER" && fSetWebConf DBPass "$NEWWPASS" && fSetWebConf DBName primal
+		then
+			echo "  config.php: set up the database login $NEWWUSER for the web pages (password generated, in $PRIMAL_WEB_CONF)."
+		else
+			echo "  config.php: WARNING: could not set up the web pages' login $NEWWUSER."
+		fi
+	fi
+
+	#Mirth Connect writes HL7 results with its own login, when it has one.
+	if [ "`mysql -N -e "SELECT COUNT(*) FROM mysql.user WHERE user = 'mirth' AND host = 'localhost';"`" -gt 0 ]
+	then
+		mysql -e "GRANT ALL PRIVILEGES ON mirth_primal.* TO 'mirth'@'localhost';"
+	fi
 
 #Open file and process limits (added once).
 grep -q "^fs.file-max = 100000$" /etc/sysctl.conf || echo "fs.file-max = 100000" >> /etc/sysctl.conf
