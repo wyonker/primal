@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.00.19
+	//Version 1.00.22
 	//2026-12-08
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -139,6 +139,7 @@ $strDestNote = '<p><b>Warning: rule order.</b> Rules with Destination 0 change t
 $strRulesNote = $strNoteStart . 'Rule conditions and rule order: <a href="#" onclick="document.getElementById(\'rulesNotes\').showModal(); return false;">click here to see</a>'
 	. '<dialog id="rulesNotes" style="max-width:40em; font-size:medium; white-space:normal; text-align:left" onclick="if(event.target === this) this.close();">'
 	. Rule_Notes_HTML() . $strDestNote
+	. '<p><a href="rules_help.php" target="_blank">The full guide to rules</a>: every action, how they work together, rule order and examples.</p>'
 	. '<p style="text-align:right"><button type="button" onclick="this.closest(\'dialog\').close();">Close</button></p>'
 	. '</dialog>' . $strNoteEnd;
 
@@ -390,64 +391,19 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			echo "Query = " . $strQuery . "<br>";
 			exit();
 		}
-	} elseif(isset($_POST['btnAddR'])) {
+	} elseif(isset($_POST['btnAddR']) || isset($_POST['btnUpdateR'])) {
 		$intReturn = fValidateInput(1, $_POST['proc_name']);
 		if($intReturn == 1) {
 			echo "Error:  Invalid input for Rule Name...<br>";
 			exit();
 		}
-		$arrSearch = array("\\", '"');
-		$strProcType = str_replace($arrSearch, "", $_POST['proc_type']);
-		$strProcTag = str_replace($arrSearch, "", $_POST['proc_tag']);
-		$strQuery = "INSERT INTO conf_proc SET ";
-		$strQuery .= "proc_name = '" . $_POST['proc_name'] . "', ";
-		$strQuery .= "proc_type = '" . $strProcType . "', ";
-		$strQuery .= "proc_tag = '" . $strProcTag . "', ";
-		$strQuery .= "proc_operator = '" . $_POST['proc_operator'] . "', ";
-		$strQuery .= "proc_cond = '" . $_POST['proc_cond'] . "', ";
-		$strQuery .= "proc_action = '" . $_POST['proc_action'] . "', ";
-		$strQuery .= "proc_action_value = '" . $_POST['proc_action_value'] . "', ";
-		$strQuery .= "proc_order = '" . $_POST['proc_order'] . "', ";
-		$strQuery .= "proc_dest = '" . $_POST['proc_dest'] . "', ";
-		$strQuery .= "active = '" . $_POST['proc_active'] . "', ";
-		$strQuery .= "conf_rec_id = '" . $_POST['conf_rec_id'] . "';";
-
-		$result = mysqli_query($conn, $strQuery);
-		if($result) {
+		//Saved exactly as typed (prepared statement): a regex's backslashes and quotes are kept.
+		$bAdd = isset($_POST['btnAddR']);
+		$strError = fSaveRule($conn, $bAdd ? 0 : (int)$_POST['conf_proc_id'], $_POST);
+		if($strError == '') {
 			header("Location: setup.php");
 		} else {
-			echo "Error adding record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
-			exit();
-		}
-	} elseif(isset($_POST['btnUpdateR'])) {
-		$intReturn = fValidateInput(1, $_POST['proc_name']);
-		if($intReturn == 1) {
-			echo "Error:  Invalid input for Rule Name...<br>";
-			exit();
-		}
-		$arrSearch = array("\\", '"');
-		$strProcType = str_replace($arrSearch, "", $_POST['proc_type']);
-		$strProcTag = str_replace($arrSearch, "", $_POST['proc_tag']);
-		$strQuery = "UPDATE conf_proc SET ";
-		$strQuery .= "proc_name = '" . $_POST['proc_name'] . "', ";
-		$strQuery .= "proc_type = '" . $strProcType . "', ";
-		$strQuery .= "proc_tag = '" . $strProcTag . "', ";
-		$strQuery .= "proc_operator = '" . $_POST['proc_operator'] . "', ";
-		$strQuery .= "proc_cond = '" . $_POST['proc_cond'] . "', ";
-		$strQuery .= "proc_action = '" . $_POST['proc_action'] . "', ";
-		$strQuery .= "proc_action_value = '" . $_POST['proc_action_value'] . "', ";
-		$strQuery .= "proc_order = '" . $_POST['proc_order'] . "', ";
-		$strQuery .= "proc_dest = '" . $_POST['proc_dest'] . "', ";
-		$strQuery .= "active = '" . $_POST['proc_active'] . "' ";
-		$strQuery .= "WHERE conf_proc_id = '" . $_POST['conf_proc_id'] . "' limit 1;";
-
-		$result = mysqli_query($conn, $strQuery);
-		if($result) {
-			header("Location: setup.php");
-		} else {
-			echo "Error updating record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
+			echo "Error " . ($bAdd ? "adding" : "updating") . " rule: " . htmlspecialchars($strError) . "<br>";
 			exit();
 		}
 	} elseif(isset($_POST['btnDeleteR'])) {
@@ -460,6 +416,39 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			echo "Query = " . $strQuery . "<br>";
 			exit();
 		}
+	} elseif(isset($_POST['btnMoveRule'])) {
+		//The up and down buttons in the rule list: swap the rule with the one before or after it, in the order
+		//prim_server runs a receiver's rules (Order, then the order they were added), after numbering the
+		//receiver's rules 1, 2, 3... in that order, so rules with the same Order can be moved too.
+		$arrMove = explode(':', (string)$_POST['btnMoveRule'], 2);
+		$intMoveRule = (int)$arrMove[0];
+		$strMoveDir = $arrMove[1] ?? '';
+		$arrIds = array();
+		$stmt = mysqli_prepare($conn, "SELECT p.conf_proc_id FROM conf_proc p JOIN conf_proc m ON m.conf_rec_id = p.conf_rec_id "
+			. "WHERE m.conf_proc_id = ? ORDER BY p.proc_order, p.conf_proc_id");
+		mysqli_stmt_bind_param($stmt, 'i', $intMoveRule);
+		mysqli_stmt_execute($stmt);
+		mysqli_stmt_bind_result($stmt, $intId);
+		while(mysqli_stmt_fetch($stmt)) {
+			$arrIds[] = $intId;
+		}
+		mysqli_stmt_close($stmt);
+		$intPos = array_search($intMoveRule, $arrIds);
+		if($intPos !== false) {
+			$intOther = ($strMoveDir == 'up') ? $intPos - 1 : $intPos + 1;
+			if(isset($arrIds[$intOther])) {
+				$arrIds[$intPos] = $arrIds[$intOther];
+				$arrIds[$intOther] = $intMoveRule;
+			}
+			$stmt = mysqli_prepare($conn, "UPDATE conf_proc SET proc_order = ? WHERE conf_proc_id = ?");
+			foreach($arrIds as $intIndex => $intId) {
+				$intOrder = $intIndex + 1;
+				mysqli_stmt_bind_param($stmt, 'ii', $intOrder, $intId);
+				mysqli_stmt_execute($stmt);
+			}
+			mysqli_stmt_close($stmt);
+		}
+		header("Location: setup.php" . ((($_POST['back'] ?? '') == 'defaults') ? "?action=defaults" : ""));
 	} elseif(isset($_POST['btnAddD'])) {
 		$intReturn = fValidateInput(1, $_POST['send_name']);
 		if($intReturn == 1) {
@@ -579,11 +568,34 @@ if((!isset($_GET['rec'])) && (!isset($_GET['rule'])) && (!isset($_GET['dest'])))
 	//Now let's show the routes.
 	echo "<tr>";
 	foreach($arrRec as &$rec) {
-		$strQuery = "SELECT conf_proc_id, proc_name FROM conf_proc WHERE conf_rec_id = " . $rec . ";";
+		//In the order prim_server runs them (Destination 0 rules before each destination's own), with buttons to
+		//move a rule up or down (btnMoveRule).
+		$strQuery = "SELECT conf_proc_id, proc_name, proc_dest, active FROM conf_proc WHERE conf_rec_id = " . $rec . " ORDER BY proc_order, conf_proc_id;";
 		$result = mysqli_query($conn, $strQuery);
 		echo '<td><div id="rec"><br><br>';
+		$intRuleCount = mysqli_num_rows($result);
+		$intRuleNum = 0;
+		if($intRuleCount > 0) {
+			echo '<form method="post" action="setup.php' . (($_GET['action'] ?? '') == 'defaults' ? '?action=defaults' : '') . '" style="margin:0">';
+			echo '<input type="hidden" name="back" value="' . htmlspecialchars($_GET['action'] ?? '') . '" />';
+		}
 		while($row = mysqli_fetch_assoc($result)) {
-			echo '<a href="/primal/setup.php?action=Rule&rec=' . $rec . '&rule=' . $row['conf_proc_id'] . '">' . $row['proc_name'] . '</a><br>';
+			$intRuleNum++;
+			$strId = (int)$row['conf_proc_id'];
+			echo '<button type="submit" name="btnMoveRule" value="' . $strId . ':up" title="Move up"' . ($intRuleNum == 1 ? ' disabled' : '') . ' style="padding:0 0.3em">&#9650;</button>';
+			echo '<button type="submit" name="btnMoveRule" value="' . $strId . ':down" title="Move down"' . ($intRuleNum == $intRuleCount ? ' disabled' : '') . ' style="padding:0 0.3em">&#9660;</button> ';
+			echo '<a href="/primal/setup.php?action=Rule&rec=' . $rec . '&rule=' . $strId . '">' . htmlspecialchars($row['proc_name']) . '</a>';
+			if((int)$row['proc_dest'] != 0) {
+				echo ' <small>(destination ' . (int)$row['proc_dest'] . ')</small>';
+			}
+			if($row['active'] != 1) {
+				echo ' <small>(not active)</small>';
+			}
+			echo '<br>';
+		}
+		if($intRuleCount > 0) {
+			echo '</form>';
+			echo '<small><a href="rules_help.php">How rules work</a></small><br>';
 		}
 		echo '<div id="rec"><a href="/primal/setup.php?action=Rule&rec=' . $rec . '&rule=0">Add Rule</a></div></td>';
 	}
@@ -811,7 +823,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<input type="hidden" name="proc_result" id="proc_result" value ="' . $row["proc_tag"] . '" />';
 		echo '<table border="1">';
 		echo '<tr><td>' . 'Rule Name:</td>';
-		echo '<td><input type="text" name="proc_name" value ="' . $row["proc_name"] . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_name" value="' . htmlspecialchars($row["proc_name"], ENT_QUOTES) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="proc_type">Rule type:</label></td><td>';
 		echo '<select name="proc_type" id="proc_type" onchange="jsFunction(this.value);">';
 		echo '<option value="tag"';
@@ -847,7 +859,7 @@ if($_GET['action'] == 'Rec') {
 		echo '</select></td></tr>';
 		if ($row["proc_type"] == "tag") {
 			echo '<tr><td>' . '<span id="heading">Tag ID:</span></td>';
-			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" value="' . $row["proc_tag"] . '"></span></td></tr>';
+			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" value="' . htmlspecialchars($row["proc_tag"], ENT_QUOTES) . '"></span></td></tr>';
 		} elseif ($row["proc_type"] == "date") {
 			echo '<tr><td>' . '<span id="heading">Date:</span></td>';
 			echo '<td><span id="proc_tag1"><input type="date" name="proc_tag" value="' . $row["proc_tag"] . '"></span></td></tr>';
@@ -868,14 +880,14 @@ if($_GET['action'] == 'Rec') {
 			echo '</span></td></tr>';
 		} elseif ($row["proc_type"] == "hl7") {
 			echo '<tr><td>' . '<span id="heading">HL7:</span></td>';
-			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" value="' . $row["proc_tag"] . '"></span></td></tr>';
+			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" value="' . htmlspecialchars($row["proc_tag"], ENT_QUOTES) . '"></span></td></tr>';
 		}
 		echo '<tr><td>' . '<label for="proc_operator">Operator Type:</label></td><td>';
 		echo '<select name="proc_operator" id="proc_operator">';
 		echo fOperatorOptions($row['proc_operator']);
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Rule Condition (<a href="setup_test.php?action=Rule&rec=' . $_GET['rec'] . '&rule=' . $_GET['rule'] . '">test</a>):</td>';
-		echo '<td><input type="text" name="proc_cond" value ="' . $row["proc_cond"] . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_cond" value="' . htmlspecialchars($row["proc_cond"], ENT_QUOTES) . '" /></td></tr>';
 		echo $strRulesNote;
 		echo '<tr><td>' . '<label for="proc_action">Action Type:</label></td><td>';
 		echo '<select name="proc_action" id="proc_action">';
@@ -893,7 +905,7 @@ if($_GET['action'] == 'Rec') {
 		if($row["proc_action"] == 3) {
 			echo ' selected';
 		}
-		echo '>Skip</option>';
+		echo '>Stop</option>';
 		echo '<option value="4"';
 		if($row["proc_action"] == 4) {
 			echo ' selected';
@@ -916,7 +928,7 @@ if($_GET['action'] == 'Rec') {
 		echo '>Modify</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Action Value:</td>';
-		echo '<td><input type="text" name="proc_action_value" value ="' . $row["proc_action_value"] . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_action_value" value="' . htmlspecialchars($row["proc_action_value"], ENT_QUOTES) . '" /></td></tr>';
 		echo '<tr><td>' . 'Order:</td>';
 		echo '<td><input type="text" name="proc_order" value ="' . $row["proc_order"] . '" /></td></tr>';
 		echo '<tr><td>' . 'Destination (0 for all):</td>';
@@ -973,7 +985,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<select name="proc_action" id="proc_action">';
 		echo '<option value="1">Pass</option>';
 		echo '<option value="2">Drop</option>';
-		echo '<option value="3">Skip</option>';
+		echo '<option value="3">Stop</option>';
 		echo '<option value="4">Error</option>';
 		echo '<option value="5">Send</option>';
 		echo '<option value="6">Jump</option>';
@@ -1293,6 +1305,44 @@ if($_GET['action'] == 'Rec') {
 Display_Footer();
 echo '</BODY>';
 echo '</HTML>';
+
+//Add a rule (intRuleId 0) or update one, from the rule form's fields.  Text fields are saved exactly as
+//typed, through a prepared statement: before, they were put into the SQL as they were, so MariaDB took a
+//backslash in a regex as an escape and dropped it (^(DOE)\^(.*) was saved as ^(DOE)^(.*)), and a quote
+//broke the save.  Returns '' or the error.
+function fSaveRule($conn, $intRuleId, $arrPost) {
+	$strName = (string)($arrPost['proc_name'] ?? '');
+	$strType = (string)($arrPost['proc_type'] ?? '');
+	$strTag = (string)($arrPost['proc_tag'] ?? '');
+	$strOperator = (string)($arrPost['proc_operator'] ?? '');
+	$strCond = (string)($arrPost['proc_cond'] ?? '');
+	$strAction = (string)($arrPost['proc_action'] ?? '');
+	$strActionValue = (string)($arrPost['proc_action_value'] ?? '');
+	$intOrder = (int)($arrPost['proc_order'] ?? 1);
+	$intDest = (int)($arrPost['proc_dest'] ?? 0);
+	$intActive = (int)($arrPost['proc_active'] ?? 1);
+	$strFields = "proc_name = ?, proc_type = ?, proc_tag = ?, proc_operator = ?, proc_cond = ?, proc_action = ?, "
+		. "proc_action_value = ?, proc_order = ?, proc_dest = ?, active = ?";
+	try {
+		if($intRuleId == 0) {
+			$intRec = (int)($arrPost['conf_rec_id'] ?? 0);
+			$stmt = mysqli_prepare($conn, "INSERT INTO conf_proc SET " . $strFields . ", conf_rec_id = ?");
+			mysqli_stmt_bind_param($stmt, 'sssssssiiii', $strName, $strType, $strTag, $strOperator, $strCond, $strAction,
+				$strActionValue, $intOrder, $intDest, $intActive, $intRec);
+		} else {
+			$stmt = mysqli_prepare($conn, "UPDATE conf_proc SET " . $strFields . " WHERE conf_proc_id = ? LIMIT 1");
+			mysqli_stmt_bind_param($stmt, 'sssssssiiii', $strName, $strType, $strTag, $strOperator, $strCond, $strAction,
+				$strActionValue, $intOrder, $intDest, $intActive, $intRuleId);
+		}
+		if(!$stmt || !mysqli_stmt_execute($stmt)) {
+			return mysqli_error($conn);
+		}
+		mysqli_stmt_close($stmt);
+	} catch(mysqli_sql_exception $e) {
+		return $e->getMessage();
+	}
+	return '';
+}
 
 function fValidateInput($intType, $strUserInput) {
 	if($intType == 1) {

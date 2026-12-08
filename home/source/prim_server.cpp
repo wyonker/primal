@@ -87,7 +87,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.05.05";
+const std::string strVersionNum = "4.05.06";
 const std::string strVersionDate = "2026-12-08";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -1584,7 +1584,8 @@ bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey) {
 }
 
 //Rule functions work on one file.  They return 1 if they changed the file (so it must be read again
-//before the next rule), 0 if not, and -1 on an error.
+//before the next rule), 0 if not, -1 on an error, and for fApplyFileRules 2 for Pass, 3 for Drop and 4 for
+//Stop.
 
 int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, DcmDataset* pDataset) {
     std::string strLogMessage, strTagValue;
@@ -1646,6 +1647,19 @@ int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& f
         strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " set (" + rule.strTag + ") from '" + strTagValue + "' to '" + strNewValue + "'.";
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
         return 1;
+    }
+    //Pass, Drop and Stop are acted on by fApplyFileRules (see FileMarks).
+    if(rule.strAction == "1") {
+        //Logged by fApplyFileRules, which decides whether it counts.
+        return 2;
+    }
+    if(rule.strAction == "2") {
+        //Logged by fApplyFileRules, which decides whether it counts.
+        return 3;
+    }
+    if(rule.strAction == "3") {
+        fWriteLog(strPUID + " PROC " + rule.strName + " file " + strFilename + " Stop: no more rules for this file.", "/var/log/primal/primal.log");
+        return 4;
     }
     strLogMessage = strPUID + " PROC " + rule.strName + " has an action of " + rule.strAction + " which is not supported.  Skipping.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -1977,10 +1991,50 @@ static std::vector<fs::path> fListDcmFiles(const fs::path& dirPath) {
     return vecFiles;
 }
 
+//What Stop, Pass and Drop rules have said about a study's files, by file name, across all the runs of rules
+//for one folder: setStopped, the files a Stop rule matched (no more rules run on them); setDecided, the files
+//a Pass or Drop rule has matched, and setDropped, those of them a Drop rule matched.  The first Pass or Drop
+//that matches a file decides whether it is sent: later ones are ignored.  Neither ends the file's rules: the
+//rules after them (Modify, Stop) still run.  A destination's copy starts from the shared study's marks, so
+//its own rules can't undo a Pass or Drop for all destinations.  When all the rules for the folder have run,
+//fDropMarkedFiles takes the dropped files out.
+struct FileMarks {
+    std::set<std::string> setStopped;
+    std::set<std::string> setDecided;
+    std::set<std::string> setDropped;
+};
+
+//Take the files marked dropped out of a folder: each is renamed <name>.dropped in the same folder.  It stays
+//with the study (moved to out_dir and sent_dir, aged out with it), but it is no longer a .dcm file, so it is
+//never sent (dcmsend sends *.dcm; the archive send skips .dropped files).  Returns false if one can't be
+//renamed (that file would still be sent).
+static bool fDropMarkedFiles(const std::string& strPUID, const fs::path& dirPath, const FileMarks& marks) {
+    bool bAllOK = true;
+    for(const std::string& strFilename : marks.setDropped) {
+        fs::path filePath = dirPath / strFilename;
+        if(!fs::is_regular_file(filePath)) {
+            continue;   //A script rule removed or renamed it.
+        }
+        fs::path droppedPath = filePath;
+        droppedPath += ".dropped";
+        std::error_code ec;
+        fs::rename(filePath, droppedPath, ec);
+        if(ec) {
+            fWriteLog(strPUID + " PROC Drop failed: cannot rename " + filePath.string() + " to " + droppedPath.filename().string() + ": " + ec.message(), "/var/log/primal/primal.log");
+            bAllOK = false;
+        } else {
+            fWriteLog(strPUID + " PROC Dropped " + filePath.string() + ": renamed to " + droppedPath.filename().string() + "; it is not sent.", "/var/log/primal/primal.log");
+        }
+    }
+    return bAllOK;
+}
+
 //Run per-file rules (tag, date...), in the order given, on every .dcm file in one folder.  A rule that
 //fails on any file (file unreadable, dcmodify failed, regex hit its limit) makes this return false; the
 //remaining files and rules still run, so every problem is in the log.
-static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules) {
+//marks carries each file's Stop and Drop from one run of rules to the next (after a script rule, or on a
+//destination's copy); see FileMarks.
+static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, FileMarks& marks) {
     std::string strLogMessage;
     std::vector<fs::path> vecFiles = fListDcmFiles(dirPath);
     strLogMessage = strPUID + " PROC Applying " + std::to_string(vecRules.size()) + " rule(s) to " + std::to_string(vecFiles.size()) + " file(s) in " + dirPath.string();
@@ -1989,6 +2043,9 @@ static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath,
     bool bAllOK = true;
     for(const fs::path& filePath : vecFiles) {
         const std::string strFilename = filePath.filename().string();
+        if(marks.setStopped.count(strFilename)) {
+            continue;   //A Stop rule matched it earlier (logged then).
+        }
         //Read each file once, and again only after a rule changes it.
         std::unique_ptr<DcmFileFormat> pFile;
         bool bReadFailed = false;
@@ -2027,7 +2084,22 @@ static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath,
                 strLogMessage = strPUID + " PROC " + rule.strName + " unknown processing type: '" + rule.strType + "'";
                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
             }
-            if(intReturn == 1) {
+            if(intReturn == 2 || intReturn == 3) {
+                //Pass (2) or Drop (3): the first one to match decides; the rules go on either way.
+                if(marks.setDecided.count(strFilename)) {
+                    fWriteLog(strPUID + " PROC " + rule.strName + " file " + strFilename + " ignored: an earlier rule already "
+                              + (marks.setDropped.count(strFilename) ? "dropped" : "passed") + " it.", "/var/log/primal/primal.log");
+                } else {
+                    marks.setDecided.insert(strFilename);
+                    if(intReturn == 3) {
+                        marks.setDropped.insert(strFilename);   //Taken out at the end (fDropMarkedFiles).
+                    }
+                    fWriteLog(strPUID + " PROC " + rule.strName + " file " + strFilename + (intReturn == 3 ? " Drop: it will not be sent." : " Pass: it will be sent."), "/var/log/primal/primal.log");
+                }
+            } else if(intReturn == 4) {
+                marks.setStopped.insert(strFilename);
+                break;              //Stop: the rest of the rules are not run on this file.
+            } else if(intReturn == 1) {
                 pFile.reset();      //The file changed: read it again for the next rule.
             } else if(intReturn < 0) {
                 bAllOK = false;
@@ -2043,13 +2115,15 @@ static void fRecordNewFiles(MYSQL* mconnect, const std::string& strPUID, const f
 //per-file rules goes through every .dcm file (fApplyFileRules), and each script rule runs once for the
 //folder at its place in the order (fRuleScript), so later rules see what the script did.  intDest is 0
 //for the shared study, else the destination.  If a script ran on the shared study, any DICOM files it
-//added are recorded in the database.  Returns false if any rule failed (all rules still run).
-static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, int intDest) {
+//added are recorded in the database.  Returns false if any rule failed (all rules still run).  marks:
+//the files' Stop and Drop (fApplyFileRules); a script rule still runs, as it works on the folder.
+static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, int intDest,
+                        FileMarks& marks) {
     bool bAllOK = true, bScriptRan = false;
     std::vector<const ProcRule*> vecFileRules;
     auto runFileRules = [&]() {
         if(!vecFileRules.empty()) {
-            bAllOK = fApplyFileRules(strPUID, dirPath, vecFileRules) && bAllOK;
+            bAllOK = fApplyFileRules(strPUID, dirPath, vecFileRules, marks) && bAllOK;
             vecFileRules.clear();
         }
     };
@@ -2072,50 +2146,79 @@ static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::p
     return bAllOK;
 }
 
-//Would any of these rules change a file in this folder?  Checks each Modify (action 7) tag rule's
-//condition against every file as it is now.  This is exact: within a run of rules, the first change
-//to a file must come from a rule that matches the file's current state.  Returns 1 (yes, and logs
-//which rule and file), 0 (no), or -1 on an error (logged).
+//Would a destination's own rules make its copy of the study differ from the shared study?  Goes through
+//each file's tag rules in order, against the file as it is now, from the shared study's marks: a Modify
+//that matches and would give a new value is a change; the first Pass or Drop that matches decides whether the
+//file is sent (only if the shared study's rules haven't), and a file dropped here but sent by the shared study is a change;
+//a Stop that matches ends the file's rules.  This is exact: within a run of rules, the first change to a
+//file must come from a rule that matches the file's current state.  Files the shared study's rules stopped
+//get no more rules, so they are left out.
+//Returns 1 (yes, and logs which rule and file), 0 (no), or -1 on an error (logged).
 //A script rule may change anything, so it always counts as a change.  Other rule types that can
 //change files must be added here when they are implemented.
-static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules) {
+static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, const FileMarks& marks) {
     for(const ProcRule* pRule : vecRules) {
         if(pRule->strType == "script") {
             fWriteLog(strPUID + " PROC " + pRule->strName + " is a script rule, which may change files.", "/var/log/primal/primal.log");
             return 1;
         }
     }
-    std::vector<const ProcRule*> vecModify;
+    std::vector<const ProcRule*> vecTagRules;
+    bool bAnyChange = false;
     for(const ProcRule* pRule : vecRules) {
-        if(pRule->bUsable && pRule->strType == "tag" && pRule->strAction == "7") {
-            vecModify.push_back(pRule);
+        if(pRule->bUsable && pRule->strType == "tag" && (pRule->strAction == "1" || pRule->strAction == "2" || pRule->strAction == "3" || pRule->strAction == "7")) {
+            vecTagRules.push_back(pRule);
+            bAnyChange = bAnyChange || pRule->strAction != "3";
         }
     }
-    if(vecModify.empty()) {
+    if(!bAnyChange) {
         return 0;
     }
     for(const fs::path& filePath : fListDcmFiles(dirPath)) {
+        const std::string strFilename = filePath.filename().string();
+        if(marks.setStopped.count(strFilename)) {
+            continue;
+        }
         DcmFileFormat fileFormat;
         std::string strError;
         if(!fLoadDcmFile(filePath, fileFormat, strError)) {
-            fWriteLog(strPUID + " PROC file " + filePath.filename().string() + " " + strError, "/var/log/primal/primal.log");
+            fWriteLog(strPUID + " PROC file " + strFilename + " " + strError, "/var/log/primal/primal.log");
             return -1;
         }
-        for(const ProcRule* pRule : vecModify) {
+        const bool bDroppedShared = marks.setDropped.count(strFilename) > 0;
+        bool bDropped = bDroppedShared;
+        bool bDecided = marks.setDecided.count(strFilename) > 0;   //Only the first Pass or Drop counts.
+        for(const ProcRule* pRule : vecTagRules) {
             std::string strTagValue;
             if(!fGetDcmValue(fileFormat.getDataset(), pRule->tagKey, strTagValue)) {
                 continue;
             }
             try {
-                if(fRuleCondMatch(pRule->strOp, pRule->pRegexCond.get(), pRule->strCond, strTagValue)
-                   && fRuleNewValue(pRule->strOp, pRule->pRegexCond.get(), strTagValue, pRule->strActionValue) != strTagValue) {
-                    fWriteLog(strPUID + " PROC " + pRule->strName + " would change " + filePath.filename().string() + " (value '" + strTagValue + "').", "/var/log/primal/primal.log");
+                if(!fRuleCondMatch(pRule->strOp, pRule->pRegexCond.get(), pRule->strCond, strTagValue)) {
+                    continue;
+                }
+                if(pRule->strAction == "3") {
+                    break;      //Stop: no more rules for this file.
+                }
+                if(pRule->strAction == "1" || pRule->strAction == "2") {
+                    if(!bDecided) {
+                        bDecided = true;
+                        bDropped = (pRule->strAction == "2");
+                    }
+                    continue;
+                }
+                if(fRuleNewValue(pRule->strOp, pRule->pRegexCond.get(), strTagValue, pRule->strActionValue) != strTagValue) {
+                    fWriteLog(strPUID + " PROC " + pRule->strName + " would change " + strFilename + " (value '" + strTagValue + "').", "/var/log/primal/primal.log");
                     return 1;
                 }
             } catch(const PrimRegexError& e) {
-                fWriteLog(strPUID + " PROC " + pRule->strName + " file " + filePath.filename().string() + " condition regex '" + pRule->strCond + "' failed while matching: " + e.what(), "/var/log/primal/primal.log");
+                fWriteLog(strPUID + " PROC " + pRule->strName + " file " + strFilename + " condition regex '" + pRule->strCond + "' failed while matching: " + e.what(), "/var/log/primal/primal.log");
                 return -1;
             }
+        }
+        if(bDropped != bDroppedShared) {
+            fWriteLog(strPUID + " PROC The destination's rules would " + (bDropped ? "drop " : "send ") + strFilename + ", which the shared study " + (bDropped ? "sends." : "drops."), "/var/log/primal/primal.log");
+            return 1;
         }
     }
     return 0;
@@ -3329,9 +3432,12 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
         return false;
     }
 
-    //Step 2: all-destination rules on the study itself.
+    //Step 2: all-destination rules on the study itself.  marks: each file's Stop and Drop (FileMarks).  The
+    //dropped files are only taken out at the end, after the destination copies are made, so a destination's
+    //own rules still see them (and can pass them).
+    FileMarks marks;
     if(!vecShared.empty()) {
-        if(!fApplyRules(mconnect, strPUID, studyPath, vecShared, 0)) {
+        if(!fApplyRules(mconnect, strPUID, studyPath, vecShared, 0, marks)) {
             fWriteLog(strPUID + " PROC One or more rules failed; see the messages above.", "/var/log/primal/primal.log");
             return false;
         }
@@ -3341,7 +3447,7 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
     for(const auto& destRules : mapDestRules) {
         const int intDest = destRules.first;
         const std::string strDestLabel = "destination " + std::to_string(intDest);
-        int intWould = fRulesWouldModify(strPUID, studyPath, destRules.second);
+        int intWould = fRulesWouldModify(strPUID, studyPath, destRules.second, marks);
         if(intWould < 0) {
             bAllOK = false;
             continue;
@@ -3356,9 +3462,16 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
         }
         fs::copy(studyPath, copyPath, fs::copy_options::recursive);
         fWriteLog(strPUID + " PROC Copied " + studyPath.string() + " to " + copyPath.string() + " for " + strDestLabel + ".", "/var/log/primal/primal.log");
-        if(!fApplyRules(mconnect, strPUID, copyPath, destRules.second, intDest)) {
+        FileMarks destMarks = marks;    //Each copy starts from the shared study's Stops and Drops.
+        if(!fApplyRules(mconnect, strPUID, copyPath, destRules.second, intDest, destMarks)) {
             bAllOK = false;
         }
+        if(!fDropMarkedFiles(strPUID, copyPath, destMarks)) {
+            bAllOK = false;
+        }
+    }
+    if(!fDropMarkedFiles(strPUID, studyPath, marks)) {
+        bAllOK = false;
     }
     if(!bAllOK) {
         fWriteLog(strPUID + " PROC One or more rules failed; see the messages above.", "/var/log/primal/primal.log");
@@ -3457,16 +3570,27 @@ void fProcess() {
                         fWriteLog(strPUID + " SEND  WARNING: receiver " + fRecIdFromPUID(strPUID) + " has no active send destinations configured; moving the study to sent_dir unsent.", "/var/log/primal/primal.log");
                         fMoveStudyToSent(mconnect, strPUID, strPservername);
                     }
+                    long lngQueued = 0;
                     for(const SendDest& dest : (lngScriptSends > 0 ? std::vector<SendDest>() : vecDests)) {
                         //slocation: the folder this destination gets, i.e. its own copy if processing made one.
                         fs::path sendPath = fs::path(dirs.strOutDir) / (strPUID + "." + std::to_string(dest.intId));
                         if(!fs::is_directory(sendPath)) {
                             sendPath = fs::path(dirs.strOutDir) / strPUID;
                         }
+                        //Drop rules may have taken every file out of what this destination gets.
+                        if(fs::is_directory(sendPath) && fListDcmFiles(sendPath).empty()) {
+                            fWriteLog(strPUID + " PROC WARNING: Drop rules took out every file for destination " + std::to_string(dest.intId) + " (" + dest.strName + "); nothing queued for it.", "/var/log/primal/primal.log");
+                            continue;
+                        }
                         fProcQuery(mconnect, "INSERT INTO send SET puid=\"" + strPUID + "\", servername=\"" + strPservername + "\", tdestnum=" + std::to_string(dest.intId)
                                              + ", tdest=\"" + fSqlEscape(mconnect, fTrunc(dest.strName, 64)) + "\", slocation=\"" + fSqlEscape(mconnect, sendPath.string())
                                              + "\", tstartsend=NOW(), complete=0;");
                         fWriteLog(strPUID + " PROC Queued for sending to destination " + std::to_string(dest.intId) + " (" + dest.strName + ") from " + sendPath.string() + ".", "/var/log/primal/primal.log");
+                        lngQueued++;
+                    }
+                    if(lngScriptSends == 0 && !vecDests.empty() && lngQueued == 0) {
+                        fWriteLog(strPUID + " SEND  WARNING: every file was dropped by rules; nothing to send.  Moving the study to sent_dir.", "/var/log/primal/primal.log");
+                        fMoveStudyToSent(mconnect, strPUID, strPservername);
                     }
                 } else {
                     //Mark it finished with an error so it isn't retried every second, and don't send it.
@@ -4225,6 +4349,7 @@ void fSend() {
                                     for (const auto& entry : fs::directory_iterator(strLocation)) {
                                         if (!entry.is_regular_file()) continue;
                                         if (entry.path().extension() == ".enc") continue;
+                                        if (entry.path().extension() == ".dropped") continue;   //Taken out by a Drop rule.
                                         try {
                                             std::string strEnc = mkSession.encryptFile(entry.path().string());
                                             vecEnc.push_back(fs::path(strEnc));

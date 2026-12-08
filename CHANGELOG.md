@@ -143,9 +143,39 @@ finds one.
   under Rule Condition, which opens them in a pop-up.  setup_test.php's rule test does the same with its
   rule-condition and action-rule (PCRE2 replacement) notes.
 
-**Upgrade notes:** install.bash no longer turns firewalld off, and it no longer turns it back on
-either.  A server it set up before still has firewalld stopped and disabled.  To run it, enable it
-and open the web server and each receiver's DICOM port (see packaging/rpm/README.rpm).
+- prim_server 4.05.06: the Pass, Drop and Stop actions work, on each file of a study on its own.
+  Before, Pass and Drop only wrote a line in primal.log, and Skip did nothing.
+  - Pass: the file is sent.  Drop: the file isn't sent.  Rules after either one still run.
+  - The first Pass or Drop that matches a file decides; a later Pass or Drop on that file is ignored,
+    with a line in primal.log.  A destination's own rules can't undo a Destination 0 rule's decision.
+  - Skip is renamed Stop (setup.php): no more rules run on the file, including the destination's own
+    rules.  What an earlier Pass or Drop decided stands.
+  - Once all the rules have run, each dropped file gets a `.dropped` extension and stays in the study's
+    folder.  The DICOM send (`*.dcm`) and the archive send leave `.dropped` files out.
+  - A destination whose copy of the study has no files left to send is not queued (PROC WARNING).  If
+    every destination's files were dropped, the study is moved to sent_dir with a SEND WARNING.
+  - A destination's copy of the study is made when its own rules would modify a file or drop or pass a
+    different set of files than the Destination 0 rules.
+
+- New page rules_help.php, "How rules work": the rule's fields, the order rules run in, Destination 0
+  and destination rules, each action, how the actions work together, the operators, examples and
+  what primal.log shows.  It is linked from the rule list and the rule notes pop-ups on setup.php and
+  the rule test.
+- setup.php's rule list shows each receiver's rules in the order they run, with ▲ and ▼ buttons to move
+  a rule up or down.  Moving a rule numbers that receiver's rules' Order 1, 2, 3... in their current
+  order, then swaps the two.  The list also marks rules for one destination and rules that are not
+  active.
+- setup.php saves a rule's fields exactly as typed.  Before, they went into the SQL unescaped:
+  MariaDB took a backslash as an escape and dropped it (`^(DOE)\^(.*)` was saved as `^(DOE)^(.*)`,
+  `\d` as `d`), a `'` made the save fail, and a `"` cut the value short on the rule's page, so saving
+  it again lost the rest.  The rule form now shows quotes and `<` as typed too.
+
+**Upgrade notes:**
+- install.bash no longer turns firewalld off, and it no longer turns it back on either.  A server it
+  set up before still has firewalld stopped and disabled.  To run it, enable it and open the web
+  server and each receiver's DICOM port (see packaging/rpm/README.rpm).
+- A rule saved from setup.php before this version lost any backslash in its condition or action
+  rule.  Check regex rules (`\^`, `\d`, `\s`, `\.` and so on) and put the backslashes back.
 
 **Database:** DBVER 3 → 4, step `db/004.sql`:
 - adds `receive.group_puid` and the indexes `group_puid` and `studyID`

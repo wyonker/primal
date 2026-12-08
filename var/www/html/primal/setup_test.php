@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.01.01
+	//Version 1.01.02
 	//2026-12-08
     //Rule test (setup.php's "test" link: setup_test.php?action=Rule&rec=<receiver>&rule=<rule>).  Shows the
     //rule's type, tag, operator, condition and action value, which can be changed here to try them out.
@@ -201,6 +201,7 @@ $strRulesNote = $strNoteStart . 'Rule conditions and action rules: <a href="#" o
     . Rule_Notes_HTML()
     . '<p>The Result under Action Rule is the value a Modify rule would set the tag to.</p>'
     . '<p>Changes made on this page are only for testing: they are not saved.  Change the rule on the setup page to keep them.</p>'
+    . '<p><a href="rules_help.php" target="_blank">The full guide to rules</a>: every action, how they work together, rule order and examples.</p>'
     . '<p style="text-align:right"><button type="button" onclick="this.closest(\'dialog\').close();">Close</button></p>'
     . '</dialog>' . $strNoteEnd;
 

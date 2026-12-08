@@ -1,6 +1,6 @@
 <?php
 	// License GPLv3
-	//Version 1.00.19
+	//Version 1.00.20
 	//2026-12-08
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
@@ -458,6 +458,11 @@ function Rule_Notes_HTML() {
 		. '<li><b>script</b> can\'t be used in a tag rule: the rule is skipped.</li></ul>'
 		. '<p><b>Action Rule</b> (Modify), when the condition matches:</p><ul>'
 		. '<li><b>regex</b>: the tag is set to its value with every match replaced by the Action Rule: $1 or ${1} inserts a captured group, $0 the whole match, $$ a literal $. Example: ^(DOE)\^(.*) with $2 $1 turns DOE^JOHN into JOHN DOE.</li>'
-		. '<li><b>Any other operator</b>: the tag is set to the Action Rule exactly as written.</li></ul>';
+		. '<li><b>Any other operator</b>: the tag is set to the Action Rule exactly as written.</li></ul>'
+		. '<p><b>Pass, Drop and Stop</b> work on each file on its own, when the condition matches:</p><ul>'
+		. '<li><b>Pass</b>: the file is sent.</li>'
+		. '<li><b>Drop</b>: the file is not sent: once all the rules have run it gets a .dropped extension and stays in the study folder.</li>'
+		. '<li>The <b>first</b> Pass or Drop that matches a file decides; a later Pass or Drop is ignored (a destination\'s own rules can\'t undo one for all destinations).  The other rules after it, such as Modify, still run.</li>'
+		. '<li><b>Stop</b>: no more rules run on the file (including the destination rules).  Whatever Pass or Drop decided so far stands.</li></ul>';
 }
 ?>
