@@ -1,5 +1,5 @@
-# Version 1.00.03
-# 2026-12-04
+# Version 1.00.04
+# 2026-12-08
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
 
@@ -81,6 +81,9 @@ export QA_RPATHS=$(( 0x0002 ))
 install -D -m 0755 home/source/prim_server %{buildroot}%{primal_root}/bin/prim_server
 install -D -m 0755 home/source/get_key_image.bash %{buildroot}%{primal_root}/scripts/get_key_image.bash
 install -D -m 0644 home/dicom/install/install.sql %{buildroot}%{primal_root}/share/install.sql
+# The database upgrade steps primal_db upgrade runs (db/003.sql, ...), next to install.sql.
+install -d -m 0755 %{buildroot}%{primal_root}/share/db
+install -m 0644 home/dicom/install/db/*.sql %{buildroot}%{primal_root}/share/db/
 install -D -m 0755 home/dicom/install/primal_db.bash %{buildroot}%{primal_root}/bin/primal_db
 install -D -m 0644 packaging/rpm/README.rpm %{buildroot}%{primal_root}/share/README.rpm
 install -D -m 0644 packaging/rpm/prim_server.service %{buildroot}%{_unitdir}/prim_server.service
@@ -130,6 +133,7 @@ systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
 %{primal_root}/bin/prim_server
 %{primal_root}/scripts/get_key_image.bash
 %{primal_root}/share/install.sql
+%{primal_root}/share/db
 %{primal_root}/bin/primal_db
 %doc %{primal_root}/share/README.rpm
 %{_unitdir}/prim_server.service

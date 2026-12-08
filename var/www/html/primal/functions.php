@@ -1,7 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.15
-	//2026-12-04
+	//Version 1.00.17
+	//2026-12-08
+
+//The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
+//whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
+define('PRIMAL_DBVER', 3);
 
 //Where PRIMAL is installed (prim_server, the DCMTK programs, script rules) and where it keeps study data
 //by default.  The install folder is fixed (prim_server is built for it).  The data folder can be set with
@@ -22,6 +26,33 @@ function fPrimalServerName() {
 		return $arrMatch[1];
 	}
 	return gethostname();
+}
+
+//How often the study list reloads itself, in seconds: the user's Refresh Delay (user.refresh_delay, set on the
+//Options page), 0 for never.  10 when it isn't set or isn't valid, and for a login with no row in the user table.
+define('PRIMAL_REFRESH_DEFAULT', 10);
+define('PRIMAL_REFRESH_MIN', 10);
+define('PRIMAL_REFRESH_MAX', 600);
+function fValidRefreshDelay($intDelay) {
+	return $intDelay == 0 || ($intDelay >= PRIMAL_REFRESH_MIN && $intDelay <= PRIMAL_REFRESH_MAX);
+}
+function fRefreshDelay($conn, $strLoginID) {
+	if($strLoginID === '' || !$conn) {
+		return PRIMAL_REFRESH_DEFAULT;
+	}
+	$stmt = mysqli_prepare($conn, "SELECT refresh_delay FROM user WHERE loginid = ? LIMIT 1");
+	if(!$stmt) {
+		return PRIMAL_REFRESH_DEFAULT;
+	}
+	mysqli_stmt_bind_param($stmt, "s", $strLoginID);
+	mysqli_stmt_execute($stmt);
+	mysqli_stmt_bind_result($stmt, $varDelay);
+	$bRow = mysqli_stmt_fetch($stmt);
+	mysqli_stmt_close($stmt);
+	if(!$bRow || $varDelay === null || !fValidRefreshDelay((int)$varDelay)) {
+		return PRIMAL_REFRESH_DEFAULT;
+	}
+	return (int)$varDelay;
 }
 if(!defined('PRIMAL_ROOT')) {
 	define('PRIMAL_ROOT', '/opt/primal');
@@ -350,33 +381,18 @@ function Sanatize_Input($strInput, $intType, $intLength) {
 	return $intError;
 }
 
+//Sends the browser to error.php when the database's layout (DBVER in the config table) is not the one these
+//pages are written for (PRIMAL_DBVER, at the top of this file): the fix is "primal_db upgrade" on the server.
 function Check_DB_Version() {
 	global $conn;
-	$query = "SELECT conf_value FROM config WHERE conf_name = 'DBVER' LIMIT 1;";
-	$result = $conn->query($query);
-	if($result->num_rows > 0) {
-		$row = mysqli_fetch_assoc($result);
-		$strDBVer = $row['conf_value'];
-		$strConfigFile = file_get_contents('/etc/primal/primal.db');
-		$intPos = strpos($strConfigFile, "DBVER");
-		if($intPos !== false) {
-			//$strFileDBVer should be everything after the = to the end of the line.
-			$intEndPos = strpos($strConfigFile, "\n", $intPos);
-			if($intEndPos === false) {
-				$intEndPos = strlen($strConfigFile);
-			}
-			$strFileDBVer = substr($strConfigFile, $intPos + 6, $intEndPos - ($intPos + 6));
-			$strFileDBVer = trim($strFileDBVer);
-			if($strDBVer != $strFileDBVer) {
-				header('Location: error.php?e=2&d=' . $strDBVer . '&c=' . $strFileDBVer);
-				exit;
-			}
-		} else {
-			header('Location: error.php?e=3');
-			exit;
-		}
-	} else {
-		header('Location: error.php?e=4');
+	$result = $conn->query("SELECT conf_value FROM config WHERE conf_name = 'DBVER' ORDER BY id DESC LIMIT 1;");
+	if($result === false || $result->num_rows == 0) {
+		header('Location: error.php?e=4&c=' . PRIMAL_DBVER);
+		exit;
+	}
+	$row = $result->fetch_assoc();
+	if((string)$row['conf_value'] !== (string)PRIMAL_DBVER) {
+		header('Location: error.php?e=2&' . http_build_query(array('d' => $row['conf_value'], 'c' => PRIMAL_DBVER)));
 		exit;
 	}
 }

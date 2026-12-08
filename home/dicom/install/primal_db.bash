@@ -1,16 +1,20 @@
 #!/bin/bash
-#Version 1.00.04
-#2026-12-07
+#Version 1.01.00
+#2026-12-08
 # Author:  Will Yonker
 # License GPLv3
 #
-# Backs up, upgrades and restores PRIMAL's databases: primal, mirth_primal (HL7 results) and primpsg
-# (the key images get_key_image.bash has made).  Installed as /opt/primal/bin/primal_db.
+# Creates, upgrades, backs up and restores PRIMAL's databases: primal, mirth_primal (HL7 results) and
+# primpsg (the key images get_key_image.bash has made).  Installed as /opt/primal/bin/primal_db.
 #
+#   primal_db upgrade [--no-backup] [install.sql]
+#                                    bring the databases to the current layout one step at a time
+#                                    (ALTER TABLE); does nothing when they are already current.  On a
+#                                    server with no PRIMAL databases it creates them from install.sql
+#                                    (default /opt/primal/share/install.sql).
+#   primal_db rebuild [install.sql]  back up, load install.sql, then put the backed-up rows back
+#                                    (for repairs, and for databases too old to have a DBVER)
 #   primal_db backup                 dump each of them that exists to a new folder in the backup folder
-#   primal_db upgrade [install.sql]  back up, load install.sql (the current table layout, default
-#                                    /opt/primal/share/install.sql), then put the backed-up rows back.
-#                                    On a server with no PRIMAL databases it just creates them.
 #   primal_db restore <folder>       replace the databases with the dumps in <folder>, as they were then
 #                                    (the current ones are backed up first)
 #   primal_db list                   list the backups
@@ -19,17 +23,36 @@
 # dumps hold patient information.  Old backups are not removed; delete the folders you don't need.
 # Run as root.  Logs in with the mysql client's defaults (root over the local socket, or /root/.my.cnf).
 #
+# The layout's version is DBVER, a whole number in primal.config.  install.sql is the newest layout and
+# sets the newest DBVER.  The db folder next to it has one file for each later DBVER: 003.sql, 004.sql,
+# ...  Each one has the statements (ALTER TABLE ...) that take a database from the DBVER before it to
+# its own number.  Each statement is written so that running it again does no harm.
+#
 # upgrade, step by step:
-#   1. Stops prim_server and Mirth Connect (any running service named *mirth* or *mcservice*) if they
-#      are running, so nothing is written while the databases change; starts them again at the end.
-#   2. Backs up each database (gzipped mysqldump, one file each).
-#   3. Loads install.sql, which replaces the three databases with empty ones in the current layout,
+#   1. Reads DBVER from the database and from install.sql.  If they are the same, there is nothing to
+#      do, and nothing is stopped or backed up.  If the database's is higher, it stops with an error
+#      (this PRIMAL is older than the database).  If there is no DBVER, or one older than the first
+#      step, it does a rebuild instead.
+#   2. Checks that every step file it needs is there.
+#   3. Stops prim_server and Mirth Connect (any running service named *mirth* or *mcservice*) if they
+#      are running, so nothing is written while the tables change.
+#   4. Backs up the databases (as backup does), unless --no-backup is given.  MariaDB cannot undo a
+#      table change, so this backup is how to undo the upgrade if a step goes wrong.  It is never
+#      restored automatically.
+#   5. Runs each step in turn, and sets DBVER to the step's number after it succeeds.  If one fails, it
+#      stops there, and DBVER says how far it got.  Fix the cause and run upgrade again (it carries on
+#      from that step), or put the backup back with restore.
+#   6. Starts the services it stopped.
+#
+# rebuild, step by step:
+#   1. Stops the services, as upgrade does, and backs up each database (gzipped mysqldump).
+#   2. Loads install.sql, which replaces the three databases with empty ones in the current layout,
 #      with its default rows (the !Global! receiver, the page columns, DBVER, ...).
-#   4. For each backed-up database: loads its backup into a temporary database, then for each table
+#   3. For each backed-up database: loads its backup into a temporary database, then for each table
 #      that is in both, replaces the default rows with the backed-up ones, copying the columns both
-#      layouts have.  Columns that are new get their defaults; columns and tables that are gone are
-#      named, and stay in the backup.  The row counts are checked.  DBVER stays install.sql's.
-#   5. If any step fails, the databases are put back from the backup as they were.
+#      layouts have.  Columns that are new get their defaults.  Columns and tables that are gone are
+#      named, and stay in the backup.  The row counts are checked.  DBVER becomes install.sql's.
+#   4. If any step fails, the databases are put back from the backup as they were.
 # Logins are not touched (install.sql creates none, and a database's grants outlive it being replaced).
 
 set -u -o pipefail
@@ -42,6 +65,8 @@ TMP_SUFFIX=_primal_db_tmp
 STOPPED=""
 BACKUP_DIR=""
 BACKED_UP=""
+#The oldest DBVER the step files start from; older databases are rebuilt.
+FIRST_DBVER=2
 
 fStartServices()
 {
@@ -225,7 +250,7 @@ fRollback()
 	fi
 }
 
-fUpgrade()
+fRebuild()
 {
 	local SQL=${1:-$SQL_DEFAULT} NEWVER DB
 	[ -r "$SQL" ] || fDie "Cannot read $SQL."
@@ -256,7 +281,73 @@ fUpgrade()
 			|| fRollback "Setting DBVER failed"
 		echo "  primal: DBVER $NEWVER"
 	fi
-	echo "Upgraded.  The backup from before it is $BACKUP_DIR."
+	echo "Rebuilt.  The backup from before it is $BACKUP_DIR."
+	fStartServices
+}
+
+#The DBVER install.sql $1 sets.
+fSqlVersion() { sed -n "s/.*[Vv][Aa][Ll][Uu][Ee][Ss] *('DBVER', *'\([0-9]*\)').*/\1/p" "$1" | head -1; }
+
+#Brings the databases to install.sql's DBVER with the step files.  $1: 1 to skip the backup; $2: install.sql.
+fUpgrade()
+{
+	local NOBACKUP=$1 SQL=${2:-$SQL_DEFAULT} STEPS LATEST CUR N F DB ANY=""
+	[ -r "$SQL" ] || fDie "Cannot read $SQL."
+	STEPS="$(dirname "$SQL")/db"
+	LATEST=$(fSqlVersion "$SQL")
+	[[ "$LATEST" =~ ^[0-9]+$ ]] || fDie "$SQL sets no DBVER."
+	for DB in $DBS
+	do
+		fExists "$DB" && ANY="$ANY $DB"
+	done
+	if [ -z "$ANY" ]
+	then
+		echo "There are no PRIMAL databases; creating them from $SQL"
+		mysql < "$SQL" || fDie "Loading $SQL failed."
+		echo "Created (DBVER $LATEST)."
+		return 0
+	fi
+	if ! fExists primal
+	then
+		echo "There is no primal database (only$ANY); rebuilding, which keeps their rows."
+		fRebuild "$SQL"
+		return
+	fi
+	CUR=$(fSql "SELECT conf_value FROM primal.config WHERE conf_name = 'DBVER' ORDER BY id DESC LIMIT 1;" 2>/dev/null)
+	if ! [[ "$CUR" =~ ^[0-9]+$ ]] || [ "$CUR" -lt "$FIRST_DBVER" ]
+	then
+		echo "The primal database has ${CUR:+DBVER $CUR}${CUR:-no DBVER}, older than the upgrade steps start from ($FIRST_DBVER); rebuilding, which keeps the rows."
+		fRebuild "$SQL"
+		return
+	fi
+	if [ "$CUR" -eq "$LATEST" ]
+	then
+		echo "The databases are up to date (DBVER $CUR); nothing to do."
+		return 0
+	fi
+	[ "$CUR" -lt "$LATEST" ] || fDie "The database is DBVER $CUR, newer than this PRIMAL's ($LATEST, from $SQL).  Install the newer PRIMAL again.  Nothing was changed."
+	for (( N = CUR + 1; N <= LATEST; N++ ))
+	do
+		F=$(printf "%s/%03d.sql" "$STEPS" "$N")
+		[ -r "$F" ] || fDie "Upgrade step $F is missing.  Nothing was changed."
+	done
+	echo "Upgrading the databases from DBVER $CUR to $LATEST"
+	fStopServices
+	if [ "$NOBACKUP" -eq 1 ]
+	then
+		echo "Not backing up (--no-backup)."
+	else
+		echo "Backing up the databases"
+		fBackup
+	fi
+	for (( N = CUR + 1; N <= LATEST; N++ ))
+	do
+		F=$(printf "%s/%03d.sql" "$STEPS" "$N")
+		echo "  Step $N: $F"
+		mysql primal < "$F" || fDie "Step $N ($F) failed (see above); the databases are at DBVER $((N - 1)).  Fix the cause and run primal_db upgrade again, or put them back as they were: primal_db restore ${BACKUP_DIR:-<a backup folder>}"
+		mysql -e "UPDATE primal.config SET conf_value = '$N' WHERE conf_name = 'DBVER';" || fDie "Step $N was done, but setting DBVER to $N failed."
+	done
+	echo "Upgraded to DBVER $LATEST.${BACKUP_DIR:+  The backup from before it is $BACKUP_DIR.}"
 	fStartServices
 }
 
@@ -270,7 +361,16 @@ case "${1:-}" in
 		[ -n "$BACKUP_DIR" ] && echo "Backed up to $BACKUP_DIR." || echo "There are no PRIMAL databases on this server."
 		;;
 	upgrade)
-		fUpgrade "${2:-}"
+		NOBACKUP=0
+		if [ "${2:-}" == "--no-backup" ]
+		then
+			NOBACKUP=1
+			shift
+		fi
+		fUpgrade "$NOBACKUP" "${2:-}"
+		;;
+	rebuild)
+		fRebuild "${2:-}"
 		;;
 	restore)
 		[ -n "${2:-}" ] || fDie "Name the backup folder: primal_db restore <folder> (see primal_db list)."
@@ -295,7 +395,7 @@ case "${1:-}" in
 		done
 		;;
 	*)
-		sed -n '7,17p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '7,20p' "$0" | sed 's/^# \{0,1\}//'
 		exit 1
 		;;
 esac

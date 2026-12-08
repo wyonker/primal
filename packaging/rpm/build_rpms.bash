@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 1.00.03
-#2026-12-07
+#Version 1.00.04
+#2026-12-08
 # Author:  Will Yonker
 # License GPLv3
 #
@@ -128,7 +128,7 @@ fi
 #The files the packages are built from, as they are in this working tree.
 FILES="LICENSE etc/primal/primal.db etc/primal/primal.version etc/primal/keyimage.conf.example
 	home/source/prim_server.cpp home/source/file_crypto.cpp home/source/file_crypto.h home/source/get_key_image.bash
-	home/dicom/install/install.sql home/dicom/install/primal_db.bash var/www/html/primal
+	home/dicom/install/install.sql home/dicom/install/db home/dicom/install/primal_db.bash var/www/html/primal
 	packaging/rpm/prim_server.service packaging/rpm/primal.sudoers packaging/rpm/primal.logrotate
 	packaging/rpm/primal-profile.sh packaging/rpm/README.rpm"
 (cd "$REPO" && tar -czf "$TOP/SOURCES/primal-$VERSION.tar.gz" --transform "s,^,primal-$VERSION/," $FILES)

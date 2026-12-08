@@ -1,0 +1,42 @@
+#!/bin/sh
+#Version 1.00.01
+#2026-12-08
+# Author:  Will Yonker
+# License GPLv3
+#
+# Raises PRIMAL's version (etc/primal/primal.version) by one in its last part on every commit, so each
+# commit builds RPMs with a new version: 3.72.00 -> 3.72.01.  A commit that changes the version itself
+# (a bigger release: 3.72.05 -> 3.73.00) is left alone.  Then reminds you if CHANGELOG.md has no section
+# for the new version.
+# Turned on once per clone with:  git config core.hooksPath .githooks
+# Plain sh, not bash: GitHub Desktop's Git has no bash.
+
+F=etc/primal/primal.version
+
+#The version is part of this commit already: leave it.
+if ! git diff --cached --quiet -- "$F"
+then
+	exit 0
+fi
+
+V=$(git show "HEAD:$F" 2>/dev/null | head -n 1 | tr -d '\r[:space:]')
+[ -n "$V" ] || V=$(head -n 1 "$F" | tr -d '\r[:space:]')
+#The last number, and everything before it.
+LAST=$(printf '%s' "$V" | sed -n 's/^.*[^0-9]\([0-9][0-9]*\)$/\1/p; s/^\([0-9][0-9]*\)$/\1/p' | head -n 1)
+if [ -z "$LAST" ]
+then
+	echo "pre-commit: $F ('$V') does not end in a number; set the version by hand." >&2
+	exit 1
+fi
+PRE=${V%"$LAST"}
+#Keep the zero padding: 09 -> 10, 00 -> 01.  (expr reads 09 as 9, not as octal.)
+NEXT=$(expr "$LAST" + 1)
+NEW=$(printf "%s%0${#LAST}d" "$PRE" "$NEXT")
+printf '%s\n' "$NEW" > "$F"
+git add -- "$F" || exit 1
+echo "pre-commit: PRIMAL version $V -> $NEW"
+if ! grep -q "^## $NEW" CHANGELOG.md 2>/dev/null
+then
+	echo "pre-commit: CHANGELOG.md has no section for $NEW; add one (it can go in the next commit)."
+fi
+exit 0

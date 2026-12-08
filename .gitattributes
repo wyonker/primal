@@ -5,3 +5,4 @@
 *.sql               text eol=lf
 etc/primal/*        text eol=lf
 packaging/rpm/* text eol=lf
+.githooks/*        text eol=lf

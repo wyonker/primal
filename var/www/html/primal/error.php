@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-    //Version 1.00.01
-    //2026-12-03
+    //Version 1.01.00
+    //2026-12-08
     //Written by Will Yonker
     
     session_start();
@@ -121,18 +121,6 @@ if(isset ($_GET['a'])) {
 
         echo '</BODY>';
         echo '</HTML>';
-    } elseif($intAction == 2) {
-        //User wants to recreate database
-        $strConfig = file_get_contents('config.php');
-        echo '<BODY>';
-        echo '<H1>PRIMAL Web Interface</H1>';
-        echo '<BR>';
-        echo '<h2>In order to recreate the database, you will need to run the following command on the command line of the server hosting PRIMAL (as a user with sufficient privileges):</h2>';
-        echo '<h2>Note:  Please be sure to update the configuration values in config.php before running the commands below.</h2>';
-        echo '<h3>mysql -u [username] -p [database name] < /opt/primal/share/install.sql</h3>';
-        echo '<h3>grant all privileges on primal.* to \'' . htmlspecialchars($DBUser) . '\'@\'localhost\' identified by \'' . htmlspecialchars($DBPass) . '\' with grant option;</h3>';
-        echo '</BODY>';
-        echo '</HTML>';
     }
 } elseif(isset($_GET['e'])) {
     $intError = $_GET['e'];
@@ -155,32 +143,27 @@ if(isset ($_GET['a'])) {
         echo '</BODY>';
         echo '</HTML>';
         exit();
-    } elseif($interror == 2) {
-        //DB version exists but is not the same as the config.php version
+    } elseif($intError == 2 || $intError == 4) {
+        //The database's layout (DBVER) is not the one these pages are written for (functions.php Check_DB_Version).
+        $strHave = isset($_GET['d']) ? htmlspecialchars($_GET['d']) : '';
+        $strWant = isset($_GET['c']) ? htmlspecialchars($_GET['c']) : '';
         echo '<BODY>';
         echo '<H1>PRIMAL Web Interface</H1>';
         echo '<BR>';
-        echo '<h2>The database exists but is the wrong version.</h2>';
-        echo '<h2>We will need to perform a migration but the migration process is not yet complete.  Alternatively, you can recreate the database using existing configuration information by clicking this link.</h2>';
-        echo '<h3><a href="error.php?a=2">Recreate Database</a></h3>';
-        echo '</BODY>';
-        echo '</HTML>';
-        exit();
-    } elseif($interror == 3) {
-        //DB version is set but the config.php file does not have a version set
-        echo '<BODY>';
-        echo '<H1>PRIMAL Web Interface</H1>';
-        echo '<BR>';
-        echo '<h2>The database version is set but the config.php file does not have a version set.  Please update the config.php file with the correct version number.</h2>';
-        echo '</BODY>';
-        echo '</HTML>';
-        exit();
-    } elseif($interror == 4) {
-        //DB version is not set.  
-        echo '<BODY>';
-        echo '<H1>PRIMAL Web Interface</H1>';
-        echo '<BR>';
-        echo '<h2>The database version is not set.  Please update the DB and make sure the version is the same as the config file.</h2>';
+        if($intError == 4) {
+            echo '<h2>The database has no version (DBVER), so it is older than these pages.</h2>';
+        } elseif(ctype_digit((string)($_GET['d'] ?? '')) && ctype_digit((string)($_GET['c'] ?? '')) && (int)$_GET['d'] > (int)$_GET['c']) {
+            echo '<h2>The database is version ' . $strHave . ', newer than these pages (version ' . $strWant . ').</h2>';
+            echo '<h3>Install the same PRIMAL version on this web server as on the server that upgraded the database.</h3>';
+            echo '</BODY>';
+            echo '</HTML>';
+            exit();
+        } else {
+            echo '<h2>The database is version ' . $strHave . '; these pages need version ' . $strWant . '.</h2>';
+        }
+        echo '<h3>To upgrade it, run this as root on the PRIMAL server.  It changes only what is needed, keeps all the data, and backs up the databases first:</h3>';
+        echo '<pre>/opt/primal/bin/primal_db upgrade</pre>';
+        echo '<h3>Then <a href="index.php">try again</a>.</h3>';
         echo '</BODY>';
         echo '</HTML>';
         exit();

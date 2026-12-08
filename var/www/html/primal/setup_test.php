@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.05
-	//2026-12-03
+	//Version 1.00.06
+	//2026-12-08
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -17,9 +17,13 @@ if ($_SESSION['active'] != '1')
 }
 
 //Rule conditions and the action test are run by prim_server with PCRE2 (Perl-compatible regex), not ECMAScript/std::regex.
-$strRegexNote = '<tr><td></td><td><small>Perl-compatible regex (PCRE2), matched against the tag value only. '
-    . 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.</small></td></tr>';
-$strReplaceNote = '<tr><td></td><td><small>PCRE2 replacement: $1 or ${1} inserts a captured group, $0 the whole match, $$ a literal $.</small></td></tr>';
+//The table cells don't wrap (default.css), so each note spans the row and wraps to the width the fields give
+//the table (width 0 keeps the note from widening it).
+$strNoteStart = '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>';
+$strNoteEnd = '</small></div></td></tr>';
+$strRegexNote = $strNoteStart . 'Perl-compatible regex (PCRE2), matched against the tag value only. '
+    . 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.' . $strNoteEnd;
+$strReplaceNote = $strNoteStart . 'PCRE2 replacement: $1 or ${1} inserts a captured group, $0 the whole match, $$ a literal $.' . $strNoteEnd;
 
 echo <<<EOT
 <HTML>

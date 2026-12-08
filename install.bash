@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 26
-#2026-12-07
+#Version 27
+#2026-12-08
 # Author:  Will Yonker
 # License GPLv3
 
@@ -568,8 +568,9 @@ fi
 
 
 echo "Creating or upgrading the databases (primal, mirth_primal, primpsg)..."
-	#primal_db backs up the existing ones to $PRIMAL_DATA/db_backup, loads install.sql and puts their rows
-	#back; if anything fails it puts them back as they were.
+	#primal_db creates them on a new server.  On an existing one it compares their layout version (DBVER)
+	#with install.sql's: when they are the same it changes nothing; otherwise it backs them up to
+	#$PRIMAL_DATA/db_backup and applies only the missing steps (share/db/NNN.sql, ALTER TABLE).
 	if ! "$PRIMAL_ROOT/bin/primal_db" upgrade "$PRIMAL_ROOT/share/install.sql"
 	then
 		echo "Error:  The database upgrade failed (see above).  Exiting..."

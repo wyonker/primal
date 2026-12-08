@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.16
-	//2026-12-04
+	//Version 1.00.17
+	//2026-12-08
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -26,9 +26,14 @@ foreach($arrFiles as $strFile) {
 }
 $strOption .= '</select>';
 
+//A note row under a field.  The table cells don't wrap (default.css), so the note spans the row and wraps to
+//the width the fields give the table (width 0 keeps the note from widening it).
+$strNoteStart = '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>';
+$strNoteEnd = '</small></div></td></tr>';
+
 //Rule conditions are run by prim_server with PCRE2 (Perl-compatible regex), not ECMAScript/std::regex.
-$strRegexNote = '<tr><td></td><td><small>Perl-compatible regex (PCRE2), matched against the tag value only. '
-	. 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.</small></td></tr>';
+$strRegexNote = $strNoteStart . 'Perl-compatible regex (PCRE2), matched against the tag value only. '
+	. 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.' . $strNoteEnd;
 
 //Receivers run on the PRIMAL server named in their Server field.  Each prim_server registers itself in
 //the server table on first start, so the field is a list of those servers.  A receiver still set to
@@ -105,11 +110,11 @@ function fCheckServerChoice($conn, $strServer, $intRecId) {
 }
 
 //prim_server runs all Destination 0 rules first, then each destination's own rules on its own copy.
-$strDestNote = '<tr><td></td><td><small><b>Warning: rule order.</b> Rules with Destination 0 change the study for every destination '
+$strDestNote = $strNoteStart . '<b>Warning: rule order.</b> Rules with Destination 0 change the study for every destination '
 	. 'and always run first. Rules for a specific destination (a destination number of this receiver) run afterwards, '
 	. 'on a separate copy of the study for that destination, so they always see the study after every Destination 0 '
 	. 'change, whatever their Order. That copy is made only if one of the destination\'s rules changes a file, and it '
-	. 'uses as much disk space as the study itself.</small></td></tr>';
+	. 'uses as much disk space as the study itself.' . $strNoteEnd;
 
 echo <<<EOT
 <HTML>

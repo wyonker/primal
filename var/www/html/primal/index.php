@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
-	//2026-12-04
+	//Version 1.02.01
+	//2026-12-08
 	//The study list: one row per study received and destination sent to (a study not sent yet has one row).
 	//Studies are limited to the receivers in the user's rec_sec ("ALL" for every receiver).
 	session_start();
@@ -19,21 +19,19 @@ foreach(array('obj', 'obj1', 'cached_query', 'HAVECONFIG', 'PRIDESTHIP', 'PRIDES
 	unset($_SESSION[$strKey]);
 }
 
-if(isset($_POST['refresh'])) {
-	$arrNext = array(0 => 10, 10 => 30, 30 => 300);
-	$intNow = isset($_SESSION['refresh']) ? (int)$_SESSION['refresh'] : 0;
-	$_SESSION['refresh'] = isset($arrNext[$intNow]) ? $arrNext[$intNow] : 0;
-} elseif(!isset($_SESSION['refresh'])) {
-	$_SESSION['refresh'] = 0;
-}
-if($_SESSION['refresh'] != 0) {
-	//Reload the same page (relative, so the Host header isn't echoed back).
-	header("Refresh: " . (int)$_SESSION['refresh'] . "; URL=index.php?" . http_build_query(array(
-		'c' => isset($_GET['c']) ? (int)$_GET['c'] : 0, 'o' => isset($_GET['o']) ? (int)$_GET['o'] : 0, 'p' => isset($_GET['p']) ? (int)$_GET['p'] : 0)));
-}
-
 require_once('config.php');
 require_once('functions.php');
+//The database must have the layout these pages are written for (else error.php says how to upgrade it).
+Check_DB_Version();
+
+//The page reloads itself every Refresh Delay seconds (the user's setting on the Options page; 0 turns it off).
+//Default 10: a user with none set, or an AD user with no row in the user table.
+$intRefresh = fRefreshDelay($conn, isset($_SESSION['loginid']) ? $_SESSION['loginid'] : '');
+if($intRefresh > 0) {
+	//Reload the same page (relative, so the Host header isn't echoed back).
+	header("Refresh: " . $intRefresh . "; URL=index.php?" . http_build_query(array(
+		'c' => isset($_GET['c']) ? (int)$_GET['c'] : 0, 'o' => isset($_GET['o']) ? (int)$_GET['o'] : 0, 'p' => isset($_GET['p']) ? (int)$_GET['p'] : 0)));
+}
 
 function fH($strValue) {
 	return htmlspecialchars((string)$strValue, ENT_QUOTES);
@@ -173,7 +171,6 @@ echo '<form action="index.php?' . fH(http_build_query(array('c' => $intSortColum
 if(isset($_SESSION['login_sec_level']) && $_SESSION['login_sec_level'] >= 250) {
 	echo '<div id="setup"><a href="setup.php">Setup</a></div>';
 }
-echo '<button type="submit" name="refresh">Refresh ' . (int)$_SESSION['refresh'] . 's</button>';
 
 echo '<table border="1">';
 echo '<tr>';

@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.01
-	//2026-12-04
+	//Version 1.01.02
+	//2026-12-08
 	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
 	//and study-list columns.
     session_start();
@@ -121,6 +121,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
             $_POST['access_audit'] = 0;
         }
 	}
+	$_POST['add_ad_user'] = isset($_POST['add_ad_user']) ? 1 : 0;
 	if(!isset($_POST["add_active"]) || !in_array((string)$_POST["add_active"], ["-1", "0", "1"], true)) {
 		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Active must be -1, 0 or 1.<br>";
 	}
@@ -143,7 +144,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			$query = "update user set loginid = " . fQ($_POST['add_loginid']) . ", login_sec_level = " . (int)$_POST['add_login_sec_level'] . ", ";
 			$query .= "username = " . fQ($_POST["add_user_name"]) . ", active = " . (int)$_POST["add_active"] . ", page_size = ";
 			$query .= (int)$_POST['add_page_size'] . ", sec_bit = " . fQ($sec_bit);
-			$query .= ", rec_sec = " . fQ($strRecAccess);
+			$query .= ", rec_sec = " . fQ($strRecAccess) . ", ad_user = " . (int)$_POST['add_ad_user'];
 			$query .= " where loginid = " . fQ($_SESSION['orig_loginid']) . ";";
 			$result = $conn->query($query);
 		}
@@ -169,6 +170,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$_POST['add_login_sec_level'] = $row['login_sec_level'];
 		$_POST["add_user_name"] = $row['username'];
 		$_POST["add_active"] = $row['active'];
+		$_POST['add_ad_user'] = $row['ad_user'] ?? 0;
 		$_POST['add_page_size'] = $row['page_size'];
 		$_POST['access_migration'] = substr($row['sec_bit'], 0, 1);
 		$_POST['add_send_legacy'] = substr($row['sec_bit'], 1, 1);
@@ -376,6 +378,8 @@ echo '<td>' . 'Active' . '</td>';
 echo '<td>' . '<input type="text" name="add_active" value="' . htmlspecialchars((string)($_POST["add_active"] ?? ''), ENT_QUOTES) . '" />' . '</td></tr>';
 echo '<td>' . 'Page Size' . '</td>';
 echo '<td>' . '<input type="text" name="add_page_size" value="' . htmlspecialchars((string)($_POST["add_page_size"] ?? ''), ENT_QUOTES) . '" />' . '</td></tr>';
+echo '<tr><td>' . 'AD User' . '</td>';
+echo '<td><input type="checkbox" name="add_ad_user" value="1"' . ((($_POST['add_ad_user'] ?? 0) == 1) ? ' checked' : '') . ' />' . '</td></tr>';
 if($has_migration > 0)
 {
     echo '<tr><td>' . 'Can access the Migration pages' . '</td>';

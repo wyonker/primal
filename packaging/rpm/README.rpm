@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.00.04, 2026-12-07
+Version 1.00.05, 2026-12-08
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -42,7 +42,7 @@ New server
        dnf install ./primal-dcmtk-3*.x86_64.rpm ./primal-server-*.x86_64.rpm \
                    ./primal-web-*.noarch.rpm mariadb-server
   2. Create the databases (primal, mirth_primal, primpsg) and the login.  primal_db creates them,
-     or, on a server that already has them, backs them up and keeps their rows (see Updates):
+     or, on a server that already has them, brings them up to date and keeps their rows (see Updates):
        systemctl enable --now mariadb
        /opt/primal/bin/primal_db upgrade
        mysql -e "CREATE USER 'primal'@'localhost' IDENTIFIED BY '<password>';
@@ -78,11 +78,17 @@ Updates
        dnf upgrade ./primal-*.rpm
   This restarts prim_server.  primal.db, config.php, the sudo rule and DCMTK's .cfg files keep local
   changes (a changed packaged version is saved next to them as .rpmnew).
-  When an update changes the database layout (install.sql), run afterwards:
+  Then bring the databases up to date (CHANGELOG.md in the PRIMAL source says which updates change
+  them; running it when nothing changed is harmless):
        primal_db upgrade
-  It stops prim_server (and Mirth Connect), backs up the three databases, loads the new layout and
-  puts every row back; if anything fails, it puts the databases back as they were.  Running it when
-  nothing changed costs only that short stop.  The same tool:
+  It compares the database's layout version (DBVER) with the new packages'.  When they are the same
+  it does nothing.  Otherwise it stops prim_server (and Mirth Connect), backs up the three databases,
+  applies only the changes needed (ALTER TABLE, one step per DBVER, from /opt/primal/share/db) and
+  starts them again.  Add --no-backup to skip the backup.  If a step fails it stops there: fix the
+  cause and run it again, or put the backup back with primal_db restore.  The web pages show an
+  error page until the database is upgraded.  The same tool:
+       primal_db rebuild            reload the layout from install.sql and put every row back (for a
+                                    damaged layout, or a database too old to have a DBVER)
        primal_db backup             back up the databases (prim_server keeps running)
        primal_db list               list the backups
        primal_db restore <folder>   put the databases back as they were in that backup

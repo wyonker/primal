@@ -1,8 +1,8 @@
 <?php
     //License GPLv3
     //Copyright (C) 2010 Will Yonker <
-    //version 1.00.03
-    //2026-06-10
+    //version 1.00.04
+    //2026-12-08
     
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -206,6 +206,7 @@ while($row = mysqli_fetch_assoc($result)) {
     $users[$lc1]['login_sec_level'] = $row['login_sec_level'];
     $users[$lc1]['username'] = $row['username'];
     $users[$lc1]['active'] = $row['active'];
+    $users[$lc1]['ad_user'] = $row['ad_user'] ?? 0;
     $lc1++;
 }
 echo '<form action="setup_user.php" method="post">';
@@ -252,6 +253,7 @@ if(!isset($_GET['r2'])) {
     echo '">Full Name &#8595</a></th>';
 }
 echo '<th>Active</th>';
+echo '<th>AD User</th>';
 echo '</tr>';
 echo '</thead>';
 echo '<tbody>';
@@ -263,6 +265,7 @@ foreach($users as $u) {
         echo '<td><a href="update_user.php?e=' . $users[$lc1]['loginid'] . '">' . $users[$lc1]['loginid'] . '</a></td>';
         echo '<td><a href="update_user.php?e=' . $users[$lc1]['loginid'] . '">' . $users[$lc1]['username'] . '</a></td>';
         echo '<td>' . $users[$lc1]['active'] . '</td>';
+        echo '<td>' . ($users[$lc1]['ad_user'] == 1 ? 'Yes' : 'No') . '</td>';
         echo '</tr>';
     }
     $lc1++;

@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.02
-	//2026-12-04
+	//Version 1.00.03
+	//2026-12-08
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -107,8 +107,10 @@ echo "<H2>System Setup DB</H2>";
 $strQuery = "SELECT * FROM config";
 $result = mysqli_query($conn, $strQuery);
 while($row = mysqli_fetch_assoc($result)) {
-	if($row['conf_name'] != "DBVER") {
+	if($row['conf_name'] != "DBVER" && strpos($row['conf_name'], 'test_rule_') !== 0) {
 		//Don't want to show the DBVER config item.  It should only be changed by dev when updating the database structure.
+		//Also hide test_rule_condition, test_rule_condition_result and test_rule_action_result: the rule tester
+		//(setup_test.php and prim_server) keeps its working values there.
 		$arrConfig[$row['conf_name']] = $row['conf_value'];
 	}
 }

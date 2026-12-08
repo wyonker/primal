@@ -1,5 +1,8 @@
 <?php
 	//License GPLv3
+	//Version 1.01.00
+	//2026-12-08
+	//The logged-in user's own settings: name, page size, how often the study list refreshes, and its columns.
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -20,76 +23,49 @@ if (isset($_SESSION['obj']) || isset($_SESSION['obj1']))
     unset($_SESSION['obj1']);
 }
 $_SESSION['callerid']=$_SERVER['PHP_SELF'];
+$strErrors = '';
 if($_SERVER['REQUEST_METHOD'] == 'POST') {
     if(isset($_POST['cancel'])) {
-        unset($_POST["add_user_name"]);
-        unset($_POST["add_page_size"]);
-        header("Location: http://" . $_SERVER['HTTP_HOST'] . "/primal/index.php");
-        //http_redirect('http://' . $_SERVER['HTTP_HOST'] . '/setup.php', true, HTTP_REDIRECT_PERM);
+        header("Location: index.php");
+        exit();
     }
-    if(isset($_POST['reset']))
-    {
-        unset($_POST["add_user_name"]);
-        unset($_POST["add_page_size"]);
-        unset($_POST["add_refresh_dekay"]);
-        $strQuery = "SELECT * from user where loginid = '" . $_SESSION['loginid'] . "';";
-        $result = mysqli_query($conn, $strQuery);
-        $num_rows = mysqli_num_rows($result);
-        while($row = mysqli_fetch_assoc($result)) {
-            $_POST['add_user_name'] = $row['username'];
-            $_POST['add_page_size'] = $row['page_size'];
-            $_POST['add_refresh_dekay'] = $row['refresh_dekay'];
-        }
+    if(!isset($_POST['update'])) {
+        //Clear: show the saved values again.
+        header("Location: options.php");
+        exit();
     }
-    if(!ctype_digit($_POST['add_page_size']) || $_POST['add_page_size'] < 0 || $_POST['add_page_size'] > 1000) {
-        $_SESSION['add_error'] .= "Error:  Page_Size must be a number from 0 to 1000<br>";
+    $strPageSize = trim((string)($_POST['add_page_size'] ?? ''));
+    $strRefresh = trim((string)($_POST['add_refresh_delay'] ?? ''));
+    $strUserName = trim((string)($_POST['add_user_name'] ?? ''));
+    if(!ctype_digit($strPageSize) || $strPageSize > 1000) {
+        $strErrors .= "Error:  Page Size must be a number from 0 to 1000.<br>";
     }
-    if(!ctype_digit($_POST['add_refresh_dekay']) || $_POST['add_refresh_dekay'] < 10 || $_POST['add_refresh_dekay'] > 600) {
-        $_SESSION['add_error'] .= "Error:  Refresh delay must be a number from 10 to 600<br>";
+    if(!ctype_digit($strRefresh) || !fValidRefreshDelay((int)$strRefresh)) {
+        $strErrors .= "Error:  Refresh Delay must be 0 (don't refresh) or a number of seconds from " . PRIMAL_REFRESH_MIN . " to " . PRIMAL_REFRESH_MAX . ".<br>";
     }
     $aValid = array('-', '_', ' ');
-    if (!isset($_POST["add_user_name"]) || !ctype_alnum(str_replace($aValid, 'A', $_POST['add_user_name']))) {
-        $_SESSION['add_error'] .= "Error:  User Name can not be blank and must contain only alpha/number charcters.   Please try again...<br>";
-    } elseif (strlen($_POST["add_user_name"]) > 127) {
-        $_SESSION['add_error'] .= "Error:  User name can not be longer than 127 characters.  Please try again...<br>";
+    if ($strUserName === '' || !ctype_alnum(str_replace($aValid, 'A', $strUserName))) {
+        $strErrors .= "Error:  User Name can not be blank and must contain only alpha/number charcters.   Please try again...<br>";
+    } elseif (strlen($strUserName) > 127) {
+        $strErrors .= "Error:  User name can not be longer than 127 characters.  Please try again...<br>";
     }
-    if(!isset($_SESSION['add_error'])) {
-        if(isset($_POST["update"])) {
-            $query = "update user set page_size = '" . $_POST['add_page_size'];
-            $query .= "', username = '" . $_POST['add_user_name'];
-            $query .= "', refresh_dekay = '" . $_POST['add_refresh_dekay'];
-            $query .= "' where username = '" . $_SESSION['loginid'] . "';";
+    if($strErrors == '') {
+        $stmt = mysqli_prepare($conn, "UPDATE user SET page_size = ?, username = ?, refresh_delay = ? WHERE loginid = ?");
+        $intPageSize = (int)$strPageSize;
+        $intRefresh = (int)$strRefresh;
+        mysqli_stmt_bind_param($stmt, "isis", $intPageSize, $strUserName, $intRefresh, $_SESSION['loginid']);
+        if(mysqli_stmt_execute($stmt)) {
+            $_SESSION['login_username'] = $strUserName;
+            $_SESSION['page_size'] = $intPageSize;
+            $_SESSION['options_message'] = 'User ' . $_SESSION['loginid'] . ' has been updated.';
+            header("Location: options.php");
+            exit();
         }
-        $result = $conn->query($query);
-        unset($_SESSION['orig_loginid']);
-        if(!$result) {
-            echo 'Query = ' . $query . '<br>';
-            echo mysql_errno() . ": " . mysql_error(). "<br>";
-        } else {
-            echo 'User ' . $_SESSION['loginid'] . ' has been updated.<br><br>';
-            $_SESSION['login_username'] = $_POST["add_user_name"];
-            $_SESSION['page_size'] = $_POST['add_page_size'];
-            $_SESSION['refresh_dekay'] = $_POST['add_refresh_dekay'];
-            unset($_POST['add_user_name']);
-            unset($_POST['add_page_size']);
-            unset($_POST['add_refresh_dekay']);
-        }
-        //header("Location: http://" . $_SERVER['HTTP_HOST'] . "/setup.php");
-        $strQuery = "SELECT * from user where loginid = '" . $_SESSION['loginid'] . "';";
-        $result = mysqli_query($conn, $strQuery);
-        $num_rows = mysqli_num_rows($result);
-        while($row = mysqli_fetch_assoc($result)) {
-            $_POST['add_user_name'] = $row['username'];
-            $_POST['add_page_size'] = $row['page_size'];
-            $_POST['add_refresh_dekay'] = $row['refresh_dekay'];
-        }
-    } else {
-        echo $_SESSION['add_error'] . '<br>';
-		$num_rows = 1;
-		unset($_SESSION['add_error']);
-	}
-} else {
-    if (isset($_GET["c"])) {
+        $strErrors .= "Error:  The update failed: " . htmlspecialchars(mysqli_stmt_error($stmt)) . "<br>";
+    }
+    //Show the form again with what was entered.
+    $_POST['add_refresh_delay'] = $strRefresh;
+} elseif (isset($_GET["c"])) {
         if (isset($_GET["h"])) {
             #If c and h are set, then we want to hide (or unhide) a column.
             $strQuery="update user_columns set column" . $_GET["c"] . "_Visible = '" . $_GET["h"] . "' where user_id = '" . $_SESSION['loginid'] . "';";
@@ -201,13 +177,19 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
             }
         }
     }
-	$strQuery = "SELECT * from user where loginid = '" . $_SESSION['loginid'] . "';";
-	$result = mysqli_query($conn, $strQuery);
-	$num_rows = mysqli_num_rows($result);
+	//The saved settings, unless the form is being shown again with an error in what was entered.
+	$stmt = mysqli_prepare($conn, "SELECT username, page_size, refresh_delay FROM user WHERE loginid = ?");
+	mysqli_stmt_bind_param($stmt, "s", $_SESSION['loginid']);
+	mysqli_stmt_execute($stmt);
+	$result = mysqli_stmt_get_result($stmt);
+	$intUserRows = mysqli_num_rows($result);
 	while($row = mysqli_fetch_assoc($result)) {
-            $_POST['add_user_name'] = $row['username'];
-            $_POST['add_page_size'] = $row['page_size'];
-            $_POST['add_refresh_dekay'] = $row['refresh_dekay'];
+		if($strErrors == '') {
+			$_POST['add_user_name'] = $row['username'];
+			$_POST['add_page_size'] = $row['page_size'];
+			//Not set yet: the default the study list uses.
+			$_POST['add_refresh_delay'] = fRefreshDelay($conn, $_SESSION['loginid']);
+		}
 	}
 	#Need to pull column information from the database
 	$lc1=0;
@@ -246,7 +228,6 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			$lc2++;
 		}
 	}
-}
 
 echo <<<EOT
 <HTML>
@@ -261,18 +242,27 @@ EOT;
 echo '<form action="options.php" method="post">';
 Display_Header2();
 echo '<a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/password.php">Reset Password</a><br><br>';
-if($num_rows != 1)
+if(isset($_SESSION['options_message'])) {
+	echo htmlspecialchars($_SESSION['options_message']) . '<br><br>';
+	unset($_SESSION['options_message']);
+}
+if($strErrors != '') {
+	echo $strErrors . '<br>';
+}
+if($intUserRows != 1)
 {
 	echo "Error: Invalid number of users found.  Please try again.  If you continue to get this message, please contact your administrator";
 } else {
 	echo '<table border="1">';
 	echo '<tr>';
 	echo '<td>' . 'User Name' . '</td>';
-	echo '<td>' . '<input type="text" name="add_user_name" value ="' . $_POST["add_user_name"] . '" />' . '</td></tr>';
+	echo '<td>' . '<input type="text" name="add_user_name" value ="' . htmlspecialchars((string)$_POST["add_user_name"], ENT_QUOTES) . '" />' . '</td></tr>';
 	echo '<td>' . 'Page Size' . '</td>';
-	echo '<td>' . '<input type="text" name="add_page_size" value="' . $_POST["add_page_size"] . '" />' . '</td></tr>';
+	echo '<td>' . '<input type="text" name="add_page_size" value="' . htmlspecialchars((string)$_POST["add_page_size"], ENT_QUOTES) . '" />' . '</td></tr>';
 	echo '<td>' . 'Refresh Delay (sec)' . '</td>';
-	echo '<td>' . '<input type="text" name="add_refresh_delay" value="' . $_POST["add_refresh_dekay"] . '" />' . '</td></tr>';
+	echo '<td>' . '<input type="text" name="add_refresh_delay" value="' . htmlspecialchars((string)$_POST["add_refresh_delay"], ENT_QUOTES) . '" />' . '</td></tr>';
+	echo '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>How often the study list reloads: '
+		. PRIMAL_REFRESH_MIN . ' to ' . PRIMAL_REFRESH_MAX . ' seconds, or 0 to turn it off.</small></div></td></tr>';
 	echo '</table><br>';
 	echo '<br><button type="submit" name="update">Update</button>';
 	echo '<button type="submit" name="reset">Clear</button>';
