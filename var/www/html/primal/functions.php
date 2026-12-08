@@ -1,6 +1,6 @@
 <?php
 	// License GPLv3
-	//Version 1.00.18
+	//Version 1.00.19
 	//2026-12-08
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
@@ -445,5 +445,19 @@ function fPrimServerControl($strAction) {
 	syslog(LOG_NOTICE, 'prim_server ' . $strAction . ' requested by web user ' . $_SESSION['login_username'] . ' from ' . $_SERVER['REMOTE_ADDR'] . '.');
 	closelog();
 	return '';
+}
+
+//How prim_server reads a tag rule's condition and action rule by its operator (fRuleCondMatch, fRuleNewValue),
+//as paragraphs for the rule notes pop-up on setup.php and setup_test.php.
+function Rule_Notes_HTML() {
+	return '<p><b>Rule Condition</b>, by Operator Type:</p><ul>'
+		. '<li><b>regex</b>: a Perl-compatible regex (PCRE2), matched against the tag value. Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.</li>'
+		. '<li><b>equals, !equals, contains, !Contains, Begins, !Begins</b>: the condition as plain text, case-sensitive (no regex).</li>'
+		. '<li><b>&gt; and &lt;</b>: compared as numbers when the value and the condition are both numbers, otherwise as text.</li>'
+		. '<li><b>All</b>: every value matches.</li>'
+		. '<li><b>script</b> can\'t be used in a tag rule: the rule is skipped.</li></ul>'
+		. '<p><b>Action Rule</b> (Modify), when the condition matches:</p><ul>'
+		. '<li><b>regex</b>: the tag is set to its value with every match replaced by the Action Rule: $1 or ${1} inserts a captured group, $0 the whole match, $$ a literal $. Example: ^(DOE)\^(.*) with $2 $1 turns DOE^JOHN into JOHN DOE.</li>'
+		. '<li><b>Any other operator</b>: the tag is set to the Action Rule exactly as written.</li></ul>';
 }
 ?>

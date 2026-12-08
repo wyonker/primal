@@ -87,7 +87,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.05.02";
+const std::string strVersionNum = "4.05.05";
 const std::string strVersionDate = "2026-12-08";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -1303,132 +1303,136 @@ private:
     }
 };
 
-int fRuleTagTest(int intConf_proc_id) {
-    std::string strLogMessage, strQuery, strCondValue, strCondTestValue, strActionValue, strActionTestValue, strCondTestResults, strActionTestResults;
-    int intNumRows;
+//A tag rule's operator (conf_proc.proc_operator) by name.  setup.php has saved it as text (">", "equals",
+//"!contains", "All"...), as a number (1-11, its add form before) and install.sql as "="; all are accepted.
+//"" if it is not one a tag rule can use (including "script").
+static std::string fRuleOperator(std::string strOp) {
+    trim(strOp);
+    std::transform(strOp.begin(), strOp.end(), strOp.begin(), [](unsigned char c) { return std::tolower(c); });
+    static const std::map<std::string, std::string> mapOps = {
+        {">", ">"}, {"1", ">"}, {"<", "<"}, {"2", "<"},
+        {"equals", "equals"}, {"=", "equals"}, {"3", "equals"}, {"!equals", "!equals"}, {"!=", "!equals"}, {"4", "!equals"},
+        {"contains", "contains"}, {"5", "contains"}, {"!contains", "!contains"}, {"6", "!contains"},
+        {"regex", "regex"}, {"7", "regex"},
+        {"begins", "begins"}, {"9", "begins"}, {"!begins", "!begins"}, {"10", "!begins"},
+        {"all", "all"}, {"11", "all"}};
+    auto it = mapOps.find(strOp);
+    return it == mapOps.end() ? std::string() : it->second;
+}
 
-    MYSQL *mconnect;
-    ReadDBConfFile();
-
-    MYSQL_ROW row;
-    MYSQL_RES *result;
-
-    strLogMessage="RECV start rule tag test for conf_proc_id: " + std::to_string(intConf_proc_id);
-    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-
-    mconnect=mysql_init(NULL);
-    mysql_options(mconnect,MYSQL_OPT_RECONNECT,"1");
-    if (!mconnect) {
-        strLogMessage="RECV  MySQL Initilization failed.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        return 1;
+//A whole string as a number, for > and <.
+static bool fRuleNumber(const std::string& str, double& dbl) {
+    std::string strTrim = str;
+    trim(strTrim);
+    if(strTrim.empty()) {
+        return false;
     }
-    mconnect=mysql_real_connect(mconnect, mainDB.DBHOST.c_str(), mainDB.DBUSER.c_str(), mainDB.DBPASS.c_str(), mainDB.DBNAME.c_str(), mainDB.intDBPORT,NULL,0);
-    if (!mconnect) {
-        strLogMessage="RECV  MySQL connection failed.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        return 1;
-    }
+    char* pEnd = nullptr;
+    errno = 0;
+    dbl = std::strtod(strTrim.c_str(), &pEnd);
+    return errno == 0 && pEnd && *pEnd == '\0';
+}
 
-    strQuery = "SELECT conf_value FROM config WHERE conf_name = 'test_rule_condition' limit 1;";
-    mysql_query(mconnect, strQuery.c_str());
-    if(*mysql_error(mconnect)) {
-        strLogMessage="RECV  SQL Error: ";
-        strLogMessage+=mysql_error(mconnect);
-        strLogMessage+="\nQuery: " + strQuery + "\n";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+//Does a tag value meet a rule's condition?  strOp is from fRuleOperator; pRegex is the compiled condition,
+//needed only for regex.  Only regex treats the condition as a pattern; the others compare it as plain text,
+//case-sensitive: equals, !equals, contains, !contains, begins, !begins, all (always true), and > and < (as
+//numbers when both are numbers, otherwise as text).  For regex, pstrMatch and pPos get the matched text and
+//its offset.  Throws PrimRegexError if a regex fails while matching.
+static bool fRuleCondMatch(const std::string& strOp, PrimRegex* pRegex, const std::string& strCond, const std::string& strValue,
+                           std::string* pstrMatch = nullptr, std::size_t* pPos = nullptr) {
+    if(strOp == "regex") {
+        return pRegex && pRegex->search(strValue, pstrMatch, pPos);
     }
-    result = mysql_store_result(mconnect);
-    if(result) {
-        intNumRows=mysql_num_rows(result);
-        if(intNumRows > 0) {
-            row = mysql_fetch_row(result);
-            strCondTestValue = row[0];
+    if(strOp == "all") {
+        return true;
+    }
+    if(strOp == "equals" || strOp == "!equals") {
+        return (strValue == strCond) == (strOp == "equals");
+    }
+    if(strOp == "contains" || strOp == "!contains") {
+        return (strValue.find(strCond) != std::string::npos) == (strOp == "contains");
+    }
+    if(strOp == "begins" || strOp == "!begins") {
+        return (strValue.compare(0, strCond.size(), strCond) == 0) == (strOp == "begins");
+    }
+    if(strOp == ">" || strOp == "<") {
+        double dblValue = 0, dblCond = 0;
+        int intCmp;
+        if(fRuleNumber(strValue, dblValue) && fRuleNumber(strCond, dblCond)) {
+            intCmp = (dblValue > dblCond) ? 1 : (dblValue < dblCond ? -1 : 0);
+        } else {
+            intCmp = strValue.compare(strCond);
         }
+        return strOp == ">" ? intCmp > 0 : intCmp < 0;
     }
-    strQuery = "SELECT proc_cond, proc_action_value FROM conf_proc WHERE conf_proc_id = " + std::to_string(intConf_proc_id) + " limit 1;";
-    mysql_query(mconnect, strQuery.c_str());
-    if(*mysql_error(mconnect)) {
-        strLogMessage="RECV  SQL Error: ";
-        strLogMessage+=mysql_error(mconnect);
-        strLogMessage+="\nQuery: " + strQuery + "\n";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-    }
-    result = mysql_store_result(mconnect);
-    if(result) {
-        intNumRows=mysql_num_rows(result);
-        if(intNumRows > 0) {
-            row = mysql_fetch_row(result);
-            strCondValue = row[0];
-            strActionValue = row[1];
-        }
-    }
+    return false;
+}
 
-    //The condition is user-entered.  An invalid pattern, or one that hits the match limit, is
-    //reported back as the test result instead of crashing or hanging the server.
+//The value a Modify rule sets the tag to, once the condition matches: for regex, the tag value with every
+//match of the condition replaced by the action value ($1 or ${1} a group, $0 the whole match, $$ a $); for
+//the other operators, the action value as it is.  Throws PrimRegexError if the replace fails.
+static std::string fRuleNewValue(const std::string& strOp, PrimRegex* pRegex, const std::string& strValue, const std::string& strActionValue) {
+    if(strOp == "regex" && pRegex) {
+        return pRegex->replace(strValue, strActionValue);
+    }
+    return strActionValue;
+}
+
+//prim_server -testrule: the web page's rule test (setup_test.php).  Tests the operator, condition and action
+//value it is given, not the saved rule, so a rule can be tried with changes before they are saved.  It uses
+//the same code as a tag rule (fRuleCondMatch, fRuleNewValue).  The values come in the environment, so no
+//shell quoting is needed: PRIMAL_TEST_VALUE (the value to test), PRIMAL_TEST_OPERATOR, PRIMAL_TEST_COND
+//(the condition) and PRIMAL_TEST_ACTION (the action value).  Prints two lines, "condition<TAB>result" and
+//"action<TAB>result": whether the condition matches, and the value a Modify rule would set the tag to.
+//Needs no database and writes no log, so the web server can run it.
+int fRuleTestValues() {
+    auto fEnv = [](const char* pszName) { const char* psz = std::getenv(pszName); return std::string(psz ? psz : ""); };
+    auto fOneLine = [](std::string str) { std::replace(str.begin(), str.end(), '\n', ' '); std::replace(str.begin(), str.end(), '\r', ' '); return str; };
+    const std::string strValue = fEnv("PRIMAL_TEST_VALUE");
+    const std::string strOperator = fEnv("PRIMAL_TEST_OPERATOR");
+    const std::string strCond = fEnv("PRIMAL_TEST_COND");
+    const std::string strAction = fEnv("PRIMAL_TEST_ACTION");
+    const std::string strOp = fRuleOperator(strOperator);
+    std::string strCondResult, strActionResult;
     std::unique_ptr<PrimRegex> pPattern;
-    try {
-        pPattern = std::make_unique<PrimRegex>(strCondValue);
-    } catch(const PrimRegexError& e) {
-        strCondTestResults = std::string("Invalid condition regex: ") + e.what();
-        strActionTestResults = "Not run (invalid condition regex)";
+    if(strOp.empty()) {
+        strCondResult = "Operator '" + strOperator + "' can't be used in a tag rule";
+        strActionResult = "Not run";
+    } else if(strOp == "regex") {
+        try {
+            pPattern = std::make_unique<PrimRegex>(strCond);
+        } catch(const PrimRegexError& e) {
+            strCondResult = std::string("Invalid condition regex: ") + e.what();
+            strActionResult = "Not run (invalid condition regex)";
+        }
     }
-    if(pPattern) {
+    if(!strOp.empty() && (strOp != "regex" || pPattern)) {
+        bool bMatch = false;
         try {
             std::string strMatched;
             std::size_t posMatch = 0;
-            if(pPattern->search(strCondTestValue, &strMatched, &posMatch)) {
-                strCondTestResults = strMatched + " at: " + std::to_string(posMatch);
+            bMatch = fRuleCondMatch(strOp, pPattern.get(), strCond, strValue, &strMatched, &posMatch);
+            if(!bMatch) {
+                strCondResult = "No match";
+            } else if(strOp == "regex") {
+                strCondResult = "Match: " + strMatched + " at: " + std::to_string(posMatch);
             } else {
-                strCondTestResults = "No match found";
+                strCondResult = "Match";
             }
         } catch(const PrimRegexError& e) {
-            strCondTestResults = std::string("Condition regex failed while matching: ") + e.what();
+            strCondResult = std::string("Condition regex failed while matching: ") + e.what();
         }
-        try {
-            strActionTestResults = pPattern->replace(strCondTestValue, strActionValue);
-        } catch(const PrimRegexError& e) {
-            strActionTestResults = std::string("Action failed: ") + e.what();
+        if(!bMatch) {
+            strActionResult = "No change (the condition does not match)";
+        } else {
+            try {
+                strActionResult = fRuleNewValue(strOp, pPattern.get(), strValue, strAction);
+            } catch(const PrimRegexError& e) {
+                strActionResult = std::string("Action failed: ") + e.what();
+            }
         }
     }
-
-    strLogMessage="RECV tag test results for conf_proc_id: " + std::to_string(intConf_proc_id) + "\n";
-    strLogMessage+=" condition value to be tested: " + strCondTestValue + "\n";
-    strLogMessage+=" condition rule value: " + strCondValue + "\n";
-    strLogMessage+=" condition results: " + strCondTestResults + "\n";
-    strLogMessage+=" action rule value: " + strActionValue + "\n";
-    strLogMessage+=" action results: " + strActionTestResults + "\n";
-    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-
-    //Escape the results before putting them in SQL: regex error messages and matched text can contain quotes.
-    auto fEscape = [mconnect](const std::string& strIn) {
-        std::string strOut(strIn.size() * 2 + 1, '\0');
-        strOut.resize(mysql_real_escape_string(mconnect, strOut.data(), strIn.c_str(), strIn.size()));
-        return strOut;
-    };
-    strCondTestResults = fEscape(strCondTestResults);
-    strActionTestResults = fEscape(strActionTestResults);
-
-    strQuery = "INSERT INTO config SET conf_value = '" + strCondTestResults + "', conf_name = 'test_rule_condition_result' ON DUPLICATE KEY UPDATE conf_value = '" + strCondTestResults + "';";
-    mysql_query(mconnect, strQuery.c_str());
-    if(*mysql_error(mconnect)) {
-        strLogMessage="RECV  SQL Error: ";
-        strLogMessage+=mysql_error(mconnect);
-        strLogMessage+="\nQuery: " + strQuery + "\n";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-    }
-    strQuery = "INSERT INTO config SET conf_value = '" + strActionTestResults + "', conf_name = 'test_rule_action_result' ON DUPLICATE KEY UPDATE conf_value = '" + strActionTestResults + "';";
-    mysql_query(mconnect, strQuery.c_str());
-    if(*mysql_error(mconnect)) {
-        strLogMessage="RECV  SQL Error: ";
-        strLogMessage+=mysql_error(mconnect);
-        strLogMessage+="\nQuery: " + strQuery + "\n";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-    }
-
-    strLogMessage="RECV finished rule tag test for conf_proc_id: " + std::to_string(intConf_proc_id);
-    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-
+    std::cout << "condition\t" << fOneLine(strCondResult) << "\n" << "action\t" << fOneLine(strActionResult) << std::endl;
     return 0;
 }
 
@@ -1447,7 +1451,8 @@ struct ProcRule {
     int intDest = 0;
     bool bGlobal = false;                   //Belongs to the !Global! receiver.
     DcmTagKey tagKey;                       //Tag rules: the tag, parsed from strTag.
-    std::unique_ptr<PrimRegex> pRegexCond;  //Tag rules: the compiled condition.
+    std::string strOp;                      //Tag rules: the operator by name (fRuleOperator).
+    std::unique_ptr<PrimRegex> pRegexCond;  //Tag rules with the regex operator: the compiled condition.
     bool bUsable = true;                    //False if the rule can't run (no tag, bad regex); logged once.
 };
 
@@ -1505,8 +1510,13 @@ std::vector<ProcRule> fLoadRules(MYSQL* mconnect, const std::string& strRecID, c
                 strLogMessage = strPUID + " PROC " + rule.strName + " has tag '" + rule.strTag + "', which is not in the form gggg,eeee.  Skipping rule.";
                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                 rule.bUsable = false;
-            } else {
-                //An invalid pattern throws PrimRegexError; uncaught, that would end the server.
+            } else if((rule.strOp = fRuleOperator(rule.strOperator)).empty()) {
+                strLogMessage = strPUID + " PROC " + rule.strName + " has the operator '" + rule.strOperator + "', which a tag rule can't use.  Skipping rule.";
+                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                rule.bUsable = false;
+            } else if(rule.strOp == "regex") {
+                //Only the regex operator makes the condition a pattern.  An invalid pattern throws
+                //PrimRegexError; uncaught, that would end the server.
                 try {
                     rule.pRegexCond = std::make_unique<PrimRegex>(rule.strCond);
                 } catch(const PrimRegexError& e) {
@@ -1585,11 +1595,12 @@ int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& f
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
         return 0;
     }
-    //A valid pattern can still fail while matching (it hit the match or heap limit,
-    //e.g. "(a+)+b"), so treat that as an error for this file.
+    //The condition, by the rule's operator (only regex treats it as a pattern).  A valid pattern can
+    //still fail while matching (it hit the match or heap limit, e.g. "(a+)+b"), so treat that as an
+    //error for this file.
     bool bCondMatch = false;
     try {
-        bCondMatch = rule.pRegexCond->search(strTagValue);
+        bCondMatch = fRuleCondMatch(rule.strOp, rule.pRegexCond.get(), rule.strCond, strTagValue);
     } catch(const PrimRegexError& e) {
         strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " condition regex '" + rule.strCond + "' failed while matching: " + e.what() + ".  Skipping.";
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -1604,11 +1615,25 @@ int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& f
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
     if(rule.strAction == "7") {
-        //Modify.  The real work starts here.  Let's modify the tag.  dcmodify is run without a
-        //shell, so the action value reaches it exactly as entered.
+        //Modify: set the tag to fRuleNewValue's value, as the rule test page shows it.  For regex that is
+        //the tag value with each match replaced by the action value; otherwise the action value itself.
+        std::string strNewValue;
+        try {
+            strNewValue = fRuleNewValue(rule.strOp, rule.pRegexCond.get(), strTagValue, rule.strActionValue);
+        } catch(const PrimRegexError& e) {
+            strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " regex replace failed: " + e.what() + ".  Skipping.";
+            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+            return -1;
+        }
+        if(strNewValue == strTagValue) {
+            strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " (" + rule.strTag + ") is already '" + strNewValue + "'.  Not changed.";
+            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+            return 0;
+        }
+        //dcmodify is run without a shell, so the value reaches it exactly as it is.
         std::string strOutput;
         std::vector<std::string> vecArgs = { std::string(PRIM_DCMTK_BIN) + "/dcmodify", "-nb", "-m",
-                                             "(" + rule.strTag + ")=" + rule.strActionValue, filePath.string() };
+                                             "(" + rule.strTag + ")=" + strNewValue, filePath.string() };
         int intExit = fRunCommand(vecArgs, strOutput);
         if(!strOutput.empty()) {
             fWriteLog(strPUID + " " + filePath.string() + "\n" + strOutput, "/var/log/primal/dcmodify.log");
@@ -1618,7 +1643,7 @@ int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& f
             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
             return -1;
         }
-        strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " set (" + rule.strTag + ") to '" + rule.strActionValue + "'.";
+        strLogMessage = strPUID + " PROC " + rule.strName + " file " + strFilename + " set (" + rule.strTag + ") from '" + strTagValue + "' to '" + strNewValue + "'.";
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
         return 1;
     }
@@ -2082,7 +2107,8 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
                 continue;
             }
             try {
-                if(pRule->pRegexCond->search(strTagValue)) {
+                if(fRuleCondMatch(pRule->strOp, pRule->pRegexCond.get(), pRule->strCond, strTagValue)
+                   && fRuleNewValue(pRule->strOp, pRule->pRegexCond.get(), strTagValue, pRule->strActionValue) != strTagValue) {
                     fWriteLog(strPUID + " PROC " + pRule->strName + " would change " + filePath.filename().string() + " (value '" + strTagValue + "').", "/var/log/primal/primal.log");
                     return 1;
                 }
@@ -3340,6 +3366,9 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
     return bAllOK;
 }
 
+//Defined with fSend below.
+static void fMoveStudyToSent(MYSQL* mconnect, const std::string& strPUID, const std::string& strServerName);
+
 void fProcess() {
     std::string strQuery, strLogMessage, strPUID, strPservername, strThisServerName;
 
@@ -3424,7 +3453,9 @@ void fProcess() {
                     if(lngScriptSends > 0) {
                         fWriteLog(strPUID + " PROC " + std::to_string(lngScriptSends) + " send(s) already queued by a script rule; not queueing the receiver's destinations.", "/var/log/primal/primal.log");
                     } else if(vecDests.empty()) {
-                        fWriteLog(strPUID + " PROC Receiver has no active destinations; nothing queued to send.", "/var/log/primal/primal.log");
+                        //Nothing will ever send it, so don't leave it in out_dir: move it on to sent_dir now.
+                        fWriteLog(strPUID + " SEND  WARNING: receiver " + fRecIdFromPUID(strPUID) + " has no active send destinations configured; moving the study to sent_dir unsent.", "/var/log/primal/primal.log");
+                        fMoveStudyToSent(mconnect, strPUID, strPservername);
                     }
                     for(const SendDest& dest : (lngScriptSends > 0 ? std::vector<SendDest>() : vecDests)) {
                         //slocation: the folder this destination gets, i.e. its own copy if processing made one.
@@ -4507,7 +4538,6 @@ void signal_handler2([[maybe_unused]] int signal) {
 
 int main(int argc, char* argv[]) {
     std::string strLogMessage;
-    int intConf_proc_id = 0;
 
     {
         struct sigaction action;
@@ -4520,36 +4550,8 @@ int main(int argc, char* argv[]) {
         sigaction(SIGTERM, &action, NULL);
     }
 
-    if(argc > 1 && std::string(argv[1]) == "-tc") {
-        try {
-            intConf_proc_id = std::stoi(argv[2]);
-        } catch(...) {
-            strLogMessage = "Invalid configuration process ID provided for test condition mode.";
-            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-            return 1;
-        }
-        strLogMessage = "Starting prim_server version " + strVersionNum + " in test condition mode.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        fRuleTagTest(intConf_proc_id);
-        strLogMessage = "Finished running prim_server version " + strVersionNum + " in test condition mode.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-
-        return 0;
-    } else if(argc > 1 && std::string(argv[1]) == "-ta") {
-        try {
-            intConf_proc_id = std::stoi(argv[2]);
-        } catch(...) {
-            strLogMessage = "Invalid configuration process ID provided for test action mode.";
-            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-            return 1;
-        }
-        strLogMessage = "Starting prim_server version " + strVersionNum + " in test action mode.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-        fRuleTagTest(intConf_proc_id);
-        strLogMessage = "Finished running prim_server version " + strVersionNum + " in test action mode.";
-        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-
-        return 0;
+    if(argc > 1 && std::string(argv[1]) == "-testrule") {
+        return fRuleTestValues();
     } else if(argc > 1 && std::string(argv[1]) == "-rename") {
         if(argc != 4) {
             std::cerr << "USAGE: " << argv[0] << " -rename <current server name> <new server name>" << std::endl

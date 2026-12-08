@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.00.18
+	//Version 1.00.19
 	//2026-12-08
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -31,9 +31,27 @@ $strOption .= '</select>';
 $strNoteStart = '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>';
 $strNoteEnd = '</small></div></td></tr>';
 
-//Rule conditions are run by prim_server with PCRE2 (Perl-compatible regex), not ECMAScript/std::regex.
-$strRegexNote = 'Perl-compatible regex (PCRE2), matched against the tag value only. '
-	. 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.';
+//The Operator Type choices of a rule, saved as text, with strSelected chosen.  Older rules may have a number
+//(1-11, which the add form used to save) or "=" (install.sql); those select the same operator, and prim_server
+//reads them the same way (fRuleOperator).  An unknown value is kept as its own choice.
+function fOperatorOptions($strSelected) {
+	$arrOperators = array('>' => '>', '<' => '<', 'equals' => 'equals', '!equals' => '!equals', 'contains' => 'contains',
+		'!contains' => '!Contains', 'regex' => 'regex', 'script' => 'script', 'begins' => 'Begins', '!begins' => '!Begins', 'All' => 'All');
+	$arrOld = array('1' => '>', '2' => '<', '=' => 'equals', '3' => 'equals', '!=' => '!equals', '4' => '!equals', '5' => 'contains',
+		'6' => '!contains', '7' => 'regex', '8' => 'script', '9' => 'begins', '10' => '!begins', '11' => 'All', 'all' => 'All');
+	$strSelected = (string)$strSelected;
+	if(isset($arrOld[strtolower($strSelected)])) {
+		$strSelected = $arrOld[strtolower($strSelected)];
+	}
+	$strOut = '';
+	if(!isset($arrOperators[$strSelected])) {
+		$strOut .= '<option value="' . htmlspecialchars($strSelected) . '" selected>' . htmlspecialchars($strSelected == '' ? '(none)' : $strSelected) . '</option>';
+	}
+	foreach($arrOperators as $strValue => $strLabel) {
+		$strOut .= '<option value="' . htmlspecialchars($strValue) . '"' . ((string)$strValue === $strSelected ? ' selected' : '') . '>' . htmlspecialchars($strLabel) . '</option>';
+	}
+	return $strOut;
+}
 
 //Receivers run on the PRIMAL server named in their Server field.  Each prim_server registers itself in
 //the server table on first start, so the field is a list of those servers.  A receiver still set to
@@ -120,7 +138,7 @@ $strDestNote = '<p><b>Warning: rule order.</b> Rules with Destination 0 change t
 //rule's form, so its Close button is type="button" (a nested <form method="dialog"> would not work).
 $strRulesNote = $strNoteStart . 'Rule conditions and rule order: <a href="#" onclick="document.getElementById(\'rulesNotes\').showModal(); return false;">click here to see</a>'
 	. '<dialog id="rulesNotes" style="max-width:40em; font-size:medium; white-space:normal; text-align:left" onclick="if(event.target === this) this.close();">'
-	. '<p><b>Rule conditions.</b> ' . $strRegexNote . '</p>' . $strDestNote
+	. Rule_Notes_HTML() . $strDestNote
 	. '<p style="text-align:right"><button type="button" onclick="this.closest(\'dialog\').close();">Close</button></p>'
 	. '</dialog>' . $strNoteEnd;
 
@@ -854,60 +872,7 @@ if($_GET['action'] == 'Rec') {
 		}
 		echo '<tr><td>' . '<label for="proc_operator">Operator Type:</label></td><td>';
 		echo '<select name="proc_operator" id="proc_operator">';
-		echo '<option value=">"';
-		if($row["proc_operator"] == "All") {
-			echo ' selected';
-		}
-		echo '>All</option>';
-		if($row["proc_operator"] == ">") {
-			echo ' selected';
-		}
-		echo '>></option>';
-		echo '<option value="<"';
-		if($row["proc_operator"] == "<") {
-			echo ' selected';
-		}
-		echo '><</option>';
-		echo '<option value="equals"';
-		if($row["proc_operator"] == "equals") {
-			echo ' selected';
-		}
-		echo '>equals</option>';
-		echo '<option value="!equals"';
-		if($row["proc_operator"] == "!equals") {
-			echo ' selected';
-		}
-		echo '>!equals</option>';
-		echo '<option value="contains"';
-		if($row["proc_operator"] == "contains") {
-			echo ' selected';
-		}
-		echo '>contains</option>';
-		echo '<option value="!contains"';
-		if($row["proc_operator"] == "!contains") {
-			echo ' selected';
-		}
-		echo '>!Contains</option>';
-		echo '<option value="regex"';
-		if($row["proc_operator"] == "regex") {
-			echo ' selected';
-		}
-		echo '>regex</option>';
-		echo '<option value="script"';
-		if($row["proc_operator"] == "script") {
-			echo ' selected';
-		}
-		echo '>script</option>';
-		echo '<option value="begins"';
-		if($row["proc_operator"] == "begins") {
-			echo ' selected';
-		}
-		echo '>Begins</option>';
-		echo '<option value="!begins"';
-		if($row["proc_operator"] == "!begins") {
-			echo ' selected';
-		}
-		echo '>!Begins</option>';
+		echo fOperatorOptions($row['proc_operator']);
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Rule Condition (<a href="setup_test.php?action=Rule&rec=' . $_GET['rec'] . '&rule=' . $_GET['rule'] . '">test</a>):</td>';
 		echo '<td><input type="text" name="proc_cond" value ="' . $row["proc_cond"] . '" /></td></tr>';
@@ -999,17 +964,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<td><span id="proc_tag1"><input type="text" name="proc_tag"></span></td></tr>';
 		echo '<tr><td>' . '<label for="proc_operator">Operator Type:</label></td><td>';
 		echo '<select name="proc_operator" id="proc_operator">';
-		echo '<option value="1">></option>';
-		echo '<option value="2"><</option>';
-		echo '<option value="3">=</option>';
-		echo '<option value="4">!=</option>';
-		echo '<option value="5">contains</option>';
-		echo '<option value="6">!Contains</option>';
-		echo '<option value="7">regex</option>';
-		echo '<option value="8">script</option>';
-		echo '<option value="9">Begins</option>';
-		echo '<option value="10">!Begins</option>';
-		echo '<option value="11">All</option>';
+		echo fOperatorOptions('regex');
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Rule Condition:</td>';
 		echo '<td><input type="text" name="proc_cond" /></td></tr>';

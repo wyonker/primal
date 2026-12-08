@@ -105,8 +105,43 @@ finds one.
   config.php by hand.  error.php's form also put the database password into the page.
   README.rpm's manual steps now set up the two logins.
 
+- prim_server 4.05.03: a study whose receiver has no active send destinations is moved to sent_dir
+  as soon as it is processed, with "SEND  WARNING: receiver N has no active send destinations
+  configured" in primal.log.  Before, it stayed in out_dir with nothing to send it.
+
+- Rule test (setup_test.php, the "test" link on a rule):
+  - it shows the rule's type, tag and operator as well as its condition and action value
+  - all of them can be changed there to try them out, but nothing is saved: the rule changes only on the
+    setup page.  Reset puts back the saved rule.
+  - picking a study from the list fills "Condition Value to be tested" with that study's value of the tag
+    on the page (UIDs as numbers, long values in full).  Picking a study keeps the changes on the page.
+  - the test uses the values on the page, through prim_server's new `-testrule` mode: the same code that
+    processes studies (operator, condition and Modify), which needs no database and writes no log.  Its
+    action Result is the value a Modify rule would set the tag to.  Before, the test read the rule from
+    the database under the receiver's number instead of the rule's, so it tested the wrong rule or none.
+  - `prim_server -tc` and `-ta`, the old test, are removed, and the page no longer uses the `test_rule_*`
+    settings.
+
+- prim_server 4.05.05: tag rules follow their Operator Type.  Before, every tag rule's condition was a
+  regex, whatever its operator.
+  - regex: the condition is a PCRE2 regex, and Modify sets the tag to its value with each match replaced
+    by the action value (`$1`, `${1}`, `$0`, `$$`), as the rule test shows.  `^(DOE)\^(.*)` with `$2 $1`
+    turns DOE^JOHN into JOHN DOE.
+  - equals, !equals, contains, !Contains, Begins, !Begins: the condition is plain text, case-sensitive.
+  - `>` and `<`: compared as numbers when both are numbers, otherwise as text.
+  - All: every value matches.
+  - Modify with any operator but regex sets the tag to the action value as written (as before).
+  - a tag rule with the operator script, or none, is skipped, with a line in primal.log.
+  - a Modify that would leave the value as it is doesn't run dcmodify.  The log line now gives the old
+    value as well as the new one.
+- setup.php saves the operator as text in both the add and edit forms.  The add form used to save a number
+  (1-11), and the edit form saved All as `>`.  Rules saved either way still work: prim_server, setup.php
+  and the rule test read the numbers, `=` and `!=` as the same operators.  New rules start with regex.
+- The rule notes pop-up (setup.php and the rule test) explains each operator.
+
 - setup.php: the rule-condition (PCRE2) note and the rule-order warning are one "click here to see" link
-  under Rule Condition, which opens them in a pop-up.
+  under Rule Condition, which opens them in a pop-up.  setup_test.php's rule test does the same with its
+  rule-condition and action-rule (PCRE2 replacement) notes.
 
 **Upgrade notes:** install.bash no longer turns firewalld off, and it no longer turns it back on
 either.  A server it set up before still has firewalld stopped and disabled.  To run it, enable it
