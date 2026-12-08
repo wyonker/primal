@@ -1,4 +1,4 @@
--- Version 1.02.00
+-- Version 1.03.00
 -- 2026-12-08
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
@@ -20,6 +20,7 @@ create table patient (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	primary key (pname, dob, pid, org));
 create table receive (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	puid varchar(32) not null,
+	group_puid varchar(32),
 	fullpath varchar(256) not null,
 	servername varchar(64) not null,
 	SIUID varchar(68) not null,
@@ -35,7 +36,9 @@ create table receive (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	callingAET varchar(32),
 	complete tinyint(1) not null DEFAULT 0,
 	primary key (puid, servername),
-	INDEX startrec (tstartrec));
+	INDEX startrec (tstartrec),
+	INDEX group_puid (group_puid, tstartrec),
+	INDEX studyID (studyID));
 create table process (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	puid varchar(32) not null,
 	servername varchar(64) not null,
@@ -195,7 +198,7 @@ create table conf_send (conf_send_id int(10) UNSIGNED UNIQUE not null AUTO_INCRE
 	send_aet varchar(32) not null default 'PRIMAL',
   	send_aec varchar(32) not null default 'PRIMAL',
 	send_hip varchar(32) not null default '0.0.0.0',
-	send_type varchar(32) not null default 'dicom',
+	send_type varchar(32) not null default '1',
 	send_arc_dir varchar(256) not null default '/var/opt/primal/archive',
 	send_port int(5) default 2000,
 	send_time_out int(5) not null default 10,
@@ -282,10 +285,11 @@ insert into locker (pproc, plock) values ('config_edit', '0');
 create index image_puid_indx on image(puid);
 create index series_modality on series(Modality);
 insert into config (conf_name, conf_value) values ('use_db', '0');
-insert into config (conf_name, conf_value) values ('DBVER', '3');
+insert into config (conf_name, conf_value) values ('study_group_minutes', '10');
+insert into config (conf_name, conf_value) values ('DBVER', '4');
 INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
-INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = 'dicom', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;
+INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = '1', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;
 
 DROP DATABASE IF EXISTS mirth_primal;
 CREATE DATABASE IF NOT EXISTS mirth_primal;

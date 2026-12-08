@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.17
+	//Version 1.00.18
 	//2026-12-08
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 3);
+define('PRIMAL_DBVER', 4);
 
 //Where PRIMAL is installed (prim_server, the DCMTK programs, script rules) and where it keeps study data
 //by default.  The install folder is fixed (prim_server is built for it).  The data folder can be set with

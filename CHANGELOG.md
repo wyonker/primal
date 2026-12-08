@@ -43,6 +43,37 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 3.72.02 (2026-12-08)
+
+- Study grouping, for senders that send each series of a study in its own association, each of which
+  arrives as its own PRIMAL ID.
+  - prim_server 4.05.02 puts a new receive in the group of another receive of the same study when:
+    - it has the same organization and Study Instance UID, and the same receiver
+    - it arrives while that receive is still going, or within `study_group_minutes` minutes of its
+      end
+  - `study_group_minutes` is a setting in Setup DB: 10 by default, 0 for no grouping.
+  - Processing and sending are unchanged: each receive is still processed and sent on its own.
+- The study list (index.php) shows one line per study and destination:
+  - first start, last end, total images and all modalities
+  - "N parts" linking to a page that lists the study's receives one by one, with every send
+  - "x of y parts" sent per destination
+  - for each part, only the latest send to each destination (resends replace earlier ones); the
+    group's page lists every send
+  - paging and the count are by study
+  - the PRIMAL ID filter finds the whole study the ID belongs to
+
+- prim_server: a send to a destination with a send type other than 1 (DICOM) or 4 (archive) is now
+  marked failed.  Before, it was marked sent, and the study was moved to sent_dir, although nothing
+  was sent.  This covered types 2 (SCP) and 3 (FTP), which are not implemented, and `dicom`, the
+  install.sql default.
+
+**Database:** DBVER 3 → 4, step `db/004.sql`:
+- adds `receive.group_puid` and the indexes `group_puid` and `studyID`
+- adds the `study_group_minutes` setting (10)
+- groups the receives already recorded the same way, with 10 minutes
+- destinations' `send_type` defaults to 1 (DICOM), and any destination still set to `dicom` is
+  changed to 1
+
 ## 3.72.01 (2026-12-08)
 
 - Database upgrades are now done step by step with ALTER TABLE instead of reloading the databases.

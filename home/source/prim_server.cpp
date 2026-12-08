@@ -87,8 +87,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.05.01";
-const std::string strVersionDate = "2026-12-04";
+const std::string strVersionNum = "4.05.02";
+const std::string strVersionDate = "2026-12-08";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -2112,6 +2112,13 @@ struct RecvConf {
     int intTimeout = 10;
 };
 
+//Study grouping: some senders send each series of a study in its own association, which storescp puts
+//in its own PUID folder.  A new PUID of the same study (organization and Study Instance UID), on the same
+//receiver, that starts while another of its PUIDs is still receiving or within this many minutes of it
+//ending joins that PUID's group (receive.group_puid, the group's first PUID).  The study list shows
+//each group as one line.  config study_group_minutes; 0 turns grouping off.  Read on every indexing pass.
+static int g_intGroupMinutes = 10;
+
 //Values read from one received DICOM file.
 struct DcmInfo {
     std::string strSIUID, strSERUID, strSOPIUID, strStudyDesc, strAccn, strPName, strMRN, strDOB;
@@ -2354,8 +2361,27 @@ static bool fRecordImage(MYSQL* mconnect, const RecvConf& rec, const std::string
         return fail();
     }
 
+    //Group (see g_intGroupMinutes): another receive of this study on this receiver that is still receiving
+    //or ended recently.  Only used when this PUID's receive row is created; it keeps its group after that.
+    std::string strGroupSql = strPUIDSql;
+    if(g_intGroupMinutes > 0) {
+        if(!fIndexQuery(mconnect, strPUID, "SELECT COALESCE(group_puid, puid) FROM receive WHERE studyID=" + strStudyID + " AND rec_id=" + fSqlStr(mconnect, rec.strId, 20)
+                        + " AND servername=" + strServer + " AND puid<>" + strPUIDSql + " AND COALESCE(tendrec, NOW()) >= NOW() - INTERVAL " + std::to_string(g_intGroupMinutes)
+                        + " MINUTE ORDER BY tstartrec DESC, id DESC LIMIT 1;")) {
+            return fail();
+        }
+        MYSQL_RES* resGroup = mysql_store_result(mconnect);
+        if(resGroup) {
+            MYSQL_ROW row = mysql_fetch_row(resGroup);
+            if(row && row[0]) {
+                strGroupSql = fSqlStr(mconnect, fRowStr(row, 0), 32);
+            }
+            mysql_free_result(resGroup);
+        }
+    }
+
     //Receive: created by the study's first file, counted up by the rest.  fEndReceive ends it.
-    if(!fIndexQuery(mconnect, strPUID, "INSERT INTO receive SET puid=" + strPUIDSql + ", fullpath=" + strLocation + ", servername=" + strServer
+    if(!fIndexQuery(mconnect, strPUID, "INSERT INTO receive SET puid=" + strPUIDSql + ", group_puid=" + strGroupSql + ", fullpath=" + strLocation + ", servername=" + strServer
                     + ", SIUID=" + fSqlStr(mconnect, d.strSIUID, 68) + ", upid=" + strUPID + ", studyID=" + strStudyID + ", rec_id=" + fSqlStr(mconnect, rec.strId, 20)
                     + ", tstartrec=NOW(), senderAET=" + fSqlStr(mconnect, d.strSourceAET, 128) + ", callingAET=" + fSqlStr(mconnect, rec.strAET, 32)
                     + ", rec_images=1 ON DUPLICATE KEY UPDATE rec_images=rec_images+1, studyID=VALUES(studyID), upid=VALUES(upid), SIUID=VALUES(SIUID);")) {
@@ -3153,6 +3179,17 @@ void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::pa
 //One pass over this server's receivers: move finished drop files into study folders (directory
 //receivers), then record every new file in every study folder.  Called by fEndReceive each loop.
 void fIndexReceivers(MYSQL* mconnect) {
+    //study_group_minutes (0-1440); 10 when it is missing or not a number in that range.
+    std::vector<std::vector<std::string>> vecGroup;
+    int intGroup = 10;
+    if(fQueryRows(mconnect, "SELECT conf_value FROM config WHERE conf_name = 'study_group_minutes' LIMIT 1;", vecGroup) && !vecGroup.empty() && !vecGroup[0].empty()) {
+        const std::string& strValue = vecGroup[0][0];
+        if(!strValue.empty() && strValue.size() <= 4 && std::all_of(strValue.begin(), strValue.end(), [](unsigned char c) { return std::isdigit(c); })
+           && std::stoi(strValue) <= 1440) {
+            intGroup = std::stoi(strValue);
+        }
+    }
+    g_intGroupMinutes = intGroup;
     for(const RecvConf& rec : fLoadThisServerReceivers(mconnect)) {
         if(rec.strRecDir.empty() || !fs::is_directory(rec.strRecDir)) {
             fLogOnce("recdir:" + rec.strId + ":" + rec.strRecDir, rec.strId + " RECV  Receiver " + rec.strId + "'s rec_dir '" + rec.strRecDir + "' does not exist.");
@@ -4117,14 +4154,19 @@ void fSend() {
                                     fs::remove(p, ec);
                                 }
                             } else if (strSendType == "2") {
-                                //SCP type
-                                strLogMessage = strPUID + " SEND  Not implemented yet.";
+                                //SCP type.  Not sent, so not marked sent: it stays failed until the type is changed.
+                                strLogMessage = strPUID + " SEND  Send type 2 (SCP) is not implemented yet.";
                                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                strFailWhy = "send type 2 (SCP) is not implemented";
                             } else if (strSendType == "3") {
                                 //FTP type
-                                strLogMessage = strPUID + " SEND  Not implemented yet.";
+                                strLogMessage = strPUID + " SEND  Send type 3 (FTP) is not implemented yet.";
                                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                            } else if (strSendType == "4") {
+                                strFailWhy = "send type 3 (FTP) is not implemented";
+                            } else if (strSendType != "4") {
+                                //Not a send type (1 DICOM, 4 archive): nothing was sent.
+                                strFailWhy = "unknown send type '" + strSendType + "' (1 is DICOM, 4 is archive)";
+                            } else {
                                 //Archive type: encrypt the study with file_crypto, then copy the
                                 //encrypted copy to the configured archive directory (send_arc_dir).
                                 //The original study at strLocation is left untouched for the normal
