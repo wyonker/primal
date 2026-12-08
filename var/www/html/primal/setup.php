@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.00.17
+	//Version 1.00.18
 	//2026-12-08
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -32,8 +32,8 @@ $strNoteStart = '<tr><td colspan="2" style="white-space:normal; text-align:left"
 $strNoteEnd = '</small></div></td></tr>';
 
 //Rule conditions are run by prim_server with PCRE2 (Perl-compatible regex), not ECMAScript/std::regex.
-$strRegexNote = $strNoteStart . 'Perl-compatible regex (PCRE2), matched against the tag value only. '
-	. 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.' . $strNoteEnd;
+$strRegexNote = 'Perl-compatible regex (PCRE2), matched against the tag value only. '
+	. 'Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.';
 
 //Receivers run on the PRIMAL server named in their Server field.  Each prim_server registers itself in
 //the server table on first start, so the field is a list of those servers.  A receiver still set to
@@ -110,11 +110,19 @@ function fCheckServerChoice($conn, $strServer, $intRecId) {
 }
 
 //prim_server runs all Destination 0 rules first, then each destination's own rules on its own copy.
-$strDestNote = $strNoteStart . '<b>Warning: rule order.</b> Rules with Destination 0 change the study for every destination '
+$strDestNote = '<p><b>Warning: rule order.</b> Rules with Destination 0 change the study for every destination '
 	. 'and always run first. Rules for a specific destination (a destination number of this receiver) run afterwards, '
 	. 'on a separate copy of the study for that destination, so they always see the study after every Destination 0 '
 	. 'change, whatever their Order. That copy is made only if one of the destination\'s rules changes a file, and it '
-	. 'uses as much disk space as the study itself.' . $strNoteEnd;
+	. 'uses as much disk space as the study itself.</p>';
+
+//The rule notes, as one link under Rule Condition that opens them in a pop-up.  The pop-up sits inside the
+//rule's form, so its Close button is type="button" (a nested <form method="dialog"> would not work).
+$strRulesNote = $strNoteStart . 'Rule conditions and rule order: <a href="#" onclick="document.getElementById(\'rulesNotes\').showModal(); return false;">click here to see</a>'
+	. '<dialog id="rulesNotes" style="max-width:40em; font-size:medium; white-space:normal; text-align:left" onclick="if(event.target === this) this.close();">'
+	. '<p><b>Rule conditions.</b> ' . $strRegexNote . '</p>' . $strDestNote
+	. '<p style="text-align:right"><button type="button" onclick="this.closest(\'dialog\').close();">Close</button></p>'
+	. '</dialog>' . $strNoteEnd;
 
 echo <<<EOT
 <HTML>
@@ -903,7 +911,7 @@ if($_GET['action'] == 'Rec') {
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Rule Condition (<a href="setup_test.php?action=Rule&rec=' . $_GET['rec'] . '&rule=' . $_GET['rule'] . '">test</a>):</td>';
 		echo '<td><input type="text" name="proc_cond" value ="' . $row["proc_cond"] . '" /></td></tr>';
-		echo $strRegexNote;
+		echo $strRulesNote;
 		echo '<tr><td>' . '<label for="proc_action">Action Type:</label></td><td>';
 		echo '<select name="proc_action" id="proc_action">';
 		echo '<option value="1"';
@@ -948,7 +956,6 @@ if($_GET['action'] == 'Rec') {
 		echo '<td><input type="text" name="proc_order" value ="' . $row["proc_order"] . '" /></td></tr>';
 		echo '<tr><td>' . 'Destination (0 for all):</td>';
 		echo '<td><input type="text" name="proc_dest" value ="' . $row["proc_dest"] . '" /></td></tr>';
-		echo $strDestNote;
 		echo '<tr><td>' . '<label for="active">Active?:</label></td><td>';
 		//prim_server runs a rule only when active = 1.
 		echo '<select name="proc_active" id="proc_active" default=1>';
@@ -1006,7 +1013,7 @@ if($_GET['action'] == 'Rec') {
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Rule Condition:</td>';
 		echo '<td><input type="text" name="proc_cond" /></td></tr>';
-		echo $strRegexNote;
+		echo $strRulesNote;
 		echo '<tr><td>' . '<label for="proc_action">Action Type:</label></td><td>';
 		echo '<select name="proc_action" id="proc_action">';
 		echo '<option value="1">Pass</option>';
@@ -1023,7 +1030,6 @@ if($_GET['action'] == 'Rec') {
 		echo '<td><input type="text" name="proc_order" value="1" /></td></tr>';
 		echo '<tr><td>' . 'Destination (0 for all):</td>';
 		echo '<td><input type="text" name="proc_dest" value="0" /></td></tr>';
-		echo $strDestNote;
 		echo '<tr><td>' . '<label for="active">Active?:</label></td><td>';
 		echo '<select name="proc_active" id="proc_active" default=1>';
 		//prim_server runs a rule only when active = 1.

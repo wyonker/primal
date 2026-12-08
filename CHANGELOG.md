@@ -105,6 +105,9 @@ finds one.
   config.php by hand.  error.php's form also put the database password into the page.
   README.rpm's manual steps now set up the two logins.
 
+- setup.php: the rule-condition (PCRE2) note and the rule-order warning are one "click here to see" link
+  under Rule Condition, which opens them in a pop-up.
+
 **Upgrade notes:** install.bash no longer turns firewalld off, and it no longer turns it back on
 either.  A server it set up before still has firewalld stopped and disabled.  To run it, enable it
 and open the web server and each receiver's DICOM port (see packaging/rpm/README.rpm).
