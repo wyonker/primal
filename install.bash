@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 28
-#2026-12-08
+#Version 29
+#2026-12-09
 # Author:  Will Yonker
 # License GPLv3
 
@@ -12,7 +12,7 @@
 #   3. builds the RPMs on this server (packaging/rpm/build_rpms.bash --local; they are kept in
 #      packaging/rpm/out/local, to install on other servers of the same release)
 #   4. installs them (primal-dcmtk, primal-server, primal-web) and sets the server up: its name, the
-#      databases and their login, Mirth Connect and the web server.  It leaves the firewall alone: open
+#      databases and their login, and the web server.  It leaves the firewall alone: open
 #      the web server and each receiver's DICOM port yourself if firewalld is running (see
 #      packaging/rpm/README.rpm).
 # Run it again to upgrade: it builds the packages from the source as it is now and installs them.
@@ -516,60 +516,6 @@ echo "Starting MariaDB"
 	systemctl restart mariadb.service
 	sleep 1
 
-echo "Checking to see if HL7 software is installed"
-HASHL7=`rpm -qa|grep mirthconnect|wc -l`
-if [ $HASHL7 -gt 0 ]
-then
-	echo "Good.  HL7 software is installed."
-	sleep 1
-else
-	echo "HL7 software not found.  Do you want to install? {yes/no}"
-	read USER_INPUT
-	USER_INPUT=`echo "$USER_INPUT"|tr '[:upper:]' '[:lower:]'`
-	if [ "$USER_INPUT" == "yes" ] && ! ls home/hl7/packages/*.rpm >/dev/null 2>&1
-	then
-		echo "The Mirth Connect packages are not in this source (home/hl7/packages).  Install Mirth Connect"
-		echo "yourself, then run this script again to give it access to the mirth_primal database."
-		sleep 3
-	elif [ "$USER_INPUT" == "yes" ]
-	then
-		rpm -Uvh home/hl7/packages/*.rpm
-		HASHL7=`rpm -qa|grep mirthconnect|wc -l`
-		if [ $HASHL7 -lt 1 ]
-		then
-			echo "Error:  HL7 software could not be installed.  Exiting..."
-			exit 1
-		fi
-		cp home/hl7/packages/mirth.properties /opt/mirthconnect/conf/
-		echo "Checking if HL7 database exists."
-		HL7DBEXISTS=`echo "show databases"|mysql -u root|grep mirthdb|wc -l`
-		if [ $HL7DBEXISTS -gt 0 ]
-		then
-			echo "HL7 database exists."
-			sleep 1
-			echo "Checking if PRIMAL has access to the database."
-			HASDBACCESS=`echo "SELECT user, Grant_priv FROM mysql.db WHERE Db = 'primalhl7';"|mysql -u root|grep "primal"|tr "\t" " "|cut -d " " -f2`
-			if [ "$HASDBACCESS" == "Y" ]
-			then
-				echo "PRIMAL has access to the database."
-				sleep 1
-			else
-				echo "Granting PRIMAL user access to primalhl7 database"
-				echo "grant all privileges on primalhl7.* to 'primal'@'localhost' identified by 'primal' with grant option;"|mysql -u root
-				HASDBACCESS=`echo "SELECT user, Grant_priv FROM mysql.db WHERE Db = 'primalhl7';"|mysql -u root|grep "primal"|tr "\t" " "|cut -d " " -f2`
-				if [ "$HASDBACCESS" != "Y" ]
-				then
-					echo "Could not grant access to the primalhl7 database for PRIMAL user.  Exiting..."
-					exit 1
-				fi
-			fi
-		fi
-	else
-		echo "Not installing HL7 software..."
-	fi
-fi
-
-
 echo "Creating or upgrading the databases (primal, mirth_primal, primpsg)..."
 	#primal_db creates them on a new server.  On an existing one it compares their layout version (DBVER)
 	#with install.sql's: when they are the same it changes nothing; otherwise it backs them up to
@@ -847,12 +793,6 @@ echo "Checking the database logins"
 		else
 			echo "  config.php: WARNING: could not set up the web pages' login $NEWWUSER."
 		fi
-	fi
-
-	#Mirth Connect writes HL7 results with its own login, when it has one.
-	if [ "`mysql -N -e "SELECT COUNT(*) FROM mysql.user WHERE user = 'mirth' AND host = 'localhost';"`" -gt 0 ]
-	then
-		mysql -e "GRANT ALL PRIVILEGES ON mirth_primal.* TO 'mirth'@'localhost';"
 	fi
 
 #Open file and process limits (added once).

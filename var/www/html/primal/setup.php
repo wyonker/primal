@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.00.23
+	//Version 1.00.25
 	//2026-12-09
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -552,7 +552,7 @@ if((!isset($_GET['rec'])) && (!isset($_GET['rule'])) && (!isset($_GET['dest'])))
 		$result = mysqli_query($conn, $strQuery);
 		$row = mysqli_fetch_assoc($result);
 		array_push($arrRec, $row['conf_rec_id']);
-		echo '<tr><td><div id="rec"><br><br><a href="/primal/setup.php?action=Rec&rec=' . $row['conf_rec_id'] . '">' . $row['conf_name'] . '</a></div></td>';
+		echo '<tr><td><div id="rec" class="fill"><br><br><a href="/primal/setup.php?action=Rec&rec=' . $row['conf_rec_id'] . '">' . $row['conf_name'] . '</a></div></td>';
 	} else {
 		$strQuery = "SELECT * FROM conf_rec WHERE conf_name != \"!Global!\";";
 		$result = mysqli_query($conn, $strQuery);
@@ -560,11 +560,15 @@ if((!isset($_GET['rec'])) && (!isset($_GET['rule'])) && (!isset($_GET['dest'])))
 		while($row = mysqli_fetch_assoc($result)) {
 			$intLC=1;
 			array_push($arrRec, $row['conf_rec_id']);
-			echo '<td><div id="rec"><br><br><a href="/primal/setup.php?action=Rec&rec=' . $row['conf_rec_id'] . '">' . $row['conf_name'] . '</a></div></td>';
+			echo '<td><div id="rec" class="fill"><br><br><a href="/primal/setup.php?action=Rec&rec=' . $row['conf_rec_id'] . '">' . $row['conf_name'] . '</a></div></td>';
 		}
 		array_push($arrRec, "0");
-		echo '<td><div id="rec"><br><br><a href="/primal/setup.php?action=Rec&rec=-1">Add Receiver</a></div></td></tr>';
+		echo '<td><div id="rec" class="fill"><br><br><a href="/primal/setup.php?action=Rec&rec=-1">Add Receiver</a></div></td></tr>';
 	}
+	//A short row of down arrows between the receivers, their rules and their destinations: the way the
+	//studies go (tr.flow in default.css).
+	$strFlow = '<tr class="flow">' . str_repeat('<td>&#9660;</td>', count($arrRec)) . '</tr>';
+	echo $strFlow;
 	//Now let's show the routes.
 	echo "<tr>";
 	foreach($arrRec as &$rec) {
@@ -572,40 +576,53 @@ if((!isset($_GET['rec'])) && (!isset($_GET['rule'])) && (!isset($_GET['dest'])))
 		//move a rule up or down (btnMoveRule).
 		$strQuery = "SELECT conf_proc_id, proc_name, proc_dest, active FROM conf_proc WHERE conf_rec_id = " . $rec . " ORDER BY proc_order, conf_proc_id;";
 		$result = mysqli_query($conn, $strQuery);
-		echo '<td><div id="rec"><br><br>';
+		//The box grows with its rules (.rules in default.css): wide enough for a 16-character name, wider for
+		//longer ones, with very long names cut short (the whole name shows on hover).
+		echo '<td class="rulescell"><div class="rules">';
 		$intRuleCount = mysqli_num_rows($result);
 		$intRuleNum = 0;
 		if($intRuleCount > 0) {
-			echo '<form method="post" action="setup.php' . (($_GET['action'] ?? '') == 'defaults' ? '?action=defaults' : '') . '" style="margin:0">';
+			echo '<form method="post" action="setup.php' . (($_GET['action'] ?? '') == 'defaults' ? '?action=defaults' : '') . '" class="rulelist">';
 			echo '<input type="hidden" name="back" value="' . htmlspecialchars($_GET['action'] ?? '') . '" />';
 		}
 		while($row = mysqli_fetch_assoc($result)) {
 			$intRuleNum++;
 			$strId = (int)$row['conf_proc_id'];
+			$strName = htmlspecialchars($row['proc_name']);
+			echo '<div class="rule">';
 			echo '<button type="submit" name="btnMoveRule" value="' . $strId . ':up" title="Move up"' . ($intRuleNum == 1 ? ' disabled' : '') . ' style="padding:0 0.3em">&#9650;</button>';
-			echo '<button type="submit" name="btnMoveRule" value="' . $strId . ':down" title="Move down"' . ($intRuleNum == $intRuleCount ? ' disabled' : '') . ' style="padding:0 0.3em">&#9660;</button> ';
-			echo '<a href="/primal/setup.php?action=Rule&rec=' . $rec . '&rule=' . $strId . '">' . htmlspecialchars($row['proc_name']) . '</a>';
+			echo '<button type="submit" name="btnMoveRule" value="' . $strId . ':down" title="Move down"' . ($intRuleNum == $intRuleCount ? ' disabled' : '') . ' style="padding:0 0.3em">&#9660;</button>';
+			echo '<a class="rulename" title="' . $strName . '" href="/primal/setup.php?action=Rule&rec=' . $rec . '&rule=' . $strId . '">' . $strName . '</a>';
+			echo '</div>';
+			//Its destination and whether it is off, on a small line of their own under the name.
+			$arrNotes = array();
 			if((int)$row['proc_dest'] != 0) {
-				echo ' <small>(destination ' . (int)$row['proc_dest'] . ')</small>';
+				$arrNotes[] = 'destination ' . (int)$row['proc_dest'];
 			}
 			if($row['active'] != 1) {
-				echo ' <small>(not active)</small>';
+				$arrNotes[] = 'not active';
 			}
-			echo '<br>';
+			if($arrNotes) {
+				echo '<div class="rulenote">(' . implode(', ', $arrNotes) . ')</div>';
+			}
 		}
 		if($intRuleCount > 0) {
 			echo '</form>';
+		}
+		echo '<div class="rulesfoot">';
+		if($intRuleCount > 0) {
 			echo '<small><a href="rules_help.php">How rules work</a></small><br>';
 		}
-		echo '<div id="rec"><a href="/primal/setup.php?action=Rule&rec=' . $rec . '&rule=0">Add Rule</a></div></td>';
+		echo '<a href="/primal/setup.php?action=Rule&rec=' . $rec . '&rule=0">Add Rule</a></div></div></td>';
 	}
 	echo "</tr>";
+	echo $strFlow;
 	//Now let's show the destinations.
 	echo "<tr>";
 	foreach($arrRec as &$rec) {
 		$strQuery = "SELECT conf_send_id, send_name FROM conf_send WHERE conf_rec_id = " . $rec . ";";
 		$result = mysqli_query($conn, $strQuery);
-		echo '<td><div id="rec"><br><br>';
+		echo '<td><div id="rec" class="fill"><br><br>';
 		while($row = mysqli_fetch_assoc($result)) {
 			echo '<a href="/primal/setup.php?action=Dest&rec=' . $rec . '&dest=' . $row['conf_send_id'] . '">' . $row['send_name'] . '</a><br>';
 		}

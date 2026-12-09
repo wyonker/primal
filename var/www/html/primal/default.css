@@ -138,6 +138,68 @@ body {
     border-radius: 10px 10px 10px 10px;
 }
 
+/* setup.php: the receiver and destination boxes fill their column, so they line up with the rule list. */
+#rec.fill {
+	width: 100%;
+	min-width: 100px;
+	box-sizing: border-box;
+}
+
+/* setup.php: the small down arrows between receivers, rules and destinations (the way studies go). */
+tr.flow td {
+	padding: 0;
+	height: auto;
+	line-height: 1;
+	font-size: 12px;
+	text-align: center;
+	color: #555;
+}
+
+/* setup.php: a receiver's rule list.  At least as wide as the arrows and a 16-character name, wider for a
+   longer one (a name past about 32 characters ends in ..., with the whole name on hover), and as tall as
+   its rules.  Every box in the row is as tall as the tallest (the 1px cell height lets the box's 100%
+   height be the row's).  The list is centered in the box as a block, with its rules left-aligned. */
+td.rulescell {
+	height: 1px;
+	vertical-align: top;
+}
+.rules {
+	min-width: 18em;
+	min-height: 100px;
+	height: 100%;
+	padding: 2.5em 0.5em 0.5em 0.5em;
+	box-sizing: border-box;
+	background: lightGrey;
+	border-radius: 10px;
+	text-align: center;
+}
+.rules .rulelist {
+	display: inline-block;
+	margin: 0;
+	text-align: left;
+}
+.rules .rule {
+	display: flex;
+	align-items: baseline;
+	gap: 0.2em;
+	white-space: nowrap;
+}
+.rules .rulename {
+	display: inline-block;
+	max-width: 32ch;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	vertical-align: bottom;
+}
+.rules .rulenote {
+	margin: 0 0 0.2em 3.6em;
+	font-size: smaller;
+}
+.rules .rulesfoot {
+	margin-top: 0.4em;
+	text-align: center;
+}
+
 #proc {
 	width: 100px; 
 	height: 100px; 

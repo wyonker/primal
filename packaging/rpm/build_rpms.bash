@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 1.00.04
-#2026-12-08
+#Version 1.00.05
+#2026-12-09
 # Author:  Will Yonker
 # License GPLv3
 #
@@ -130,7 +130,7 @@ FILES="LICENSE etc/primal/primal.db etc/primal/primal.version etc/primal/keyimag
 	home/source/prim_server.cpp home/source/file_crypto.cpp home/source/file_crypto.h home/source/get_key_image.bash
 	home/dicom/install/install.sql home/dicom/install/db home/dicom/install/primal_db.bash var/www/html/primal
 	packaging/rpm/prim_server.service packaging/rpm/primal.sudoers packaging/rpm/primal.logrotate
-	packaging/rpm/primal-profile.sh packaging/rpm/README.rpm"
+	packaging/rpm/primal-profile.sh packaging/rpm/primal-httpd.conf packaging/rpm/README.rpm"
 (cd "$REPO" && tar -czf "$TOP/SOURCES/primal-$VERSION.tar.gz" --transform "s,^,primal-$VERSION/," $FILES)
 cp "$HERE/primal-dcmtk.spec" "$TOP/SPECS/"
 #mock rebuilds from the source RPM, so the version goes into the spec itself.

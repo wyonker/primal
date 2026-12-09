@@ -43,6 +43,30 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.00.01 (2026-12-09)
+
+- Setup page (setup.php 1.00.25, default.css):
+  - The rule boxes size themselves to their rules.  They are at least wide enough for the arrows and a
+    16-character name, and grow for longer names.  A name past about 32 characters ends in "...", with
+    the whole name on hover.  They grow taller with more rules instead of hiding the extra ones, and
+    every rule box in the row is as tall as the tallest.  The list is centered in its box, with the
+    rules left-aligned, and "Add Rule" is a plain link instead of its own box.
+  - A rule's "(destination N)" and "(not active)" notes are on a small line under its name.
+  - The receiver and destination boxes stretch to their column's width, so they line up with the rules.
+  - Small down arrows between the receivers, their rules and their destinations show which way the
+    studies go.
+- primal-web installs `/etc/httpd/conf.d/primal.conf` (packaging/rpm/primal-httpd.conf).  It makes
+  browsers check with the server before reusing a cached default.css, so a new look shows right after
+  an upgrade.  Before, a browser could keep using its old copy for days, and the setup page showed new
+  layout code with the old styles.  A browser that already has the current file gets a quick "not
+  modified" reply.  To pick up the new styles once, before this setting reaches a browser, press
+  Ctrl+F5 on any PRIMAL page.
+- install.bash (29) no longer checks for Mirth Connect.  It used to offer to install it from
+  `home/hl7/packages`, which is no longer in the source, and to set up the old `primalhl7` database.
+  It also used to grant a `mirth`@`localhost` login access to mirth_primal.  Mirth Connect now runs in
+  a container, so give its database login access to mirth_primal yourself.  The mirth_primal database
+  is still created and upgraded as before.
+
 ## 5.00.00 (2026-12-09)
 
 A major version: every database is now UTF-8, so names and descriptions in any language are stored and

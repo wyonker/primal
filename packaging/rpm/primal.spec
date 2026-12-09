@@ -1,4 +1,4 @@
-# Version 1.00.05
+# Version 1.00.06
 # 2026-12-09
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
@@ -105,6 +105,8 @@ install -m 0644 var/www/html/primal/*.php var/www/html/primal/*.css %{buildroot}
 # The pages, except config.php (the database login, kept on upgrade).
 (cd %{buildroot} && ls var/www/html/primal/*.php var/www/html/primal/*.css | grep -v "/config.php$" | sed "s|^|/|") > web.files
 install -D -m 0440 packaging/rpm/primal.sudoers %{buildroot}%{_sysconfdir}/sudoers.d/primal
+# Browsers recheck default.css after an upgrade instead of keeping their cached copy.
+install -D -m 0644 packaging/rpm/primal-httpd.conf %{buildroot}%{_sysconfdir}/httpd/conf.d/primal.conf
 
 %pre server
 # primal.db (database login) is readable by this group; primal-web adds apache to it.
@@ -160,6 +162,7 @@ systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
 %attr(0640,root,apache) %config(noreplace) /var/www/html/primal/config.php
 %attr(0755,apache,apache) %dir /var/www/html/primal/tmp
 %attr(0440,root,root) %config(noreplace) %{_sysconfdir}/sudoers.d/primal
+%config(noreplace) %{_sysconfdir}/httpd/conf.d/primal.conf
 
 %changelog
 * Thu Dec 03 2026 Will Yonker - %{primal_version}-1
