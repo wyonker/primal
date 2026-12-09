@@ -1,13 +1,14 @@
--- Version 1.03.00
--- 2026-12-08
+-- Version 1.04.00
+-- 2026-12-09
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
 --
 -- When the layout changes: change it here, raise DBVER below by one, and add db/NNN.sql (the new
 -- DBVER, three digits) with the ALTER statements that make the same change to an existing database.
 -- Also raise PRIMAL_DBVER in var/www/html/primal/functions.php.  See CHANGELOG.md.
+-- Every database and table is utf8mb4 (collation utf8mb4_unicode_ci), from the CREATE DATABASE defaults.
 DROP DATABASE IF EXISTS primal;
-CREATE DATABASE IF NOT EXISTS primal;
+CREATE DATABASE IF NOT EXISTS primal CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 use primal;
 create table patient (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	pname varchar(194),
@@ -286,13 +287,13 @@ create index image_puid_indx on image(puid);
 create index series_modality on series(Modality);
 insert into config (conf_name, conf_value) values ('use_db', '0');
 insert into config (conf_name, conf_value) values ('study_group_minutes', '10');
-insert into config (conf_name, conf_value) values ('DBVER', '4');
+insert into config (conf_name, conf_value) values ('DBVER', '5');
 INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
 INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = '1', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;
 
 DROP DATABASE IF EXISTS mirth_primal;
-CREATE DATABASE IF NOT EXISTS mirth_primal;
+CREATE DATABASE IF NOT EXISTS mirth_primal CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 use mirth_primal;
 create table rec (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
     rec_date datetime not null default "1970-01-01 00:00:00",
@@ -307,7 +308,7 @@ create table rec (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 -- login primal.* and mirth_primal.*, and Mirth Connect's 'mirth' login mirth_primal.* when it exists.
 
 DROP DATABASE IF EXISTS primpsg;
-CREATE DATABASE IF NOT EXISTS primpsg;
+CREATE DATABASE IF NOT EXISTS primpsg CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 use primpsg;
 CREATE TABLE images (
   id mediumint(9) NOT NULL AUTO_INCREMENT,
@@ -318,4 +319,4 @@ CREATE TABLE images (
   IMAGENUM int(5) NOT NULL default 0,
   CREATED datetime DEFAULT NULL,
   PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=348632 DEFAULT CHARSET=latin1;
+) ENGINE=InnoDB AUTO_INCREMENT=348632 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

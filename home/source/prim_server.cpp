@@ -39,6 +39,7 @@ With a large chunck of stuff now being in the DB, let work needs to be done here
 // DCMTK's dcmdata library: prim_server reads DICOM files directly (no dcmdump).
 #include "dcmtk/config/osconfig.h"
 #include "dcmtk/dcmdata/dctk.h"
+#include "dcmtk/dcmsr/dsrdoc.h"
 //#include <mysql/my_global.h>
 #include <mysql/mysql.h>
 #include <thread>
@@ -87,8 +88,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.05.06";
-const std::string strVersionDate = "2026-12-08";
+const std::string strVersionNum = "4.06.00";
+const std::string strVersionDate = "2026-12-09";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -551,6 +552,9 @@ MYSQL* connectMainDB(const std::string& strSchema, const std::string& strLogPref
         return nullptr;
     }
     mysql_options(conn, MYSQL_OPT_RECONNECT, "1");
+    //Everything is UTF-8: the tables are utf8mb4 (database step 5) and fReadDcmInfo converts each
+    //file's text to UTF-8 before it is recorded.
+    mysql_options(conn, MYSQL_SET_CHARSET_NAME, "utf8mb4");
     const std::string strDB = strSchema.empty() ? mainDB.DBNAME : strSchema;
     if (!mysql_real_connect(conn, mainDB.DBHOST.c_str(), mainDB.DBUSER.c_str(),
                             mainDB.DBPASS.c_str(), strDB.c_str(), mainDB.intDBPORT, NULL, 0)) {
@@ -1583,9 +1587,570 @@ bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey) {
     return true;
 }
 
+//---------------------------------------------------------------------------------------------------
+//SR->Image (rule action 8): a structured report (e.g. a radiation dose report) made into Secondary
+//Capture images, so it shows with the rest of the study in a PACS viewer.  The report is laid out as
+//text (a header with the patient and study, then every content item in its tree order, indented by
+//level), drawn by Ghostscript (/usr/bin/gs) one page at a time, and each page is saved in the study
+//folder as <SR file name without .dcm>.srimg<N>.dcm: a new series in the same study, modality OT.
+//The SR itself is left as it is.  If page 1 is already there (the rules ran before), nothing is made.
+//---------------------------------------------------------------------------------------------------
+
+#ifndef PRIM_GS
+#define PRIM_GS "/usr/bin/gs"
+#endif
+
+//The file name of page intPage (1, 2, ...) made from an SR file.
+static fs::path fSRImagePath(const fs::path& srPath, int intPage) {
+    return srPath.parent_path() / (srPath.stem().string() + ".srimg" + std::to_string(intPage) + ".dcm");
+}
+
+//Is this data set a structured report (any SR storage SOP class, 1.2.840.10008.5.1.4.1.1.88.*)?
+static bool fIsSRDataset(DcmItem* pDataset) {
+    std::string strClass;
+    return fGetDcmValue(pDataset, DCM_SOPClassUID, strClass) && strClass.rfind("1.2.840.10008.5.1.4.1.1.88.", 0) == 0;
+}
+
+//DICOM date YYYYMMDD as YYYY-MM-DD; anything else as it is.
+static std::string fSRDate(const std::string& s) {
+    if(s.size() >= 8 && std::all_of(s.begin(), s.begin() + 8, ::isdigit)) {
+        return s.substr(0, 4) + "-" + s.substr(4, 2) + "-" + s.substr(6, 2);
+    }
+    return s;
+}
+
+//DICOM time HHMMSS(.ffffff) as HH:MM:SS (or HH:MM); anything else as it is.
+static std::string fSRTime(const std::string& s) {
+    if(s.size() >= 4 && std::all_of(s.begin(), s.begin() + 4, ::isdigit)) {
+        std::string strOut = s.substr(0, 2) + ":" + s.substr(2, 2);
+        if(s.size() >= 6 && ::isdigit((unsigned char) s[4]) && ::isdigit((unsigned char) s[5])) {
+            strOut += ":" + s.substr(4, 2);
+        }
+        return strOut;
+    }
+    return s;
+}
+
+//DICOM date-time YYYYMMDDHHMMSS... as YYYY-MM-DD HH:MM:SS.
+static std::string fSRDateTime(const std::string& s) {
+    if(s.size() > 8) {
+        return fSRDate(s.substr(0, 8)) + " " + fSRTime(s.substr(8));
+    }
+    return fSRDate(s);
+}
+
+//DICOM person name Family^Given^Middle^Prefix^Suffix (first group only) as "Family, Given Middle".
+static std::string fSRPName(const std::string& s) {
+    std::string strName = s.substr(0, s.find('='));
+    std::vector<std::string> vecParts;
+    std::stringstream ss(strName);
+    std::string strPart;
+    while(std::getline(ss, strPart, '^')) {
+        vecParts.push_back(strPart);
+    }
+    if(vecParts.empty()) {
+        return strName;
+    }
+    std::string strOut = vecParts[0];
+    std::string strRest;
+    for(size_t i = 1; i < vecParts.size() && i < 3; i++) {
+        if(!vecParts[i].empty()) {
+            strRest += (strRest.empty() ? "" : " ") + vecParts[i];
+        }
+    }
+    if(!strRest.empty()) {
+        strOut += (strOut.empty() ? "" : ", ") + strRest;
+    }
+    return strOut;
+}
+
+//A measurement unit as shown: none for "no units" (UCUM 1); a UCUM code shown as its own meaning gets
+//· for . and ² for a trailing 2 after a letter (Gym2 is shown as the vendor wrote it).
+static std::string fSRUnit(const DSRCodedEntryValue& unit) {
+    const std::string strValue = unit.getCodeValue().c_str();
+    std::string strMeaning = unit.getCodeMeaning().c_str();
+    if(strValue == "1" || strMeaning == "no units") {
+        return "";
+    }
+    if(strMeaning.empty()) {
+        strMeaning = strValue;
+    }
+    if(strMeaning == strValue) {
+        std::string strOut;
+        for(size_t i = 0; i < strMeaning.size(); i++) {
+            const char c = strMeaning[i];
+            if(c == '.') {
+                strOut += "\xC2\xB7";   //middle dot
+            } else if(c == '2' && i > 0 && ::isalpha((unsigned char) strMeaning[i - 1]) && (i + 1 == strMeaning.size() || !::isalnum((unsigned char) strMeaning[i + 1]))) {
+                strOut += "\xC2\xB2";   //superscript two
+            } else {
+                strOut += c;
+            }
+        }
+        return strOut;
+    }
+    return strMeaning;
+}
+
+//A UTF-8 string as a PostScript string literal in ISO Latin-1 (the fonts are re-encoded to it):
+//characters Latin-1 doesn't have are shown as ?.
+static std::string fPsString(const std::string& strUtf8) {
+    std::string strOut = "(";
+    auto addByte = [&](unsigned int b) {
+        if(b == '(' || b == ')' || b == '\\') {
+            strOut += '\\';
+            strOut += (char) b;
+        } else if(b < 32 || b > 126) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "\\%03o", b);
+            strOut += buf;
+        } else {
+            strOut += (char) b;
+        }
+    };
+    for(size_t i = 0; i < strUtf8.size(); ) {
+        const unsigned char c = strUtf8[i];
+        unsigned int cp = 0;
+        int intLen = 1;
+        if(c < 0x80) {
+            cp = c;
+        } else if((c & 0xE0) == 0xC0) {
+            cp = c & 0x1F; intLen = 2;
+        } else if((c & 0xF0) == 0xE0) {
+            cp = c & 0x0F; intLen = 3;
+        } else if((c & 0xF8) == 0xF0) {
+            cp = c & 0x07; intLen = 4;
+        } else {
+            cp = '?';
+        }
+        for(int k = 1; k < intLen; k++) {
+            if(i + k >= strUtf8.size() || (strUtf8[i + k] & 0xC0) != 0x80) {
+                cp = '?';
+                intLen = k;
+                break;
+            }
+            cp = (cp << 6) | (strUtf8[i + k] & 0x3F);
+        }
+        i += intLen;
+        if(cp == '\t') {
+            cp = ' ';
+        }
+        addByte(cp < 32 && cp != ' ' ? '?' : (cp < 256 ? cp : '?'));
+    }
+    return strOut + ")";
+}
+
+//One line of the report as it is laid out: its indent (0 = top level), and whether it is a heading.
+struct SRLine {
+    int intIndent = 0;
+    bool bHeading = false;
+    std::string strText;
+};
+
+//Split text into lines of at most intMax characters (at a space where there is one).
+static std::vector<std::string> fWrapText(const std::string& strText, size_t intMax) {
+    std::vector<std::string> vecOut;
+    std::string strRest = strText;
+    if(intMax < 10) {
+        intMax = 10;
+    }
+    while(strRest.size() > intMax) {
+        size_t intCut = strRest.rfind(' ', intMax);
+        if(intCut == std::string::npos || intCut < intMax / 3) {
+            intCut = intMax;
+            while(intCut > 0 && (strRest[intCut] & 0xC0) == 0x80) {
+                intCut--;   //Not inside a UTF-8 character.
+            }
+        }
+        vecOut.push_back(strRest.substr(0, intCut));
+        strRest = strRest.substr(intCut);
+        if(!strRest.empty() && strRest[0] == ' ') {
+            strRest.erase(0, 1);
+        }
+    }
+    vecOut.push_back(strRest);
+    return vecOut;
+}
+
+//The content items of an SR as lines: a container is a heading, every other item "Name: value".
+//Returns the document title (the root container's name).
+static std::string fSRLines(DSRDocument& doc, std::vector<SRLine>& vecLines) {
+    std::string strTitle;
+    DSRDocumentTree& tree = doc.getTree();
+    if(tree.gotoRoot() == 0) {
+        return strTitle;
+    }
+    do {
+        DSRContentItem& item = tree.getCurrentContentItem();
+        const size_t intLevel = tree.getLevel();
+        const std::string strName = item.getConceptName().getCodeMeaning().c_str();
+        if(intLevel <= 1) {
+            strTitle = strName;
+            continue;
+        }
+        SRLine line;
+        line.intIndent = (int) intLevel - 2;
+        std::string strValue;
+        switch(item.getValueType()) {
+            case DSRTypes::VT_Container:
+                line.bHeading = true;
+                break;
+            case DSRTypes::VT_Text:
+            case DSRTypes::VT_UIDRef:
+                strValue = item.getStringValue().c_str();
+                break;
+            case DSRTypes::VT_PName:
+                strValue = fSRPName(item.getStringValue().c_str());
+                break;
+            case DSRTypes::VT_Date:
+                strValue = fSRDate(item.getStringValue().c_str());
+                break;
+            case DSRTypes::VT_Time:
+                strValue = fSRTime(item.getStringValue().c_str());
+                break;
+            case DSRTypes::VT_DateTime:
+                strValue = fSRDateTime(item.getStringValue().c_str());
+                break;
+            case DSRTypes::VT_Code:
+                strValue = item.getCodeValue().getCodeMeaning().c_str();
+                break;
+            case DSRTypes::VT_Num: {
+                const DSRNumericMeasurementValue& num = item.getNumericValue();
+                strValue = num.getNumericValue().c_str();
+                if(strValue.empty()) {
+                    strValue = num.getNumericValueQualifier().getCodeMeaning().c_str();
+                } else {
+                    const std::string strUnit = fSRUnit(num.getMeasurementUnit());
+                    if(!strUnit.empty()) {
+                        strValue += " " + strUnit;
+                    }
+                }
+                break;
+            }
+            case DSRTypes::VT_Image:
+                strValue = "(image reference)";
+                break;
+            case DSRTypes::VT_Composite:
+                strValue = "(object reference)";
+                break;
+            case DSRTypes::VT_Waveform:
+                strValue = "(waveform reference)";
+                break;
+            case DSRTypes::VT_SCoord:
+            case DSRTypes::VT_SCoord3D:
+            case DSRTypes::VT_TCoord:
+                strValue = "(coordinates)";
+                break;
+            default:
+                continue;   //By-reference items and included templates.
+        }
+        if(line.bHeading) {
+            line.strText = strName;
+        } else if(strName.empty()) {
+            line.strText = strValue;
+        } else {
+            line.strText = strName + ": " + strValue;
+        }
+        if(!line.strText.empty()) {
+            vecLines.push_back(line);
+        }
+    } while(tree.iterate());
+    return strTitle;
+}
+
+//Read a binary PGM (P5, 8 bit) as Ghostscript's pgmraw writes it.
+static bool fReadPgm(const fs::path& pgmPath, unsigned int& intWidth, unsigned int& intHeight, std::vector<Uint8>& vecPixels) {
+    std::ifstream in(pgmPath, std::ios::binary);
+    if(!in) {
+        return false;
+    }
+    auto nextToken = [&](std::string& strToken) {
+        strToken.clear();
+        int c;
+        while((c = in.get()) != EOF) {
+            if(c == '#') {
+                while((c = in.get()) != EOF && c != '\n') { }
+            } else if(!isspace(c)) {
+                strToken += (char) c;
+                break;
+            }
+        }
+        while((c = in.peek()) != EOF && !isspace(c)) {
+            strToken += (char) in.get();
+        }
+        return !strToken.empty();
+    };
+    std::string strMagic, strW, strH, strMax;
+    if(!nextToken(strMagic) || strMagic != "P5" || !nextToken(strW) || !nextToken(strH) || !nextToken(strMax) || strMax != "255") {
+        return false;
+    }
+    in.get();   //The single whitespace before the pixels.
+    intWidth = (unsigned int) std::stoul(strW);
+    intHeight = (unsigned int) std::stoul(strH);
+    if(intWidth == 0 || intHeight == 0 || intWidth > 10000 || intHeight > 10000) {
+        return false;
+    }
+    vecPixels.resize((size_t) intWidth * intHeight);
+    in.read(reinterpret_cast<char*>(vecPixels.data()), (std::streamsize) vecPixels.size());
+    return in.gcount() == (std::streamsize) vecPixels.size();
+}
+
+//Make the Secondary Capture pages for one SR file.  Returns 5 if pages were made (files added to the
+//folder), 0 if none were (not an SR, or made before), -1 on an error (logged).
+static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs::path& srPath) {
+    const std::string strFilename = srPath.filename().string();
+    const std::string strLogPrefix = strPUID + " PROC " + rule.strName + " file " + strFilename + " SR->Image: ";
+    if(fs::exists(fSRImagePath(srPath, 1))) {
+        fWriteLog(strLogPrefix + "already made (" + fSRImagePath(srPath, 1).filename().string() + ").  Skipping.", "/var/log/primal/primal.log");
+        return 0;
+    }
+    DcmFileFormat fileFormat;
+    std::string strError;
+    if(!fLoadDcmFile(srPath, fileFormat, strError)) {
+        fWriteLog(strLogPrefix + strError, "/var/log/primal/primal.log");
+        return -1;
+    }
+    DcmDataset* pSrc = fileFormat.getDataset();
+    if(!fIsSRDataset(pSrc)) {
+        fWriteLog(strLogPrefix + "not a structured report.  Skipping.", "/var/log/primal/primal.log");
+        return 0;
+    }
+    //Everything as UTF-8 from here on (the page text and the new files' tags).
+    OFCondition cond = fileFormat.convertToUTF8();
+    if(cond.bad()) {
+        fWriteLog(strLogPrefix + "cannot convert its text to UTF-8 (" + std::string(cond.text()) + "); characters may show wrongly.", "/var/log/primal/primal.log");
+    }
+    DSRDocument doc;
+    cond = doc.read(*pSrc);
+    if(cond.bad()) {
+        fWriteLog(strLogPrefix + "cannot read the structured report: " + std::string(cond.text()) + ".  Skipping.", "/var/log/primal/primal.log");
+        return -1;
+    }
+    std::vector<SRLine> vecItems;
+    std::string strTitle = fSRLines(doc, vecItems);
+    if(strTitle.empty()) {
+        strTitle = "Structured Report";
+    }
+    auto tagValue = [&](const DcmTagKey& key) {
+        std::string s;
+        fGetDcmValue(pSrc, key, s);
+        return s;
+    };
+
+    //Page layout, in points (US Letter, 72 per inch).
+    const double dblPageW = 612, dblPageH = 792, dblMargin = 36, dblIndent = 14;
+    const double dblBodySize = 9.5, dblLineH = 12.5, dblHeadGap = 5;
+    const double dblTop = 690, dblBottom = 48;
+    const double dblCharW = dblBodySize * 0.5;      //Average Helvetica width; a longer line is squeezed to fit.
+    const double dblTextW = dblPageW - 2 * dblMargin;
+
+    //Wrap the items into lines that fit, then into pages.
+    std::vector<SRLine> vecLines;
+    for(const SRLine& item : vecItems) {
+        const double dblAvail = dblTextW - item.intIndent * dblIndent;
+        bool bFirst = true;
+        for(const std::string& s : fWrapText(item.strText, (size_t) (dblAvail / dblCharW))) {
+            SRLine line = item;
+            line.strText = s;
+            if(!bFirst) {
+                line.intIndent++;   //Continued lines are indented a step more.
+            }
+            vecLines.push_back(line);
+            bFirst = false;
+        }
+    }
+    std::vector<std::vector<std::pair<double, SRLine>>> vecPages(1);
+    double dblY = dblTop;
+    for(const SRLine& line : vecLines) {
+        double dblNeed = dblLineH + (line.bHeading ? dblHeadGap : 0);
+        if(dblY - dblNeed < dblBottom && !vecPages.back().empty()) {
+            vecPages.emplace_back();
+            dblY = dblTop;
+        }
+        if(line.bHeading && !vecPages.back().empty()) {
+            dblY -= dblHeadGap;
+        }
+        vecPages.back().push_back({dblY, line});
+        dblY -= dblLineH;
+    }
+    const size_t intPages = vecPages.size();
+
+    //The header on every page.
+    const std::string strSOPUID = tagValue(DCM_SOPInstanceUID);
+    std::string strHead1 = "Patient: " + fSRPName(tagValue(DCM_PatientName)) + "    ID: " + tagValue(DCM_PatientID)
+                           + "    Birth date: " + fSRDate(tagValue(DCM_PatientBirthDate)) + "    Sex: " + tagValue(DCM_PatientSex);
+    std::string strHead2 = "Study: " + fSRDate(tagValue(DCM_StudyDate)) + " " + fSRTime(tagValue(DCM_StudyTime))
+                           + "    Accession: " + tagValue(DCM_AccessionNumber) + "    " + tagValue(DCM_StudyDescription);
+    std::string strHead3 = "Report: " + fSRDate(tagValue(DCM_ContentDate)) + " " + fSRTime(tagValue(DCM_ContentTime))
+                           + "    " + tagValue(DCM_Manufacturer) + " " + tagValue(DCM_ManufacturerModelName);
+    const std::string strCompletion = tagValue(DCM_CompletionFlag), strVerification = tagValue(DCM_VerificationFlag);
+    if(!strCompletion.empty() || !strVerification.empty()) {
+        strHead3 += "    " + strCompletion + (strCompletion.empty() || strVerification.empty() ? "" : ", ") + strVerification;
+    }
+
+    //The PostScript: fonts re-encoded to ISO Latin-1 (- as a hyphen, not Latin-1's minus); fs shows a string squeezed to a width if it is wider.
+    std::ostringstream ps;
+    ps << "%!PS\n"
+       << "<< /PageSize [" << dblPageW << " " << dblPageH << "] >> setpagedevice\n"
+       << "/rf { findfont dup length dict begin {1 index /FID ne {def} {pop pop} ifelse} forall "
+       << "/Encoding ISOLatin1Encoding 256 array copy dup 45 /hyphen put def currentdict end definefont pop } def\n"
+       << "/R /Helvetica rf /B /Helvetica-Bold rf\n"
+       << "/fR { /R findfont exch scalefont setfont } def /fB { /B findfont exch scalefont setfont } def\n"
+       << "/fs { exch dup stringwidth pop dup 3 index gt { 3 -1 roll exch div gsave currentpoint translate 1 scale 0 0 moveto show grestore }"
+       << " { pop exch pop show } ifelse } def\n";
+    auto psText = [&](double x, double y, const std::string& strText, double dblMaxW) {
+        ps << x << " " << y << " moveto " << fPsString(strText) << " " << dblMaxW << " fs\n";
+    };
+    for(size_t p = 0; p < intPages; p++) {
+        ps << "15 fB\n";
+        psText(dblMargin, 754, strTitle, dblTextW);
+        ps << "9.5 fR\n";
+        psText(dblMargin, 736, strHead1, dblTextW);
+        psText(dblMargin, 723, strHead2, dblTextW);
+        psText(dblMargin, 710, strHead3, dblTextW);
+        ps << "0.6 setlinewidth " << dblMargin << " 703 moveto " << dblPageW - dblMargin << " 703 lineto stroke\n";
+        for(const auto& entry : vecPages[p]) {
+            const SRLine& line = entry.second;
+            const double x = dblMargin + line.intIndent * dblIndent;
+            ps << dblBodySize << (line.bHeading ? " fB\n" : " fR\n");
+            psText(x, entry.first, line.strText, dblPageW - dblMargin - x);
+        }
+        ps << dblMargin << " 38 moveto " << dblPageW - dblMargin << " 38 lineto stroke\n7.5 fR\n";
+        psText(dblMargin, 26, "Page " + std::to_string(p + 1) + " of " + std::to_string(intPages)
+               + ".  Made by PRIMAL from the structured report " + strSOPUID + ", which is also in the study.", dblTextW);
+        ps << "showpage\n";
+    }
+
+    //Ghostscript draws the pages, in a folder of their own.
+    if(access(PRIM_GS, X_OK) != 0) {
+        fWriteLog(strLogPrefix + "Ghostscript (" + std::string(PRIM_GS) + ") is not installed: install the ghostscript package.", "/var/log/primal/primal.log");
+        return -1;
+    }
+    char szTemp[] = "/tmp/primal_srimg_XXXXXX";
+    if(mkdtemp(szTemp) == nullptr) {
+        fWriteLog(strLogPrefix + "cannot make a temporary folder: " + std::string(strerror(errno)), "/var/log/primal/primal.log");
+        return -1;
+    }
+    const fs::path tempPath(szTemp);
+    struct TempRemover {
+        fs::path p;
+        ~TempRemover() { std::error_code ec; fs::remove_all(p, ec); }
+    } tempRemover{tempPath};
+    {
+        std::ofstream out(tempPath / "sr.ps", std::ios::binary);
+        out << ps.str();
+        if(!out) {
+            fWriteLog(strLogPrefix + "cannot write " + (tempPath / "sr.ps").string(), "/var/log/primal/primal.log");
+            return -1;
+        }
+    }
+    std::string strOutput;
+    int intExit = fRunCommand({PRIM_GS, "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pgmraw", "-r120",
+                               "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4", "-sOutputFile=" + (tempPath / "p%03d.pgm").string(),
+                               (tempPath / "sr.ps").string()}, strOutput, 120);
+    if(intExit != 0) {
+        fWriteLog(strLogPrefix + "Ghostscript failed (exit " + std::to_string(intExit) + "): " + fFirstLine(strOutput), "/var/log/primal/primal.log");
+        return -1;
+    }
+
+    //Each page as a Secondary Capture image: the SR's patient and study, a new series.
+    char szUID[100];
+    const std::string strSeriesUID = dcmGenerateUniqueIdentifier(szUID, SITE_SERIES_UID_ROOT);
+    char szDate[16], szTime[16];
+    const std::time_t tNow = std::time(nullptr);
+    std::tm tmNow{};
+    localtime_r(&tNow, &tmNow);
+    strftime(szDate, sizeof(szDate), "%Y%m%d", &tmNow);
+    strftime(szTime, sizeof(szTime), "%H%M%S", &tmNow);
+    std::string strSeriesNumber = tagValue(DCM_SeriesNumber);
+    if(strSeriesNumber.empty()) {
+        strSeriesNumber = "999";
+    }
+    const std::vector<DcmTagKey> vecCopy = { DCM_SpecificCharacterSet, DCM_PatientName, DCM_PatientID, DCM_IssuerOfPatientID,
+        DCM_PatientBirthDate, DCM_PatientSex, DCM_StudyInstanceUID, DCM_StudyDate, DCM_StudyTime, DCM_ReferringPhysicianName,
+        DCM_StudyID, DCM_AccessionNumber, DCM_StudyDescription, DCM_InstitutionName };
+    const std::vector<DcmTagKey> vecType2 = { DCM_PatientName, DCM_PatientID, DCM_PatientBirthDate, DCM_PatientSex, DCM_StudyDate,
+        DCM_StudyTime, DCM_ReferringPhysicianName, DCM_StudyID, DCM_AccessionNumber, DCM_PatientOrientation };
+    int intMade = 0;
+    for(size_t p = 1; p <= intPages; p++) {
+        char szPgm[32];
+        snprintf(szPgm, sizeof(szPgm), "p%03zu.pgm", p);
+        unsigned int intW = 0, intH = 0;
+        std::vector<Uint8> vecPixels;
+        if(!fReadPgm(tempPath / szPgm, intW, intH, vecPixels)) {
+            fWriteLog(strLogPrefix + "cannot read page " + std::to_string(p) + " from Ghostscript.", "/var/log/primal/primal.log");
+            return -1;
+        }
+        DcmFileFormat outFile;
+        DcmDataset* pOut = outFile.getDataset();
+        for(const DcmTagKey& key : vecCopy) {
+            DcmElement* pElement = nullptr;
+            if(pSrc->findAndGetElement(key, pElement, OFFalse).good() && pElement) {
+                pOut->insert(dynamic_cast<DcmElement*>(pElement->clone()), OFTrue);
+            }
+        }
+        for(const DcmTagKey& key : vecType2) {
+            if(!pOut->tagExists(key)) {
+                pOut->insertEmptyElement(key);
+            }
+        }
+        const std::string strSOP = dcmGenerateUniqueIdentifier(szUID, SITE_INSTANCE_UID_ROOT);
+        const std::string strContentDate = tagValue(DCM_ContentDate), strContentTime = tagValue(DCM_ContentTime);
+        pOut->putAndInsertString(DCM_SOPClassUID, UID_SecondaryCaptureImageStorage);
+        pOut->putAndInsertString(DCM_SOPInstanceUID, strSOP.c_str());
+        pOut->putAndInsertString(DCM_SeriesInstanceUID, strSeriesUID.c_str());
+        pOut->putAndInsertString(DCM_Modality, "OT");
+        pOut->putAndInsertString(DCM_SeriesNumber, strSeriesNumber.c_str());
+        pOut->putAndInsertString(DCM_SeriesDescription, strTitle.substr(0, 64).c_str());
+        pOut->putAndInsertString(DCM_SeriesDate, strContentDate.c_str());
+        pOut->putAndInsertString(DCM_SeriesTime, strContentTime.c_str());
+        pOut->putAndInsertString(DCM_ContentDate, strContentDate.c_str());
+        pOut->putAndInsertString(DCM_ContentTime, strContentTime.c_str());
+        pOut->putAndInsertString(DCM_InstanceNumber, std::to_string(p).c_str());
+        pOut->putAndInsertString(DCM_ImageType, "DERIVED\\SECONDARY");
+        pOut->putAndInsertString(DCM_Manufacturer, "PRIMAL");
+        pOut->putAndInsertString(DCM_ConversionType, "WSD");
+        pOut->putAndInsertString(DCM_SecondaryCaptureDeviceManufacturer, "PRIMAL");
+        pOut->putAndInsertString(DCM_SecondaryCaptureDeviceSoftwareVersions, strVersionNum.c_str());
+        pOut->putAndInsertString(DCM_DateOfSecondaryCapture, szDate);
+        pOut->putAndInsertString(DCM_TimeOfSecondaryCapture, szTime);
+        pOut->putAndInsertString(DCM_DerivationDescription, ("Made by PRIMAL from structured report " + strSOPUID).substr(0, 1024).c_str());
+        pOut->putAndInsertString(DCM_BurnedInAnnotation, "YES");
+        pOut->putAndInsertUint16(DCM_SamplesPerPixel, 1);
+        pOut->putAndInsertString(DCM_PhotometricInterpretation, "MONOCHROME2");
+        pOut->putAndInsertUint16(DCM_Rows, (Uint16) intH);
+        pOut->putAndInsertUint16(DCM_Columns, (Uint16) intW);
+        pOut->putAndInsertUint16(DCM_BitsAllocated, 8);
+        pOut->putAndInsertUint16(DCM_BitsStored, 8);
+        pOut->putAndInsertUint16(DCM_HighBit, 7);
+        pOut->putAndInsertUint16(DCM_PixelRepresentation, 0);
+        pOut->putAndInsertString(DCM_WindowCenter, "128");
+        pOut->putAndInsertString(DCM_WindowWidth, "256");
+        pOut->putAndInsertUint8Array(DCM_PixelData, vecPixels.data(), (unsigned long) vecPixels.size());
+        //Written under a temporary name, so the folder never holds half a .dcm file.
+        const fs::path outPath = fSRImagePath(srPath, (int) p);
+        fs::path partPath = outPath;
+        partPath += ".part";
+        cond = outFile.saveFile(OFFilename(partPath.c_str()), EXS_LittleEndianExplicit);
+        std::error_code ec;
+        if(cond.good()) {
+            fs::rename(partPath, outPath, ec);
+        }
+        if(cond.bad() || ec) {
+            fs::remove(partPath, ec);
+            fWriteLog(strLogPrefix + "cannot write " + outPath.string() + ": " + (cond.bad() ? std::string(cond.text()) : ec.message()), "/var/log/primal/primal.log");
+            return -1;
+        }
+        intMade++;
+    }
+    fWriteLog(strLogPrefix + "made " + std::to_string(intMade) + " page(s), " + fSRImagePath(srPath, 1).filename().string()
+              + (intMade > 1 ? " to " + fSRImagePath(srPath, intMade).filename().string() : "") + ", series '" + strTitle + "'.", "/var/log/primal/primal.log");
+    return 5;
+}
+
 //Rule functions work on one file.  They return 1 if they changed the file (so it must be read again
 //before the next rule), 0 if not, -1 on an error, and for fApplyFileRules 2 for Pass, 3 for Drop and 4 for
-//Stop.
+//Stop, 5 when SR->Image added files to the folder.
 
 int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, DcmDataset* pDataset) {
     std::string strLogMessage, strTagValue;
@@ -1660,6 +2225,9 @@ int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& f
     if(rule.strAction == "3") {
         fWriteLog(strPUID + " PROC " + rule.strName + " file " + strFilename + " Stop: no more rules for this file.", "/var/log/primal/primal.log");
         return 4;
+    }
+    if(rule.strAction == "8") {
+        return fSRToImage(strPUID, rule, filePath);
     }
     strLogMessage = strPUID + " PROC " + rule.strName + " has an action of " + rule.strAction + " which is not supported.  Skipping.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -2034,7 +2602,9 @@ static bool fDropMarkedFiles(const std::string& strPUID, const fs::path& dirPath
 //remaining files and rules still run, so every problem is in the log.
 //marks carries each file's Stop and Drop from one run of rules to the next (after a script rule, or on a
 //destination's copy); see FileMarks.
-static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, FileMarks& marks) {
+//bFilesAdded is set when a rule added files to the folder (SR->Image).
+static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, FileMarks& marks,
+                            bool& bFilesAdded) {
     std::string strLogMessage;
     std::vector<fs::path> vecFiles = fListDcmFiles(dirPath);
     strLogMessage = strPUID + " PROC Applying " + std::to_string(vecRules.size()) + " rule(s) to " + std::to_string(vecFiles.size()) + " file(s) in " + dirPath.string();
@@ -2099,6 +2669,8 @@ static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath,
             } else if(intReturn == 4) {
                 marks.setStopped.insert(strFilename);
                 break;              //Stop: the rest of the rules are not run on this file.
+            } else if(intReturn == 5) {
+                bFilesAdded = true;  //SR->Image made pages beside it; the file itself is unchanged.
             } else if(intReturn == 1) {
                 pFile.reset();      //The file changed: read it again for the next rule.
             } else if(intReturn < 0) {
@@ -2114,16 +2686,16 @@ static void fRecordNewFiles(MYSQL* mconnect, const std::string& strPUID, const f
 //Run rules, in the order given, on one folder (the study, or a destination's copy of it): each run of
 //per-file rules goes through every .dcm file (fApplyFileRules), and each script rule runs once for the
 //folder at its place in the order (fRuleScript), so later rules see what the script did.  intDest is 0
-//for the shared study, else the destination.  If a script ran on the shared study, any DICOM files it
-//added are recorded in the database.  Returns false if any rule failed (all rules still run).  marks:
+//for the shared study, else the destination.  If a script or SR->Image ran on the shared study, any DICOM
+//files they added are recorded in the database.  Returns false if any rule failed (all rules still run).  marks:
 //the files' Stop and Drop (fApplyFileRules); a script rule still runs, as it works on the folder.
 static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, int intDest,
                         FileMarks& marks) {
-    bool bAllOK = true, bScriptRan = false;
+    bool bAllOK = true, bScriptRan = false, bFilesAdded = false;
     std::vector<const ProcRule*> vecFileRules;
     auto runFileRules = [&]() {
         if(!vecFileRules.empty()) {
-            bAllOK = fApplyFileRules(strPUID, dirPath, vecFileRules, marks) && bAllOK;
+            bAllOK = fApplyFileRules(strPUID, dirPath, vecFileRules, marks, bFilesAdded) && bAllOK;
             vecFileRules.clear();
         }
     };
@@ -2140,7 +2712,7 @@ static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::p
         }
     }
     runFileRules();
-    if(bScriptRan && intDest == 0 && mconnect) {
+    if((bScriptRan || bFilesAdded) && intDest == 0 && mconnect) {
         fRecordNewFiles(mconnect, strPUID, dirPath);
     }
     return bAllOK;
@@ -2154,6 +2726,7 @@ static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::p
 //file must come from a rule that matches the file's current state.  Files the shared study's rules stopped
 //get no more rules, so they are left out.
 //Returns 1 (yes, and logs which rule and file), 0 (no), or -1 on an error (logged).
+//An SR->Image that matches an SR whose pages aren't there yet is a change (it adds files).
 //A script rule may change anything, so it always counts as a change.  Other rule types that can
 //change files must be added here when they are implemented.
 static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, const FileMarks& marks) {
@@ -2166,7 +2739,8 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
     std::vector<const ProcRule*> vecTagRules;
     bool bAnyChange = false;
     for(const ProcRule* pRule : vecRules) {
-        if(pRule->bUsable && pRule->strType == "tag" && (pRule->strAction == "1" || pRule->strAction == "2" || pRule->strAction == "3" || pRule->strAction == "7")) {
+        if(pRule->bUsable && pRule->strType == "tag" && (pRule->strAction == "1" || pRule->strAction == "2" || pRule->strAction == "3" || pRule->strAction == "7"
+                                                                  || pRule->strAction == "8")) {
             vecTagRules.push_back(pRule);
             bAnyChange = bAnyChange || pRule->strAction != "3";
         }
@@ -2204,6 +2778,14 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
                     if(!bDecided) {
                         bDecided = true;
                         bDropped = (pRule->strAction == "2");
+                    }
+                    continue;
+                }
+                if(pRule->strAction == "8") {
+                    //SR->Image adds pages unless the shared study already has them.
+                    if(fIsSRDataset(fileFormat.getDataset()) && !fs::exists(fSRImagePath(filePath, 1))) {
+                        fWriteLog(strPUID + " PROC " + pRule->strName + " would make images of the structured report " + strFilename + ".", "/var/log/primal/primal.log");
+                        return 1;
                     }
                     continue;
                 }
@@ -2262,9 +2844,50 @@ static void fLogOnce(const std::string& strKey, const std::string& strMessage) {
     }
 }
 
-//Cut a value to a column's size so strict SQL mode doesn't reject the row.
+//Cut a value to a column's size (intMax characters) so strict SQL mode doesn't reject the row.  Values
+//are UTF-8: characters are counted, not bytes, and a character is never cut in two.
 static std::string fTrunc(const std::string& strIn, std::size_t intMax) {
-    return strIn.size() > intMax ? strIn.substr(0, intMax) : strIn;
+    std::size_t intChars = 0;
+    for(std::size_t i = 0; i < strIn.size(); i++) {
+        if((static_cast<unsigned char>(strIn[i]) & 0xC0) != 0x80) {   //The first byte of a character.
+            if(intChars == intMax) {
+                return strIn.substr(0, i);
+            }
+            intChars++;
+        }
+    }
+    return strIn;
+}
+
+//Text as valid UTF-8: valid UTF-8 is kept as it is; any other byte is taken as a Latin-1 character (the
+//most likely meaning of text whose character set wasn't given or couldn't be converted).
+static std::string fValidUtf8(const std::string& strIn) {
+    std::string strOut;
+    strOut.reserve(strIn.size());
+    for(std::size_t i = 0; i < strIn.size(); ) {
+        const unsigned char c = strIn[i];
+        int intLen = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        bool bValid = intLen > 0 && i + intLen <= strIn.size() && !(intLen == 2 && c < 0xC2) && !(c > 0xF4);
+        for(int k = 1; bValid && k < intLen; k++) {
+            bValid = (static_cast<unsigned char>(strIn[i + k]) & 0xC0) == 0x80;
+        }
+        if(bValid && intLen == 3) {   //No overlong forms or UTF-16 surrogates.
+            const unsigned char c1 = strIn[i + 1];
+            bValid = !(c == 0xE0 && c1 < 0xA0) && !(c == 0xED && c1 >= 0xA0);
+        } else if(bValid && intLen == 4) {
+            const unsigned char c1 = strIn[i + 1];
+            bValid = !(c == 0xF0 && c1 < 0x90) && !(c == 0xF4 && c1 >= 0x90);
+        }
+        if(bValid) {
+            strOut.append(strIn, i, intLen);
+            i += intLen;
+        } else {
+            strOut += static_cast<char>(0xC0 | (c >> 6));
+            strOut += static_cast<char>(0x80 | (c & 0x3F));
+            i++;
+        }
+    }
+    return strOut;
 }
 
 //Quoted, escaped SQL string value, cut to intMax characters.
@@ -2356,11 +2979,21 @@ static bool fReadDcmInfo(const fs::path& filePath, DcmInfo& info, std::string& s
     }
     DcmDataset* pDataset = fileFormat.getDataset();
     DcmMetaInfo* pMeta = fileFormat.getMetaInfo();
+    //The database is UTF-8: convert the file's text (in memory only) from its Specific Character Set.
+    //If that isn't possible (an unknown or missing character set with non-ASCII text), fValidUtf8 below
+    //reads any byte that isn't UTF-8 as Latin-1.
+    std::string strCharset;
+    fGetDcmValue(pDataset, DCM_SpecificCharacterSet, strCharset);
+    OFCondition condUtf8 = fileFormat.convertToUTF8();
+    if(condUtf8.bad()) {
+        fLogOnce("charset " + strCharset, "RECV  Cannot convert text in Specific Character Set '" + strCharset + "' to UTF-8 (" + std::string(condUtf8.text())
+                 + ", first seen in " + filePath.string() + "): bytes that aren't UTF-8 are read as Latin-1.");
+    }
     auto get = [](DcmItem* pItem, const DcmTagKey& tagKey) {
         std::string strValue;
         fGetDcmValue(pItem, tagKey, strValue);
         trim(strValue);
-        return strValue;
+        return fValidUtf8(strValue);
     };
     info.strSIUID = get(pDataset, DCM_StudyInstanceUID);
     info.strSERUID = get(pDataset, DCM_SeriesInstanceUID);

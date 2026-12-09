@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.00
-	//2026-12-08
+	//Version 1.01.00
+	//2026-12-09
 	//How processing rules work: the fields, the order they run in, each action and how the actions work
 	//together.  Linked from the rule notes pop-up on setup.php and setup_test.php.  Keep it in step with
 	//prim_server (fLoadRules, fApplyRules, fApplyFileRules, fRuleTag, fProcessStudy).
@@ -110,6 +110,15 @@ that way, and a file they stopped gets no destination rules.</p>
 	leaves it out.</td></tr>
 <tr><td><b>Stop</b></td><td>No more rules run on the file, including the destination's own rules.  The file is sent unless a
 	Drop before the Stop dropped it.</td></tr>
+<tr><td><b>SR-&gt;Image</b></td><td>For a structured report (SR), such as a radiation dose report: makes images of the report
+	and adds them to the study, so they show with the study's other images in a PACS viewer.  The report is written out
+	as text (the patient and study at the top, then every item in the report, indented by level) on as many pages as it
+	needs, each page a Secondary Capture image in a new series of the same study (modality OT, the series named after the
+	report's title, e.g. "X-Ray Radiation Dose Report").  The pages are files named <code>&lt;the SR's file
+	name&gt;.srimg1.dcm</code>, <code>.srimg2.dcm</code> and so on, sent with the study.  The SR itself is unchanged and is still
+	sent (add a Drop after it if a destination shouldn't get it).  A file that isn't an SR is skipped, and if the pages
+	are already there they aren't made again.  The Action Rule isn't used.  Usual rule: tag <code>0008,0060</code>
+	(Modality), equals, condition <code>SR</code>.  It needs Ghostscript (the ghostscript package).</td></tr>
 <tr><td>Error, Send, Jump</td><td>Not implemented yet: the rule does nothing (primal.log says so).</td></tr>
 </table>
 <p>A file no rule drops is sent: Pass is only needed to protect a file from a Drop that comes after it.</p>
@@ -122,6 +131,9 @@ that way, and a file they stopped gets no destination rules.</p>
 <li>A destination's own rules come after every Destination 0 rule, so they can't undo a Destination 0 Pass or Drop.
 	They can drop or pass files the Destination 0 rules left undecided, for that destination only.</li>
 <li>Pass and Drop don't stop the rules: a Modify after them still changes the file, even a dropped one.</li>
+<li>SR-&gt;Image works from the SR as the rules before it left it (after a Modify, the pages show the new value).  The
+	pages it makes are new files: the rules that run on files in the same pass don't see them, and a Drop of the SR
+	doesn't drop them.  As a destination's rule, it makes that destination its own copy of the study with the pages in it.</li>
 <li><b>Stop</b> ends the file's rules where it is: rules after it, Modify included, don't touch the file.
 	Use it to keep a file away from the rules below.</li>
 <li>A script rule doesn't see Pass, Drop or Stop: it runs on every file in the folder (dropped files still end in

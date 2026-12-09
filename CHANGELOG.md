@@ -43,6 +43,79 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.00.00 (2026-12-09)
+
+A major version: every database is now UTF-8, so names and descriptions in any language are stored and
+shown as sent.
+
+- **Everything in UTF-8** (database step 5, prim_server 4.06.00, functions.php).
+  - Until now the databases were latin1.  A patient name with a character Latin-1 doesn't have
+    (Arabic, Greek, Japanese, ...) couldn't be recorded: the receive failed with "Illegal mix of
+    collations" and tried again every 3 seconds, without end, so the study never got past receive.
+  - The databases primal, mirth_primal and primpsg, and every table in them, are now utf8mb4 with
+    the collation utf8mb4_unicode_ci (install.sql for new installs, `db/005.sql` for upgrades).
+    Searches still ignore case and accents: "muller" finds MÜLLER, and it works for every script
+    (lowercase Greek finds uppercase Greek).
+  - prim_server converts each file's text from its Specific Character Set (ISO_IR 100, ISO_IR 192,
+    ISO 2022 IR 87, ...) to UTF-8 before recording it, with DCMTK.  When the file gives no
+    character set, or one that can't be converted, bytes that aren't valid UTF-8 are read as
+    Latin-1, and primal.log says so once per character set.  Before, the raw bytes went to the
+    database as they were, so even accented Latin-1 names could be stored wrongly.
+  - prim_server and the web pages both connect to MariaDB as utf8mb4.  The web pages set it in
+    functions.php, so config.php, which each server keeps on upgrade, doesn't need changing.
+  - Values cut to a column's size are cut by characters, never in the middle of one.
+  - Tested on EL10: an upgrade from DBVER 4 (6 seconds on a small database); a fresh install.sql;
+    and patients named in Latin-1, UTF-8 Greek, ISO 2022 Japanese, Latin-1 with no character set,
+    and the Arabic Siemens dose report that used to stop the receive.  All were recorded and shown
+    correctly on the study list.
+- New rule action **SR->Image** (prim_server 4.06.00, setup.php, rules_help.php).  It makes a structured
+  report, such as a radiation dose report, show in a PACS viewer with the rest of the study, so
+  radiologists don't need a separate program to see it.
+  - When a tag rule with this action matches a file that is an SR (any SR SOP class), prim_server
+    reads it with DCMTK's SR library.  It writes the report out as text: a header (title, patient,
+    study, report date, device, completion and verification flags), then every content item in
+    order, indented by level, with containers as headings.
+  - Ghostscript draws the pages: US Letter at 120 dpi (1020 x 1320), 8-bit gray.
+  - Each page is saved in the study folder as a Secondary Capture image named
+    `<SR file name>.srimg<N>.dcm`:
+    - the SR's patient and study tags
+    - a new series: modality OT, the SR's series number, and the report's title as the series
+      description
+    - Burned In Annotation YES
+  - The pages are recorded in the database like received images and sent with the study.
+  - The SR itself is unchanged and still sent.  Files that aren't SRs are skipped, and if page 1
+    already exists, no pages are made again.
+  - As a destination's rule, it gives that destination its own copy of the study with the pages in
+    it.
+  - Typical rule: tag `(0008,0060)`, equals, `SR`, action SR->Image.
+  - Characters outside Latin-1 show as `?` on the pages.
+  - Tested on EL10 with OpenREM's Siemens AXIOM-Artis fluoro RDSR (`RF-RDSR-Siemens-Zee.dcm`), which
+    made 8 pages.
+- The primal-server RPM now requires `ghostscript`, and prim_server links `libdcmsr` from
+  primal-dcmtk.
+
+### Database
+
+- DBVER 5 (`db/005.sql`): converts the databases primal, mirth_primal and primpsg, and all their tables,
+  to utf8mb4 / utf8mb4_unicode_ci.  It finds the tables in information_schema, so tables a server
+  doesn't have are skipped and running it twice does nothing.
+
+### Upgrade notes
+
+- Install the new RPMs; install.bash, or `primal_db upgrade`, runs step 5.  dnf brings in ghostscript.
+- **Each table is rebuilt.**  That takes seconds on a small database, but can take minutes or longer
+  on a big image table.  primal_db stops prim_server and Mirth Connect while it runs, and backs the
+  databases up first.  Plan the upgrade for a quiet time.
+- If two rows of a unique key differ only by a letter latin1 told apart but the new collation doesn't
+  (A and Å, say, for the same birth date, ID and organization), step 5 stops with a duplicate key
+  error.  The databases stay at DBVER 4.  Merge or rename one of the two rows and run
+  `primal_db upgrade` again, or put things back with `primal_db restore`.
+- Mirth Connect writes HL7 results to mirth_primal.  If its database connection sets a character set,
+  make it utf8mb4 (`characterEncoding=UTF-8` in a MySQL/MariaDB JDBC URL).  Accession numbers and UIDs
+  are plain ASCII, so the usual setup needs no change.
+- To use SR->Image, add a rule on the receiver (or on Modify Default Settings for every receiver)
+  as above.
+
 ## 3.72.02 (2026-12-08)
 
 - Study grouping, for senders that send each series of a study in its own association, each of which

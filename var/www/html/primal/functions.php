@@ -1,11 +1,17 @@
 <?php
 	// License GPLv3
-	//Version 1.00.20
-	//2026-12-08
+	//Version 1.00.21
+	//2026-12-09
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 4);
+define('PRIMAL_DBVER', 5);
+
+//The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
+//served.  Set here, not in config.php, which each server keeps as it is on upgrade.
+if(isset($conn) && $conn instanceof mysqli) {
+	$conn->set_charset('utf8mb4');
+}
 
 //Where PRIMAL is installed (prim_server, the DCMTK programs, script rules) and where it keeps study data
 //by default.  The install folder is fixed (prim_server is built for it).  The data folder can be set with
@@ -463,6 +469,7 @@ function Rule_Notes_HTML() {
 		. '<li><b>Pass</b>: the file is sent.</li>'
 		. '<li><b>Drop</b>: the file is not sent: once all the rules have run it gets a .dropped extension and stays in the study folder.</li>'
 		. '<li>The <b>first</b> Pass or Drop that matches a file decides; a later Pass or Drop is ignored (a destination\'s own rules can\'t undo one for all destinations).  The other rules after it, such as Modify, still run.</li>'
-		. '<li><b>Stop</b>: no more rules run on the file (including the destination rules).  Whatever Pass or Drop decided so far stands.</li></ul>';
+		. '<li><b>Stop</b>: no more rules run on the file (including the destination rules).  Whatever Pass or Drop decided so far stands.</li></ul>'
+		. '<p><b>SR-&gt;Image</b>: when the file is a structured report (e.g. a dose report), its content is made into Secondary Capture images added to the study as a new series, so a PACS viewer shows it with the images.  The SR itself is still sent.  Usual rule: tag (0008,0060), equals, SR.</p>';
 }
 ?>

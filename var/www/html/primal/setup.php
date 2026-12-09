@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.22
-	//2026-12-08
+	//Version 1.00.23
+	//2026-12-09
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -926,6 +926,11 @@ if($_GET['action'] == 'Rec') {
 			echo ' selected';
 		}
 		echo '>Modify</option>';
+		echo '<option value="8"';
+		if($row["proc_action"] == 8) {
+			echo ' selected';
+		}
+		echo '>SR-&gt;Image</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Action Value:</td>';
 		echo '<td><input type="text" name="proc_action_value" value="' . htmlspecialchars($row["proc_action_value"], ENT_QUOTES) . '" /></td></tr>';
@@ -990,6 +995,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="5">Send</option>';
 		echo '<option value="6">Jump</option>';
 		echo '<option value="7">Modify</option>';
+		echo '<option value="8">SR-&gt;Image</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Action Value:</td>';
 		echo '<td><input type="text" name="proc_action_value" /></td></tr>';

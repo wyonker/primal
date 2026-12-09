@@ -1,5 +1,5 @@
-# Version 1.00.04
-# 2026-12-08
+# Version 1.00.05
+# 2026-12-09
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
 
@@ -38,6 +38,8 @@ Requires:       mariadb
 Requires:       curl
 # primal_db (database backup, upgrade and restore) gzips its dumps.
 Requires:       gzip
+# The SR->Image rule action draws the report pages with Ghostscript.
+Requires:       ghostscript
 Requires(pre):  shadow-utils
 Recommends:     mariadb-server
 %{?systemd_requires}
@@ -71,7 +73,7 @@ cd home/source
 g++ %{optflags} -std=c++20 -pthread -DPRIMAL_WITH_MYSQL -I%{primal_root}/include $(mariadb_config --cflags) \
     -o prim_server prim_server.cpp file_crypto.cpp \
     %{build_ldflags} -L%{primal_root}/lib64 -Wl,-rpath,%{primal_root}/lib64 \
-    -ldcmdata -loflog -lofstd -loficonv $(mariadb_config --libs) -lssl -lcrypto -lrt -lpcre2-8
+    -ldcmsr -ldcmdata -loflog -lofstd -loficonv $(mariadb_config --libs) -lssl -lcrypto -lrt -lpcre2-8
 
 %install
 # The programs find the private libraries through the RPATH /opt/primal/lib64; EL10's rpath check
