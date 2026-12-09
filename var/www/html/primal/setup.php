@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.00.25
+	//Version 1.00.26
 	//2026-12-09
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -30,6 +30,12 @@ $strOption .= '</select>';
 //the width the fields give the table (width 0 keeps the note from widening it).
 $strNoteStart = '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>';
 $strNoteEnd = '</small></div></td></tr>';
+
+//Under Action Value on the rule forms: what the Action Value means for the chosen Action Type (fActionHint
+//fills it in and hides it when there is nothing to say).  SR->Image uses it as the series description.
+$strActionHint = '<tr id="actionHintRow" style="display:none"><td colspan="2" style="white-space:normal; text-align:left">'
+	. '<div style="width:0; min-width:100%"><small id="actionHint"></small></div></td></tr>'
+	. '<script>fActionHint();</script>';
 
 //The Operator Type choices of a rule, saved as text, with strSelected chosen.  Older rules may have a number
 //(1-11, which the add form used to save) or "=" (install.sql); those select the same operator, and prim_server
@@ -197,6 +203,26 @@ function jsFunction(value) {
 	}
     document.getElementById("heading").innerHTML = x;
     document.getElementById("proc_tag1").innerHTML = y;
+}
+//What the Action Value is for, by the chosen Action Type (the row under Action Value).
+function fActionHint() {
+	var sel = document.getElementById('proc_action');
+	var box = document.getElementById('proc_action_value');
+	var row = document.getElementById('actionHintRow');
+	var note = document.getElementById('actionHint');
+	if (!sel || !box || !row || !note) {
+		return;
+	}
+	var hint = '', placeholder = '';
+	if (sel.value == '8') {
+		placeholder = 'Series description (optional)';
+		hint = 'SR-&gt;Image: the Action Value is the series description of the report images.  Leave it empty to use the report\'s own title (for a dose report, X-Ray Radiation Dose Report).';
+	} else if (sel.value == '7') {
+		placeholder = 'New value';
+	}
+	box.placeholder = placeholder;
+	note.innerHTML = hint;
+	row.style.display = (hint == '') ? 'none' : '';
 }
 </SCRIPT>
 <BODY>
@@ -907,7 +933,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<td><input type="text" name="proc_cond" value="' . htmlspecialchars($row["proc_cond"], ENT_QUOTES) . '" /></td></tr>';
 		echo $strRulesNote;
 		echo '<tr><td>' . '<label for="proc_action">Action Type:</label></td><td>';
-		echo '<select name="proc_action" id="proc_action">';
+		echo '<select name="proc_action" id="proc_action" onchange="fActionHint();">';
 		echo '<option value="1"';
 		if($row["proc_action"] == 1) {
 			echo ' selected';
@@ -950,7 +976,8 @@ if($_GET['action'] == 'Rec') {
 		echo '>SR-&gt;Image</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Action Value:</td>';
-		echo '<td><input type="text" name="proc_action_value" value="' . htmlspecialchars($row["proc_action_value"], ENT_QUOTES) . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_action_value" id="proc_action_value" value="' . htmlspecialchars($row["proc_action_value"], ENT_QUOTES) . '" /></td></tr>';
+		echo $strActionHint;
 		echo '<tr><td>' . 'Order:</td>';
 		echo '<td><input type="text" name="proc_order" value ="' . $row["proc_order"] . '" /></td></tr>';
 		echo '<tr><td>' . 'Destination (0 for all):</td>';
@@ -1004,7 +1031,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<td><input type="text" name="proc_cond" /></td></tr>';
 		echo $strRulesNote;
 		echo '<tr><td>' . '<label for="proc_action">Action Type:</label></td><td>';
-		echo '<select name="proc_action" id="proc_action">';
+		echo '<select name="proc_action" id="proc_action" onchange="fActionHint();">';
 		echo '<option value="1">Pass</option>';
 		echo '<option value="2">Drop</option>';
 		echo '<option value="3">Stop</option>';
@@ -1015,7 +1042,8 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="8">SR-&gt;Image</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Action Value:</td>';
-		echo '<td><input type="text" name="proc_action_value" /></td></tr>';
+		echo '<td><input type="text" name="proc_action_value" id="proc_action_value" /></td></tr>';
+		echo $strActionHint;
 		echo '<tr><td>' . 'Order:</td>';
 		echo '<td><input type="text" name="proc_order" value="1" /></td></tr>';
 		echo '<tr><td>' . 'Destination (0 for all):</td>';

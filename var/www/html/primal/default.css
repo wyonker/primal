@@ -158,7 +158,7 @@ tr.flow td {
 /* setup.php: a receiver's rule list.  At least as wide as the arrows and a 16-character name, wider for a
    longer one (a name past about 32 characters ends in ..., with the whole name on hover), and as tall as
    its rules.  Every box in the row is as tall as the tallest (the 1px cell height lets the box's 100%
-   height be the row's).  The list is centered in the box as a block, with its rules left-aligned. */
+   height be the row's).  Everything in it is left-aligned, so the arrows line up from box to box. */
 td.rulescell {
 	height: 1px;
 	vertical-align: top;
@@ -171,12 +171,10 @@ td.rulescell {
 	box-sizing: border-box;
 	background: lightGrey;
 	border-radius: 10px;
-	text-align: center;
+	text-align: left;
 }
 .rules .rulelist {
-	display: inline-block;
 	margin: 0;
-	text-align: left;
 }
 .rules .rule {
 	display: flex;
@@ -197,7 +195,6 @@ td.rulescell {
 }
 .rules .rulesfoot {
 	margin-top: 0.4em;
-	text-align: center;
 }
 
 #proc {

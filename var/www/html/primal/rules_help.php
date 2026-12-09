@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
+	//Version 1.01.01
 	//2026-12-09
 	//How processing rules work: the fields, the order they run in, each action and how the actions work
 	//together.  Linked from the rule notes pop-up on setup.php and setup_test.php.  Keep it in step with
@@ -69,7 +69,7 @@ with the <b>test</b> link next to Rule Condition on the rule's page.</p>
 <tr><td>Operator Type</td><td>How the Rule Condition is compared with the tag's value (<a href="#operators">below</a>).</td></tr>
 <tr><td>Rule Condition</td><td>What the tag's value is compared with.  If it matches, the rule's action happens; if not, the rule does nothing to that file.</td></tr>
 <tr><td>Action</td><td>What happens when the condition matches (<a href="#actions">below</a>).</td></tr>
-<tr><td>Action Rule</td><td>For Modify, the new value (with the regex operator, the replacement).  For a script, an extra argument passed to it.</td></tr>
+<tr><td>Action Rule</td><td>For Modify, the new value (with the regex operator, the replacement).  For SR-&gt;Image, the series description of the report images (empty: the report's title).  For a script, an extra argument passed to it.</td></tr>
 <tr><td>Order</td><td>Rules run from the lowest Order up; rules with the same Order run in the order they were added.  The
 	&#9650; and &#9660; buttons in the setup list change it for you.</td></tr>
 <tr><td>Destination</td><td>0: the rule applies to the study for every destination.  Otherwise the number of one of the receiver's
@@ -113,11 +113,11 @@ that way, and a file they stopped gets no destination rules.</p>
 <tr><td><b>SR-&gt;Image</b></td><td>For a structured report (SR), such as a radiation dose report: makes images of the report
 	and adds them to the study, so they show with the study's other images in a PACS viewer.  The report is written out
 	as text (the patient and study at the top, then every item in the report, indented by level) on as many pages as it
-	needs, each page a Secondary Capture image in a new series of the same study (modality OT, the series named after the
-	report's title, e.g. "X-Ray Radiation Dose Report").  The pages are files named <code>&lt;the SR's file
+	needs, each page a Secondary Capture image in a new series of the same study (modality OT, the series described by the
+	rule's Action Rule, or when that is empty by the report's title, e.g. "X-Ray Radiation Dose Report").  The pages are files named <code>&lt;the SR's file
 	name&gt;.srimg1.dcm</code>, <code>.srimg2.dcm</code> and so on, sent with the study.  The SR itself is unchanged and is still
 	sent (add a Drop after it if a destination shouldn't get it).  A file that isn't an SR is skipped, and if the pages
-	are already there they aren't made again.  The Action Rule isn't used.  Usual rule: tag <code>0008,0060</code>
+	are already there they aren't made again.  Usual rule: tag <code>0008,0060</code>
 	(Modality), equals, condition <code>SR</code>.  It needs Ghostscript (the ghostscript package).</td></tr>
 <tr><td>Error, Send, Jump</td><td>Not implemented yet: the rule does nothing (primal.log says so).</td></tr>
 </table>

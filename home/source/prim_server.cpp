@@ -88,7 +88,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.06.00";
+const std::string strVersionNum = "4.07.00";
 const std::string strVersionDate = "2026-12-09";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -822,6 +822,7 @@ int fRenameServer(const std::string& strOld, const std::string& strNew) {
         { "receive",  "UPDATE receive SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "process",  "UPDATE process SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "send",     "UPDATE send SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
+        { "reprocess", "UPDATE reprocess SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "image",    "UPDATE image SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "study",    "UPDATE study SET ServerName=" + strNewSql + " WHERE ServerName=" + strOldSql + ";" } };
     mysql_query(mconnect, "START TRANSACTION;");
@@ -1032,6 +1033,7 @@ int fRecShutdown() {
 static std::string fSqlEscape(MYSQL* mconnect, const std::string& strIn);
 void fIndexReceivers(MYSQL* mconnect);
 void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath);
+static void fReprocessRequests(MYSQL* mconnect);
 
 void fEndReceive() {
     std::string strLogMessage, strQuery, strID, strPUID, strFullPath, strServerName, strRecID, strDateTime, strThisFilename, strTemp3, strRawDCMdump, strSerIUID, strSerDesc, strModality, strSopIUID, strStudyDateTime;
@@ -1060,6 +1062,7 @@ void fEndReceive() {
         //the receive rows); then end the receives that have gone quiet.
         fServerHeartbeat(mconnect);
         fIndexReceivers(mconnect);
+        fReprocessRequests(mconnect);
 
         strQuery = "SELECT id, puid, fullpath, servername, rec_id, tstartrec FROM receive WHERE complete = 0 AND servername = '" + strThisServerName + "';";
         mysql_query(mconnect, strQuery.c_str());
@@ -1592,7 +1595,8 @@ bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey) {
 //Capture images, so it shows with the rest of the study in a PACS viewer.  The report is laid out as
 //text (a header with the patient and study, then every content item in its tree order, indented by
 //level), drawn by Ghostscript (/usr/bin/gs) one page at a time, and each page is saved in the study
-//folder as <SR file name without .dcm>.srimg<N>.dcm: a new series in the same study, modality OT.
+//folder as <SR file name without .dcm>.srimg<N>.dcm: a new series in the same study, modality OT, described
+//as the rule's Action Value, or as the report's title when the Action Value is empty.
 //The SR itself is left as it is.  If page 1 is already there (the rules ran before), nothing is made.
 //---------------------------------------------------------------------------------------------------
 
@@ -1895,6 +1899,8 @@ static bool fReadPgm(const fs::path& pgmPath, unsigned int& intWidth, unsigned i
     return in.gcount() == (std::streamsize) vecPixels.size();
 }
 
+static std::string fTrunc(const std::string& strIn, std::size_t intMax);   //Defined with the indexer below.
+
 //Make the Secondary Capture pages for one SR file.  Returns 5 if pages were made (files added to the
 //folder), 0 if none were (not an SR, or made before), -1 on an error (logged).
 static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs::path& srPath) {
@@ -1931,6 +1937,13 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
     if(strTitle.empty()) {
         strTitle = "Structured Report";
     }
+    //The new series' description: the rule's Action Value if it has one, otherwise the report's title.
+    std::string strSeriesDesc = rule.strActionValue;
+    trim(strSeriesDesc);
+    if(strSeriesDesc.empty()) {
+        strSeriesDesc = strTitle;
+    }
+    strSeriesDesc = fTrunc(strSeriesDesc, 64);   //LO: at most 64 characters.
     auto tagValue = [&](const DcmTagKey& key) {
         std::string s;
         fGetDcmValue(pSrc, key, s);
@@ -2101,7 +2114,7 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
         pOut->putAndInsertString(DCM_SeriesInstanceUID, strSeriesUID.c_str());
         pOut->putAndInsertString(DCM_Modality, "OT");
         pOut->putAndInsertString(DCM_SeriesNumber, strSeriesNumber.c_str());
-        pOut->putAndInsertString(DCM_SeriesDescription, strTitle.substr(0, 64).c_str());
+        pOut->putAndInsertString(DCM_SeriesDescription, strSeriesDesc.c_str());
         pOut->putAndInsertString(DCM_SeriesDate, strContentDate.c_str());
         pOut->putAndInsertString(DCM_SeriesTime, strContentTime.c_str());
         pOut->putAndInsertString(DCM_ContentDate, strContentDate.c_str());
@@ -2144,7 +2157,7 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
         intMade++;
     }
     fWriteLog(strLogPrefix + "made " + std::to_string(intMade) + " page(s), " + fSRImagePath(srPath, 1).filename().string()
-              + (intMade > 1 ? " to " + fSRImagePath(srPath, intMade).filename().string() : "") + ", series '" + strTitle + "'.", "/var/log/primal/primal.log");
+              + (intMade > 1 ? " to " + fSRImagePath(srPath, intMade).filename().string() : "") + ", series '" + strSeriesDesc + "'.", "/var/log/primal/primal.log");
     return 5;
 }
 
@@ -3969,6 +3982,167 @@ void fIndexReceivers(MYSQL* mconnect) {
         } catch(const std::exception& e) {
             fWriteLog(rec.strId + " RECV  Error while looking for received files in " + rec.strRecDir + ": " + e.what(), "/var/log/primal/primal.log");
         }
+    }
+}
+
+//---------------------------------------------------------------------------------------------------
+//Reprocessing a study (the Reprocess button on resend.php, which adds a reprocess row with status 0).
+//prim_server on the server that holds the study:
+//  1. Makes a new PRIMAL ID on the study's receiver and copies the files of the study's own folder
+//     (image.ilocation; not the per-destination copies) to <proc_dir>/<new ID>.  The files are taken as
+//     they are now: nothing earlier processing did is undone.
+//  2. Copies the study's receive, series, image and study_puid rows to the new ID.  The new receive is
+//     already ended, its sender is REPROCESS, reprocess_of is the old ID, and it is its own group.
+//  3. Adds a process row, so the processing thread runs the receiver's rules on it and sends it, as for
+//     any received study.
+//A study still being received or processed isn't copied.  The request ends as status 2 (new_puid) or 3
+//(message says why).  Called on every pass of the end receive thread.
+//---------------------------------------------------------------------------------------------------
+static void fReprocessRequests(MYSQL* mconnect) {
+    const std::string strServer = fServerName();
+    const std::string strServerSql = fSqlStr(mconnect, strServer, 64);
+    std::string strQuery = "SELECT id, puid FROM reprocess WHERE status = 0 AND servername = " + strServerSql + " ORDER BY id;";
+    if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+        //Before primal_db upgrade has added the table: say so once.
+        fLogOnce("reprocess:sql", "RECV  Reprocess requests can't be read: " + std::string(mysql_error(mconnect)));
+        return;
+    }
+    std::vector<std::pair<std::string, std::string>> vecRequests;
+    if(MYSQL_RES* result = mysql_store_result(mconnect)) {
+        while(MYSQL_ROW row = mysql_fetch_row(result)) {
+            vecRequests.emplace_back(fRowStr(row, 0), fRowStr(row, 1));
+        }
+        mysql_free_result(result);
+    }
+    //One value from a query, or "" (bFound says whether there was a row).
+    auto scalar = [&](const std::string& strSql, bool* bFound = nullptr) {
+        std::string strValue;
+        if(bFound) {
+            *bFound = false;
+        }
+        if(mysql_query(mconnect, strSql.c_str()) == 0) {
+            if(MYSQL_RES* res = mysql_store_result(mconnect)) {
+                if(MYSQL_ROW row = mysql_fetch_row(res)) {
+                    strValue = fRowStr(row, 0);
+                    if(bFound) {
+                        *bFound = true;
+                    }
+                }
+                mysql_free_result(res);
+            }
+        }
+        return strValue;
+    };
+    for(const auto& request : vecRequests) {
+        const std::string& strID = request.first;
+        const std::string& strOld = request.second;
+        const std::string strOldSql = fSqlStr(mconnect, strOld, 32);
+        //Claim it, so it is done once.
+        if(mysql_query(mconnect, ("UPDATE reprocess SET status = 1 WHERE id = " + strID + " AND status = 0;").c_str()) != 0
+           || mysql_affected_rows(mconnect) != 1) {
+            continue;
+        }
+        auto fail = [&](const std::string& strWhy) {
+            fWriteLog(strOld + " RECV  Reprocess request " + strID + " failed: " + strWhy, "/var/log/primal/primal.log");
+            mysql_query(mconnect, ("UPDATE reprocess SET status = 3, tdone = NOW(), message = " + fSqlStr(mconnect, strWhy, 256)
+                                   + " WHERE id = " + strID + ";").c_str());
+        };
+
+        //The study: its receiver, and that it isn't still being received or processed.
+        bool bFound = false;
+        const std::string strRecId = scalar("SELECT rec_id FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " LIMIT 1;", &bFound);
+        if(!bFound) {
+            fail("there is no receive of " + strOld + " on this server.");
+            continue;
+        }
+        if(scalar("SELECT COUNT(*) FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " AND complete = 0;") != "0"
+           || scalar("SELECT COUNT(*) FROM process WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " AND complete = 0;") != "0") {
+            fail("the study is still being received or processed; try again when it is done.");
+            continue;
+        }
+        const fs::path oldDir = scalar("SELECT ilocation FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql
+                                       + " AND ilocation IS NOT NULL AND ilocation <> '' LIMIT 1;");
+        std::error_code ec;
+        if(oldDir.empty() || !fs::is_directory(oldDir, ec)) {
+            fail("the study's files are no longer on this server.");
+            continue;
+        }
+        const std::string strProcDir = scalar("SELECT proc_dir FROM conf_rec WHERE conf_rec_id = " + fSqlStr(mconnect, strRecId, 20) + " LIMIT 1;");
+        if(strProcDir.empty()) {
+            fail("receiver " + strRecId + " has no proc_dir.");
+            continue;
+        }
+
+        //A new PRIMAL ID that isn't in use (fNewPUID is to the millisecond).
+        std::string strNew;
+        for(int intTry = 0; intTry < 50; intTry++) {
+            strNew = fNewPUID(strRecId);
+            if(scalar("SELECT COUNT(*) FROM receive WHERE puid = " + fSqlStr(mconnect, strNew, 32) + ";") == "0"
+               && !fs::exists(fs::path(strProcDir) / strNew, ec)) {
+                break;
+            }
+            strNew.clear();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if(strNew.empty()) {
+            fail("no free PRIMAL ID could be made.");
+            continue;
+        }
+        const std::string strNewSql = fSqlStr(mconnect, strNew, 32);
+        const fs::path newDir = fs::path(strProcDir) / strNew;
+        const std::string strNewDirSql = fSqlStr(mconnect, newDir.string(), 256);
+
+        //Copy the files: into a folder of another name first, so nothing sees a half-copied study.
+        const fs::path tmpDir = fs::path(strProcDir) / (strNew + ".copying");
+        int intFiles = 0;
+        try {
+            fs::create_directories(tmpDir);
+            for(const auto& entry : fs::directory_iterator(oldDir)) {
+                if(entry.is_regular_file() && !entry.is_symlink()) {
+                    fs::copy_file(entry.path(), tmpDir / entry.path().filename());
+                    intFiles++;
+                }
+            }
+            fs::rename(tmpDir, newDir);
+        } catch(const std::exception& e) {
+            fs::remove_all(tmpDir, ec);
+            fail("copying " + oldDir.string() + " to " + newDir.string() + " failed: " + e.what());
+            continue;
+        }
+
+        //The rows, all or none.
+        const std::vector<std::string> vecSql = {
+            "START TRANSACTION;",
+            "INSERT INTO receive (puid, group_puid, reprocess_of, fullpath, servername, SIUID, upid, studyID, rec_id, tstartrec, tendrec,"
+                " rec_images, rerror, senderAET, callingAET, complete)"
+                " SELECT " + strNewSql + ", " + strNewSql + ", puid, " + strNewDirSql + ", servername, SIUID, upid, studyID, rec_id, NOW(), NOW(),"
+                " (SELECT COUNT(*) FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql + "), 0, 'REPROCESS', callingAET, 1"
+                " FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " LIMIT 1;",
+            "INSERT INTO series (SIUID, SERIUID, puid, SeriesDesc, SeriesNumImg, Modality)"
+                " SELECT SIUID, SERIUID, " + strNewSql + ", SeriesDesc, SeriesNumImg, Modality FROM series WHERE puid = " + strOldSql + ";",
+            "INSERT INTO image (SOPIUID, SERIUID, puid, servername, ifilename, idate, iarchive, ilocation, fkey, fiv, TransferSyntaxUID)"
+                " SELECT SOPIUID, SERIUID, " + strNewSql + ", servername, ifilename, NOW(), iarchive, " + strNewDirSql + ", fkey, fiv, TransferSyntaxUID"
+                " FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql + ";",
+            "INSERT IGNORE INTO study_puid (studyID, puid) SELECT studyID, " + strNewSql + " FROM study_puid WHERE puid = " + strOldSql + ";",
+            "INSERT INTO process SET puid = " + strNewSql + ", servername = " + strServerSql + ", tstartproc = NOW(), complete = 0;",
+            "UPDATE reprocess SET status = 2, tdone = NOW(), new_puid = " + strNewSql + ", message = NULL WHERE id = " + strID + ";",
+            "COMMIT;" };
+        std::string strSqlError;
+        for(const std::string& strSql : vecSql) {
+            if(mysql_query(mconnect, strSql.c_str()) != 0) {
+                strSqlError = std::string(mysql_error(mconnect)) + " (" + strSql.substr(0, 60) + "...)";
+                mysql_query(mconnect, "ROLLBACK;");
+                break;
+            }
+        }
+        if(!strSqlError.empty()) {
+            fs::remove_all(newDir, ec);
+            fail("recording the copy failed: " + strSqlError);
+            continue;
+        }
+        fWriteLog(strOld + " RECV  Reprocess request " + strID + ": copied " + std::to_string(intFiles) + " file(s) from " + oldDir.string()
+                  + " to " + newDir.string() + "; " + strNew + " goes to processing.", "/var/log/primal/primal.log");
+        fWriteLog(strNew + " RECV  Reprocess of " + strOld + ".", "/var/log/primal/primal.log");
     }
 }
 

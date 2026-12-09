@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.04.00
+	//Version 1.04.01
 	//2026-12-09
 	//The study list: one line per study and destination it was sent to (a study not sent yet has one line).
 	//A study is a group of receives (receive.group_puid): a sender that sends each series of a study in its
@@ -278,7 +278,7 @@ $intPages = 1;
 if($strGroupView !== '') {
 	//One group's receives, oldest first, one line per receive and send (every send, resends included).
 	$arrWhere[] = GROUP_SQL . ' = ' . fQ($strGroupView);
-	$strQuery = 'SELECT r.puid, 1 AS parts, r.tstartrec, r.tendrec, r.rec_images, r.rerror, r.senderAET, a.pname, a.pid, a.dob AS pdob,'
+	$strQuery = 'SELECT r.puid, 1 AS parts, r.tstartrec, r.tendrec, r.rec_images, r.rerror, r.senderAET, r.reprocess_of, a.pname, a.pid, a.dob AS pdob,'
 		. ' p.tstartproc, p.tendproc, p.perror, s.tdest, s.tstartsend, s.tendsend, s.timages, s.serror,'
 		. ' t.AccessionNum AS paccn, t.StudyDate AS sdatetime,'
 		. " (SELECT GROUP_CONCAT(DISTINCT e.Modality ORDER BY e.Modality SEPARATOR ' ') FROM series AS e WHERE e.puid = r.puid) AS pmod"
@@ -345,7 +345,7 @@ if($strGroupView !== '') {
 			. " GROUP_CONCAT(DISTINCT r.senderAET ORDER BY r.senderAET SEPARATOR ' ') AS senderAET,"
 			. ' MIN(a.pname) AS pname, MIN(a.pid) AS pid, MIN(a.dob) AS pdob, MIN(t.AccessionNum) AS paccn, MIN(t.StudyDate) AS sdatetime,'
 			. ' MIN(p.tstartproc) AS tstartproc, IF(COUNT(p.id) < COUNT(*) OR SUM(p.tendproc IS NULL) > 0, NULL, MAX(p.tendproc)) AS tendproc,'
-			. ' MAX(p.perror) AS perror'
+			. ' MAX(p.perror) AS perror, MAX(r.reprocess_of) AS reprocess_of'
 			. ' FROM receive AS r'
 			. ' LEFT JOIN patient AS a ON a.id = r.upid'
 			. ' LEFT JOIN study AS t ON t.ID = r.studyID'
@@ -647,6 +647,10 @@ function Show_Cell($intID, $arrStudy, $bList) {
 		$strText = ($strValue === '') ? '(no name)' : $strValue;
 		$strHref = ($bList && $intParts > 1) ? $strGroupLink : 'resend.php?' . http_build_query(array('p' => $arrStudy['puid']));
 		$strValue = '<a href="' . fH($strHref) . '">' . $strText . '</a>';
+		if(!empty($arrStudy['reprocess_of'])) {
+			//A reprocess (resend.php): a copy of another receive, processed and sent again.
+			$strValue .= '<br><small title="Reprocessed from ' . fH($arrStudy['reprocess_of']) . '">reprocessed</small>';
+		}
 	} elseif($bList && $intParts > 1 && ($intID == 9 || $intID == 16)) {
 		$strValue .= '<br><small><a href="' . fH($strGroupLink) . '">' . $intParts . ' parts</a></small>';
 	} elseif($bList && $intID == 15 && isset($arrStudy['sparts']) && ($intParts > 1 || (int)$arrStudy['sparts'] > 1)) {

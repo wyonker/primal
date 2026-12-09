@@ -1,11 +1,12 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
-	//2026-12-04
+	//Version 1.02.00
+	//2026-12-09
 	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
 	//package files, and resending it to a destination.  Everything comes from the database; the old
 	///etc/primal/primal.conf is not used.  A resend is a send row with complete = 6, which the prim_server
-	//that holds the study (image.servername) sends from the study's folder.
+	//that holds the study (image.servername) sends from the study's folder.  Reprocess is a reprocess row, which that
+	//prim_server turns into a copy of the study under a new PRIMAL ID (receive.reprocess_of) and processes again.
 	session_start();
 	header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
 	header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -59,7 +60,8 @@ if(!preg_match('/^[0-9A-Za-z][0-9A-Za-z_.-]{0,31}$/', $strPUID)) {
 $strPUIDq = fQ($strPUID);
 
 //The study, as received.
-$arrStudy = fRows("SELECT r.servername, r.tstartrec, r.tendrec, r.rec_images, r.senderAET, p.tstartproc, p.tendproc, p.perror,"
+$arrStudy = fRows("SELECT r.servername, r.tstartrec, r.tendrec, r.rec_images, r.senderAET, r.reprocess_of, r.complete AS rcomplete,"
+	. " p.tstartproc, p.tendproc, p.perror, p.complete AS pcomplete,"
 	. " t.StudyDesc, t.SIUID, t.AccessionNum, t.StudyDate, t.org, a.pname, a.pid, a.dob"
 	. " FROM receive r LEFT JOIN process p ON p.puid = r.puid AND p.servername = r.servername"
 	. " LEFT JOIN study t ON t.ID = r.studyID LEFT JOIN patient a ON a.id = r.upid"
@@ -112,6 +114,34 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['resend']) && isset($_PO
 		}
 	}
 }
+//Reprocess (a form post): queue a reprocess row for the prim_server that holds the study.  It copies the
+//study's files, as they are now, under a new PRIMAL ID and runs that through the receiver's rules and
+//sending again (fReprocessRequests).  Not while the study is still being received or processed, or while
+//a request for it is waiting.
+$bBusy = ((int)($study['rcomplete'] ?? 1) == 0) || (isset($study['pcomplete']) && $study['pcomplete'] !== null && (int)$study['pcomplete'] == 0);
+$arrWaiting = fRows("SELECT id FROM reprocess WHERE puid = " . $strPUIDq . " AND status < 2 LIMIT 1;");
+if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['reprocess'])) {
+	if($strError == "") {
+		if($bBusy) {
+			$strError = "This study is still being received or processed; it can be reprocessed once that is done.";
+		} elseif(!empty($arrWaiting)) {
+			$strError = "A reprocess of this study is already waiting.";
+		} else {
+			$strServer = ($strStudyServer != "") ? $strStudyServer : fPrimalServerName();
+			$strQuery = "INSERT INTO reprocess SET puid = " . $strPUIDq . ", servername = " . fQ($strServer)
+				. ", trequest = NOW(), requested_by = " . fQ(substr((string)($_SESSION['loginid'] ?? ""), 0, 36)) . ", status = 0;";
+			if($conn->query($strQuery) === true) {
+				header("Location: resend.php?p=" . urlencode($strPUID) . "&r=1");
+				exit();
+			}
+			$strError = "Error:  The reprocess could not be queued: " . fH($conn->error);
+		}
+	}
+}
+if(isset($_GET['r'])) {
+	$strMessage = "Queued for reprocessing.  " . fH($strStudyServer != "" ? $strStudyServer : "prim_server")
+		. " copies the study under a new PRIMAL ID within a few seconds; it is listed under Reprocessing below.";
+}
 if(isset($_GET['q']) && ctype_digit((string)$_GET['q'])) {
 	$arrDest = fRows("SELECT send_name FROM conf_send WHERE conf_send_id = " . (int)$_GET['q'] . ";");
 	$strMessage = "Queued for resend to " . fH($arrDest[0]['send_name'] ?? ("destination " . (int)$_GET['q']))
@@ -146,6 +176,10 @@ $arrInfo = [
 	"# Images" => $study['rec_images'] ?? ""];
 foreach($arrInfo as $strLabel => $strValue) {
 	echo '<tr><td>' . fH($strLabel) . '</td><td align="left">' . fH($strValue) . '</td></tr>';
+}
+if(!empty($study['reprocess_of'])) {
+	echo '<tr><td>Reprocessed From</td><td align="left"><a href="resend.php?p=' . urlencode($study['reprocess_of']) . '">'
+		. fH($study['reprocess_of']) . '</a></td></tr>';
 }
 if($bHaveFiles && $bThisServer && is_file($strLocation . "/payload.json")) {
 	echo '<tr><td>JSON File</td><td align="left"><a href="' . $strBase . '&j=1">View</a></td></tr>';
@@ -206,6 +240,38 @@ if($bHaveFiles) {
 		echo $strDestNote . '<br>';
 	}
 	echo '<br>';
+}
+
+//Reprocessing: this study's requests and the PRIMAL IDs they made, and the button.
+$arrReproc = fRows("SELECT trequest, requested_by, tdone, status, new_puid, message FROM reprocess WHERE puid = " . $strPUIDq . " ORDER BY id;");
+if($bHaveFiles || !empty($arrReproc)) {
+	$arrReprocState = [0 => "Queued", 1 => "Copying", 2 => "Done", 3 => "Failed"];
+	echo '<form action="' . $strBase . '" method="post">';
+	echo '<table border="1"><tr><th colspan="5">Reprocessing</th></tr>';
+	echo '<tr><th>Requested</th><th>By</th><th>Finished</th><th>Status</th><th>New PRIMAL ID</th></tr>';
+	if(empty($arrReproc)) {
+		echo '<tr><td colspan="5">Not reprocessed.</td></tr>';
+	}
+	foreach($arrReproc as $row) {
+		$strState = $arrReprocState[(int)$row['status']] ?? ("State " . (int)$row['status']);
+		if((int)$row['status'] == 3 && $row['message'] != "") {
+			$strState .= ": " . $row['message'];
+		}
+		$strNew = ($row['new_puid'] != "") ? '<a href="resend.php?p=' . urlencode($row['new_puid']) . '">' . fH($row['new_puid']) . '</a>' : '';
+		echo '<tr><td>' . fH($row['trequest']) . '</td><td>' . fH($row['requested_by']) . '</td><td>' . fH($row['tdone']) . '</td><td>'
+			. fH($strState) . '</td><td>' . $strNew . '</td></tr>';
+	}
+	if($bHaveFiles) {
+		$strNote = $bBusy ? 'The study is still being received or processed.' : (!empty($arrWaiting) ? 'A reprocess is waiting.' : '');
+		echo '<tr><td colspan="5" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>'
+			. 'Reprocess copies the study\'s images, as they are now, under a new PRIMAL ID, and runs that through the receiver\'s rules'
+			. ' and sends it again, like a new receive.  Nothing earlier processing did is undone, and this PRIMAL ID is unchanged.</small></div></td></tr>';
+		echo '<tr><td colspan="5"><button type="submit" name="reprocess" value="1"' . ($strNote != '' ? ' disabled title="' . fH($strNote) . '"' : '')
+			. ' onclick="return confirm(\'Reprocess this study under a new PRIMAL ID and send it again?\');">Reprocess</button>'
+			. ($strNote != '' ? ' <small>' . fH($strNote) . '</small>' : '') . '</td></tr>';
+	}
+	echo '</table>';
+	echo '</form><br>';
 }
 
 //Series and images.

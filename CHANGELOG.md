@@ -43,6 +43,27 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.00.02 (2026-12-09)
+
+- SR->Image (prim_server 4.06.01): the rule's Action Value, if given, is the series description of the
+  report images.  Left empty, the report's own title is used as before (e.g. "X-Ray Radiation Dose
+  Report").  It is cut to 64 characters, the most a series description holds.
+- The rule page (setup.php 1.00.26) explains the Action Value for the chosen Action Type.  With
+  SR->Image, a note under Action Value says it is the series description and that empty means the
+  report's title, and the box shows "Series description (optional)".  The help page and the rule notes
+  pop-up say the same.
+- Setup page: the rule boxes are left-aligned instead of centered, so the arrows line up from box to
+  box (default.css).
+- Reprocess a study (DBVER 6, db/006.sql; prim_server 4.07.00, resend.php 1.02.00, index.php 1.04.01).
+  The study page has a Reprocessing table and a Reprocess button.  The prim_server that holds the
+  study copies the files of its folder, as they are now (not the per-destination copies), under a new
+  PRIMAL ID, copies its database rows to it, and hands it straight to processing: the receiver's rules
+  run on it and it is sent again, like a new receive.  Nothing earlier processing did is undone, and the
+  original PRIMAL ID is left as it is.  The new receive's sender is REPROCESS and receive.reprocess_of is
+  the original ID: its study page links back ("Reprocessed From"), the original lists every reprocess
+  and its new ID, and the study list marks it "reprocessed" on its own line.  A study still being
+  received or processed can't be reprocessed.  Requests are in the new reprocess table.
+
 ## 5.00.01 (2026-12-09)
 
 - Setup page (setup.php 1.00.25, default.css):
