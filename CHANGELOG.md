@@ -169,6 +169,29 @@ finds one.
   MariaDB took a backslash as an escape and dropped it (`^(DOE)\^(.*)` was saved as `^(DOE)^(.*)`,
   `\d` as `d`), a `'` made the save fail, and a `"` cut the value short on the rule's page, so saving
   it again lost the rest.  The rule form now shows quotes and `<` as typed too.
+- The study list's search (index.php 1.04.00) is a Search button under the list, in place of the boxes
+  under the column headings and the Query and Clear buttons.
+  - The button opens a pop-up with the search boxes, and Search, Clear and Cancel.  While a search is
+    in use, a Clear button is shown beside Search, and the search on the line below.
+  - Boxes for Patient Name, Patient ID and Accession #.  PRIMAL ID and the receive date, which had
+    boxes before, are in the Any field list.
+  - "Any field": pick a field from a list and give a value.  The list has the study list's fields
+    (patient name and ID, accession, DOB, modality, study date, receive, process and send dates,
+    destination, PRIMAL ID, sender AET), the calling AET, and the DICOM tags PRIMAL stores: Study
+    Description, Study Instance UID, Series Description, Series Instance UID, SOP Instance UID and
+    Transfer Syntax UID.  A date field has two date boxes: the first alone finds that day, both find
+    the days from one to the other (both included), and the second alone finds that day or before.
+  - Each Any field search is kept as a line of its own in the pop-up, with the field's name and its
+    box, and a new Any field line under them adds another, so searches can be chained (MOD is MR and
+    Series Description is brain*).  The Add button beside the Any field line does the same without
+    searching, so several can be set up before one search.  Emptying a line's box takes it away.  Up
+    to 10.
+  - A text box must match the whole value, as before, unless it has a `*` or `%`, which stands for any
+    text: `DOE*` finds DOE^JANE.  Not case-sensitive.  `_` is now matched as itself (before, it
+    stood for any one character when the value had a `%`).
+  - A study is listed when it matches every box.  Each box looks at the whole study, so they can match
+    different parts of one study (one part's CT series, another's sender).
+  - The page's automatic reload waits while the search pop-up is open.
 
 **Upgrade notes:**
 - install.bash no longer turns firewalld off, and it no longer turns it back on either.  A server it
