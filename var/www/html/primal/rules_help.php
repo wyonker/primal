@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.01.02
+	//Version 1.01.03
 	//2026-12-10
 	//How processing rules work: the fields, the order they run in, each action and how the actions work
 	//together.  Linked from the rule notes pop-up on setup.php and setup_test.php.  Keep it in step with
@@ -53,6 +53,7 @@ with the <b>test</b> link next to Rule Condition on the rule's page.</p>
 <li><a href="#dest">Destination 0 and destination rules</a></li>
 <li><a href="#actions">The actions</a></li>
 <li><a href="#together">How the actions work together</a></li>
+<li><a href="#vr">VR rules</a></li>
 <li><a href="#operators">Operators and conditions</a></li>
 <li><a href="#examples">Examples</a></li>
 <li><a href="#log">Where to see what happened</a></li>
@@ -62,14 +63,15 @@ with the <b>test</b> link next to Rule Condition on the rule's page.</p>
 <table border="1">
 <tr><th>Field</th><th>What it does</th></tr>
 <tr><td>Rule Name</td><td>Shown in primal.log on every line about the rule.</td></tr>
-<tr><td>Rule Type</td><td><b>tag</b>: tests and changes a DICOM tag in each file.  <b>Script</b>: runs a program on the study's folder.
+<tr><td>Rule Type</td><td><b>tag</b>: tests and changes a DICOM tag in each file.  <b>Script</b>: runs a program on the study's folder.  <b>VR</b>: looks for elements of a VR
+	in each file and can change them to another VR (<a href="#vr">below</a>).
 	date, time, date/time and HL7 are not implemented yet: such rules do nothing.</td></tr>
 <tr><td>Tag ID</td><td>For a tag rule, the tag, such as <code>0008,103E</code> (Series Description).  For a script rule, the
-	script's file name in <code>/opt/primal/scripts</code>.</td></tr>
+	script's file name in <code>/opt/primal/scripts</code>.  For a VR rule (shown as VR), the VR, such as <code>UT</code>.</td></tr>
 <tr><td>Operator Type</td><td>How the Rule Condition is compared with the tag's value (<a href="#operators">below</a>).</td></tr>
 <tr><td>Rule Condition</td><td>What the tag's value is compared with.  If it matches, the rule's action happens; if not, the rule does nothing to that file.</td></tr>
 <tr><td>Action</td><td>What happens when the condition matches (<a href="#actions">below</a>).</td></tr>
-<tr><td>Action Rule</td><td>For Modify, the new value (with the regex operator, the replacement).  For SR-&gt;SC, the series description of the report images (empty: the report's title).  For a script, an extra argument passed to it.</td></tr>
+<tr><td>Action Rule</td><td>For Modify, the new value (with the regex operator, the replacement).  For SR-&gt;SC, the series description of the report images (empty: the report's title).  For a VR rule's Modify, the VR to change to, such as <code>UN</code>.  For a script, an extra argument passed to it.</td></tr>
 <tr><td>Order</td><td>Rules run from the lowest Order up; rules with the same Order run in the order they were added.  The
 	&#9650; and &#9660; buttons in the setup list change it for you.</td></tr>
 <tr><td>Destination</td><td>0: the rule applies to the study for every destination.  Otherwise the number of one of the receiver's
@@ -140,6 +142,25 @@ that way, and a file they stopped gets no destination rules.</p>
 	<code>.dcm</code> until all the rules are done).</li>
 <li>If every file sent to a destination was dropped, nothing is sent there (PROC WARNING in primal.log).  If that
 	happens for every destination, the study is moved to the sent folder with a SEND WARNING.</li>
+</ul>
+
+<h3 id="vr">VR rules</h3>
+<p>A VR rule is for a system that can't handle a value representation (VR), such as a PACS that fails on UT
+(Unlimited Text).  Its VR field is the VR to look for, such as <code>UT</code>.  It matches a file that has an
+element of that VR anywhere in it: at the top level, inside sequences at any depth, and private elements too.  Pixel
+Data and sequences (SQ) themselves are never looked at.  The Operator and Condition aren't used.</p>
+<ul>
+<li><b>Modify</b> changes every such element in the file to the VR in the Action Value, keeping its value.  Any VR
+	can become <code>UN</code> (Unknown), which keeps the value's bytes exactly.  The free-text VRs SH, LO, UC, ST, LT and
+	UT can also change to one another, but only if every value fits the new VR (SH 16 and LO 64 characters a value, ST
+	1024 and LT 10240 characters; SH and LO have no line breaks).  A value is never cut short: if one doesn't fit, the
+	file is left as it is, the study is marked in error and it isn't sent, and primal.log says which element and why.
+	Other changes, such as US to UL, aren't allowed, since the value would have to be converted.</li>
+<li>A file stored as Implicit VR (where no VR is written) is saved as Explicit VR Little Endian, so the new VR stays
+	in the file and goes to the destination.</li>
+<li><b>Pass</b>, <b>Drop</b> and <b>Stop</b> work as for a tag rule, on the files that have an element of the VR.</li>
+<li>Example: VR <code>UT</code>, action Modify, Action Value <code>UN</code>.  Give it a destination's number to change
+	only what is sent to that destination.</li>
 </ul>
 
 <h3 id="operators">Operators and conditions</h3>

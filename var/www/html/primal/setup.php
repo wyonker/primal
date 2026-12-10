@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.26
-	//2026-12-09
+	//Version 1.00.27
+	//2026-12-10
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -200,21 +200,35 @@ function jsFunction(value) {
 	} else if (value == "hl7") {
 	    x="HL7 Segment:";
 		y="<input type=\"text\" name=\"proc_tag\">";
+	} else if (value == "vr") {
+	    x="VR:";
+		y="<input type=\"text\" name=\"proc_tag\" placeholder=\"e.g. UT\">";
 	}
     document.getElementById("heading").innerHTML = x;
     document.getElementById("proc_tag1").innerHTML = y;
+    fActionHint();
 }
-//What the Action Value is for, by the chosen Action Type (the row under Action Value).
+//What the Action Value is for, by the chosen Rule type and Action Type (the row under Action Value).
 function fActionHint() {
 	var sel = document.getElementById('proc_action');
 	var box = document.getElementById('proc_action_value');
 	var row = document.getElementById('actionHintRow');
 	var note = document.getElementById('actionHint');
+	var type = document.getElementById('proc_type');
 	if (!sel || !box || !row || !note) {
 		return;
 	}
 	var hint = '', placeholder = '';
-	if (sel.value == '8') {
+	if (type && type.value == 'vr') {
+		if (sel.value == '7') {
+			placeholder = 'New VR, e.g. UN';
+			hint = 'VR rule: Modify changes every element of the VR above, anywhere in the file (in sequences and private elements too; never Pixel Data or sequences), to the VR given here, keeping its value.  Any VR can become UN, and SH, LO, UC, ST, LT and UT can change to one another.  If a value doesn\'t fit the new VR, the study is marked in error and not sent.  The Operator and Condition aren\'t used.';
+		} else if (sel.value == '8') {
+			hint = 'SR-&gt;SC can\'t be used with a VR rule; use a tag rule.';
+		} else {
+			hint = 'VR rule: it matches a file that has an element of the VR above anywhere in it.  The Operator and Condition aren\'t used.';
+		}
+	} else if (sel.value == '8') {
 		placeholder = 'Series description (optional)';
 		hint = 'SR-&gt;SC: the Action Value is the series description of the report images.  Leave it empty to use the report\'s own title (for a dose report, X-Ray Radiation Dose Report).';
 	} else if (sel.value == '7') {
@@ -899,6 +913,11 @@ if($_GET['action'] == 'Rec') {
 			echo ' selected';
 		}
 		echo '>HL7</option>';
+		echo '<option value="vr"';
+		if ($row["proc_type"] == "vr") {
+			echo ' selected';
+		}
+		echo '>VR</option>';
 		echo '</select></td></tr>';
 		if ($row["proc_type"] == "tag") {
 			echo '<tr><td>' . '<span id="heading">Tag ID:</span></td>';
@@ -924,6 +943,9 @@ if($_GET['action'] == 'Rec') {
 		} elseif ($row["proc_type"] == "hl7") {
 			echo '<tr><td>' . '<span id="heading">HL7:</span></td>';
 			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" value="' . htmlspecialchars($row["proc_tag"], ENT_QUOTES) . '"></span></td></tr>';
+		} elseif ($row["proc_type"] == "vr") {
+			echo '<tr><td>' . '<span id="heading">VR:</span></td>';
+			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" placeholder="e.g. UT" value="' . htmlspecialchars($row["proc_tag"], ENT_QUOTES) . '"></span></td></tr>';
 		}
 		echo '<tr><td>' . '<label for="proc_operator">Operator Type:</label></td><td>';
 		echo '<select name="proc_operator" id="proc_operator">';
@@ -1020,6 +1042,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="datetime">date/time</option>';
 		echo '<option value="script">Script</option>';
 		echo '<option value="hl7">HL7</option>';
+		echo '<option value="vr">VR</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . '<span id="heading">Tag ID:</span></td>';
 		echo '<td><span id="proc_tag1"><input type="text" name="proc_tag"></span></td></tr>';
@@ -1372,7 +1395,37 @@ function fSaveRule($conn, $intRuleId, $arrPost) {
 	$intOrder = (int)($arrPost['proc_order'] ?? 1);
 	$intDest = (int)($arrPost['proc_dest'] ?? 0);
 	$intActive = (int)($arrPost['proc_active'] ?? 1);
-	$strFields = "proc_name = ?, proc_type = ?, proc_tag = ?, proc_operator = ?, proc_cond = ?, proc_action = ?, "
+	if($strType == 'vr') {
+		//VR rules (prim_server fRuleVR): the Tag is a VR; Modify changes it to the Action Value's VR, only to UN
+		//or between the free-text VRs, so a value is never cut short.
+		$arrVRs = array('AE', 'AS', 'AT', 'CS', 'DA', 'DS', 'DT', 'FD', 'FL', 'IS', 'LO', 'LT', 'OB', 'OD', 'OF', 'OL', 'OV', 'OW', 'PN',
+			'SH', 'SL', 'SS', 'ST', 'SV', 'TM', 'UC', 'UI', 'UL', 'UN', 'UR', 'US', 'UT', 'UV');
+		$arrText = array('SH', 'LO', 'UC', 'ST', 'LT', 'UT');
+		$strTag = strtoupper(trim($strTag));
+		if($strTag == 'SQ') {
+			return 'A VR rule can\'t look for sequences (SQ).';
+		}
+		if(!in_array($strTag, $arrVRs, true)) {
+			return 'The VR "' . $strTag . '" isn\'t a DICOM VR.  Give its two letters, such as UT.';
+		}
+		if($strAction == '8') {
+			return 'SR->SC can\'t be used with a VR rule; use a tag rule.';
+		}
+		if($strAction == '7') {
+			$strActionValue = strtoupper(trim($strActionValue));
+			if(!in_array($strActionValue, $arrVRs, true)) {
+				return 'For a VR rule, the Action Value is the VR to change to, such as UN.  "' . $strActionValue . '" isn\'t a DICOM VR.';
+			}
+			if($strActionValue == $strTag) {
+				return 'The VR would stay ' . $strTag . '.';
+			}
+			if($strActionValue != 'UN' && !(in_array($strTag, $arrText, true) && in_array($strActionValue, $arrText, true))) {
+				return $strTag . ' can only be changed to UN' . (in_array($strTag, $arrText, true) ? ', SH, LO, UC, ST, LT or UT' : '')
+					. '.  Other changes would mean converting the value.';
+			}
+		}
+	}
+	$strFields ="proc_name = ?, proc_type = ?, proc_tag = ?, proc_operator = ?, proc_cond = ?, proc_action = ?, "
 		. "proc_action_value = ?, proc_order = ?, proc_dest = ?, active = ?";
 	try {
 		if($intRuleId == 0) {

@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.02
-	//2026-12-08
+	//Version 1.01.03
+	//2026-12-10
     //Rule test (setup.php's "test" link: setup_test.php?action=Rule&rec=<receiver>&rule=<rule>).  Shows the
     //rule's type, tag, operator, condition and action value, which can be changed here to try them out.
     //Nothing here is saved: the rule is changed only on setup.php.  The test is run by prim_server -testrule,
@@ -35,7 +35,7 @@ function fH($str) {
 //Rule types and operators as setup.php offers them.  Operators are saved as text; older rules may have a
 //number (1-11, setup.php's add form before) or "=" (install.sql), so those are shown as the same operator.
 //prim_server reads all of them the same way (fRuleOperator).
-$arrTypes = array('tag' => 'tag', 'date' => 'date', 'time' => 'time', 'datetime' => 'date/time', 'script' => 'Script', 'hl7' => 'HL7');
+$arrTypes = array('tag' => 'tag', 'date' => 'date', 'time' => 'time', 'datetime' => 'date/time', 'script' => 'Script', 'hl7' => 'HL7', 'vr' => 'VR');
 $arrOperators = array('>' => '>', '<' => '<', 'equals' => 'equals', '!equals' => '!equals', 'contains' => 'contains',
     '!contains' => '!Contains', 'regex' => 'regex', 'script' => 'script', 'begins' => 'Begins', '!begins' => '!Begins', 'All' => 'All');
 $arrOperatorText = array('1' => '>', '2' => '<', '=' => 'equals', '3' => 'equals', '!=' => '!equals', '4' => '!equals', '5' => 'contains',
@@ -236,8 +236,12 @@ foreach($arrTypes as $strKey => $strLabel) {
     echo '<option value="' . fH($strKey) . '"' . ($strKey == $strType ? ' selected' : '') . '>' . fH($strLabel) . '</option>';
 }
 echo '</select></td></tr>';
-echo '<tr><td>' . ($strType == 'script' ? 'Script:' : ($strType == 'hl7' ? 'HL7 Segment:' : 'Tag ID:')) . '</td>';
+echo '<tr><td>' . ($strType == 'script' ? 'Script:' : ($strType == 'hl7' ? 'HL7 Segment:' : ($strType == 'vr' ? 'VR:' : 'Tag ID:'))) . '</td>';
 echo '<td><input type="text" name="proc_tag" value="' . fH($strTag) . '" /></td></tr>';
+if($strType == 'vr') {
+    //VR rules (prim_server fRuleVR) have no condition: they match any file with an element of that VR.
+    echo $strNoteStart . 'A VR rule has no condition to test: it matches any file that has an element of this VR, anywhere in it.  The Operator and Condition below are not used.' . $strNoteEnd;
+}
 echo '<tr><td>Operator Type:</td><td><select name="proc_operator">';
 if(!isset($arrOperators[$strOperator])) {
     echo '<option value="' . fH($strOperator) . '" selected>' . fH($strOperator == '' ? '(none)' : $strOperator) . '</option>';

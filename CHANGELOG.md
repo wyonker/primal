@@ -43,17 +43,32 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
-## 5.00.02 (2026-12-10)
+## 5.00.04 (2026-12-10)
+
+- New rule type VR (prim_server 4.08.00, setup.php 1.00.27, setup_test.php 1.01.03, rules_help.php
+  1.01.03), for a PACS that can't handle a VR such as UT.  The rule's VR field is the VR to look for; it
+  matches a file with an element of that VR anywhere: top level, sequences at any depth and private
+  elements (never Pixel Data or sequences themselves).  Modify changes every such element to the VR in
+  the Action Value, keeping the value: any VR to UN (bytes kept exactly), or between SH, LO, UC, ST, LT
+  and UT when every value fits.  A value is never cut short: if one doesn't fit, the file is left
+  unchanged and the study is marked in error and not sent, with the reason in primal.log.  Implicit VR
+  files are saved as Explicit VR Little Endian so the new VR is kept.  The rule page checks the VRs when
+  a rule is saved.  Pass, Drop and Stop work on matching files as for tag rules.
+
+## 5.00.03 (2026-12-10)
 
 - The SR->Image rule action is renamed SR->SC (Secondary Capture), on the rule page, the help page and
   in the log.  It is still action 8, so existing rules keep working unchanged.
 - SR->SC pages are now modality SC instead of OT (prim_server 4.07.01, rules_help.php 1.01.02), for
   PACS that don't handle OT.  Pages made before this stay OT; reprocessing the study doesn't remake them.
-- SR->SC (prim_server 4.06.01): the rule's Action Value, if given, is the series description of the
+
+## 5.00.02 (2026-12-09)
+
+- SR->Image (prim_server 4.06.01): the rule's Action Value, if given, is the series description of the
   report images.  Left empty, the report's own title is used as before (e.g. "X-Ray Radiation Dose
   Report").  It is cut to 64 characters, the most a series description holds.
 - The rule page (setup.php 1.00.26) explains the Action Value for the chosen Action Type.  With
-  SR->SC, a note under Action Value says it is the series description and that empty means the
+  SR->Image, a note under Action Value says it is the series description and that empty means the
   report's title, and the box shows "Series description (optional)".  The help page and the rule notes
   pop-up say the same.
 - Setup page: the rule boxes are left-aligned instead of centered, so the arrows line up from box to

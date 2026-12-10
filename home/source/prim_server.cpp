@@ -88,7 +88,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.07.01";
+const std::string strVersionNum = "4.08.00";
 const std::string strVersionDate = "2026-12-10";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -1460,8 +1460,14 @@ struct ProcRule {
     DcmTagKey tagKey;                       //Tag rules: the tag, parsed from strTag.
     std::string strOp;                      //Tag rules: the operator by name (fRuleOperator).
     std::unique_ptr<PrimRegex> pRegexCond;  //Tag rules with the regex operator: the compiled condition.
+    DcmEVR evrFrom = EVR_UNKNOWN;           //VR rules: the VR to look for (the rule's Tag).
+    DcmEVR evrTo = EVR_UNKNOWN;             //VR rules with Modify: the VR to change it to (the Action Value).
     bool bUsable = true;                    //False if the rule can't run (no tag, bad regex); logged once.
 };
+
+static DcmEVR fParseVR(std::string strVR);                                         //VR rules, below.
+static bool fVRChangeAllowed(DcmEVR evrFrom, DcmEVR evrTo, std::string& strWhy);
+static std::vector<std::pair<DcmItem*, DcmElement*>> fFindVR(DcmItem* pDataset, DcmEVR evr);
 
 //Load the active rules for a receiver, plus the active !Global! rules, in the order they run:
 //global rules first, then the receiver's own, each by proc_order.  Tag rules get their tag key and
@@ -1531,6 +1537,20 @@ std::vector<ProcRule> fLoadRules(MYSQL* mconnect, const std::string& strRecID, c
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                     rule.bUsable = false;
                 }
+            }
+        }
+        if(rule.strType == "vr") {
+            std::string strWhy;
+            if((rule.evrFrom = fParseVR(rule.strTag)) == EVR_UNKNOWN) {
+                fWriteLog(strPUID + " PROC " + rule.strName + " has VR '" + rule.strTag + "', which isn't a DICOM VR.  Skipping rule.", "/var/log/primal/primal.log");
+                rule.bUsable = false;
+            } else if(rule.strAction == "7" && (rule.evrTo = fParseVR(rule.strActionValue)) == EVR_UNKNOWN) {
+                fWriteLog(strPUID + " PROC " + rule.strName + " has Action Value '" + rule.strActionValue + "', which isn't a DICOM VR.  Skipping rule.", "/var/log/primal/primal.log");
+                rule.bUsable = false;
+            } else if(rule.strAction == "7" && !fVRChangeAllowed(rule.evrFrom, rule.evrTo, strWhy)) {
+                fWriteLog(strPUID + " PROC " + rule.strName + " can't change " + rule.strTag + " to " + rule.strActionValue + ": " + strWhy + ".  Skipping rule.",
+                          "/var/log/primal/primal.log");
+                rule.bUsable = false;
             }
         }
         vecRules.push_back(std::move(rule));
@@ -2161,6 +2181,292 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
     return 5;
 }
 
+
+//---------------------------------------------------------------------------------------------------
+//VR rules (rule type "vr"): the rule's Tag is a VR, such as UT.  A file matches if it has an element
+//of that VR anywhere: at the top level, in sequences at any depth, and private elements too.  Pixel
+//Data (7FE0,0010) is never looked at, and the meta header isn't part of the data set.  Pass, Drop and
+//Stop act on a matching file as for a tag rule; the operator and condition are not used.
+//Modify changes every such element to the VR in the Action Value, keeping its value:
+//  - to UN from any VR but SQ: the value's bytes are kept exactly.
+//  - between the free-text VRs SH, LO, UC, ST, LT and UT: the value has to fit the new VR (SH 16,
+//    LO 64 characters a value, ST 1024 and LT 10240 characters; SH and LO have no line breaks).  If any
+//    value in the file doesn't fit, the file is left unchanged and the rule fails, so the study is
+//    marked in error and not sent.
+//The file is saved in its own transfer syntax, or as Explicit VR Little Endian if it was implicit VR
+//(where no VR is written, so the change wouldn't last).
+//---------------------------------------------------------------------------------------------------
+
+//The free-text VRs a VR rule may change between: the most characters a value may have (0: no limit), and
+//whether the VR has several values separated by \ (and no line breaks).
+static bool fTextVR(DcmEVR evr, std::size_t* pMax = nullptr, bool* pMulti = nullptr) {
+    std::size_t intMax = 0;
+    bool bMulti = false;
+    switch(evr) {
+        case EVR_SH: intMax = 16; bMulti = true; break;
+        case EVR_LO: intMax = 64; bMulti = true; break;
+        case EVR_UC: intMax = 0; bMulti = true; break;
+        case EVR_ST: intMax = 1024; break;
+        case EVR_LT: intMax = 10240; break;
+        case EVR_UT: intMax = 0; break;
+        default: return false;
+    }
+    if(pMax) {
+        *pMax = intMax;
+    }
+    if(pMulti) {
+        *pMulti = bMulti;
+    }
+    return true;
+}
+
+//A VR's two letters (any case, spaces around ignored) as DCMTK's VR, or EVR_UNKNOWN.
+static DcmEVR fParseVR(std::string strVR) {
+    trim(strVR);
+    std::transform(strVR.begin(), strVR.end(), strVR.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if(strVR.size() != 2) {
+        return EVR_UNKNOWN;
+    }
+    const DcmVR vr(strVR.c_str());
+    return (vr.isStandard() && strVR == vr.getVRName()) ? vr.getEVR() : EVR_UNKNOWN;
+}
+
+//Can a VR rule's Modify change evrFrom to evrTo?  If not, strWhy says why.
+static bool fVRChangeAllowed(DcmEVR evrFrom, DcmEVR evrTo, std::string& strWhy) {
+    const std::string strFrom = DcmVR(evrFrom).getVRName(), strTo = DcmVR(evrTo).getVRName();
+    if(evrFrom == EVR_SQ) {
+        strWhy = "a sequence (SQ) can't be changed";
+    } else if(evrFrom == evrTo) {
+        strWhy = "the VR would stay " + strFrom;
+    } else if(evrTo == EVR_UN) {
+        return true;
+    } else if(fTextVR(evrFrom) && fTextVR(evrTo)) {
+        return true;
+    } else {
+        strWhy = strFrom + " can only be changed to UN" + std::string(fTextVR(evrFrom) ? ", SH, LO, UC, ST, LT or UT" : "");
+    }
+    return false;
+}
+
+//Every element of VR evr in a data set, at any depth, with the item that holds it (Pixel Data excepted).
+static std::vector<std::pair<DcmItem*, DcmElement*>> fFindVR(DcmItem* pDataset, DcmEVR evr) {
+    std::vector<std::pair<DcmItem*, DcmElement*>> vecFound;
+    DcmStack stack;
+    while(pDataset->nextObject(stack, OFTrue).good()) {
+        DcmObject* pObject = stack.top();
+        if(!pObject->isLeaf() || pObject->getVR() != evr || pObject->getTag() == DCM_PixelData || stack.card() < 2) {
+            continue;
+        }
+        DcmItem* pParent = dynamic_cast<DcmItem*>(stack.elem(1));
+        DcmElement* pElement = dynamic_cast<DcmElement*>(pObject);
+        if(pParent && pElement) {
+            vecFound.emplace_back(pParent, pElement);
+        }
+    }
+    return vecFound;
+}
+
+//An element's value as its bytes in Explicit VR Little Endian (text without its padding).  False if
+//this VR's value can't be read this way.
+static bool fElementBytes(DcmElement* pElement, std::string& strBytes) {
+    strBytes.clear();
+    if(pElement->getLength() == 0) {
+        return true;
+    }
+    if(pElement->isaString()) {
+        char* pValue = nullptr;
+        Uint32 intLen = 0;
+        if(pElement->getString(pValue, intLen).bad()) {
+            return false;
+        }
+        if(pValue) {
+            strBytes.assign(pValue, intLen);
+        }
+        return true;
+    }
+    if(gLocalByteOrder != EBO_LittleEndian) {
+        return false;   //The arrays below are in this machine's byte order.
+    }
+    const void* pData = nullptr;
+    OFCondition cond = EC_IllegalCall;
+    switch(pElement->getVR()) {
+        case EVR_OB: case EVR_UN: { Uint8* p = nullptr; cond = pElement->getUint8Array(p); pData = p; break; }
+        case EVR_OW: case EVR_US: case EVR_AT: { Uint16* p = nullptr; cond = pElement->getUint16Array(p); pData = p; break; }
+        case EVR_SS: { Sint16* p = nullptr; cond = pElement->getSint16Array(p); pData = p; break; }
+        case EVR_UL: case EVR_OL: { Uint32* p = nullptr; cond = pElement->getUint32Array(p); pData = p; break; }
+        case EVR_SL: { Sint32* p = nullptr; cond = pElement->getSint32Array(p); pData = p; break; }
+        case EVR_FL: case EVR_OF: { Float32* p = nullptr; cond = pElement->getFloat32Array(p); pData = p; break; }
+        case EVR_FD: case EVR_OD: { Float64* p = nullptr; cond = pElement->getFloat64Array(p); pData = p; break; }
+        case EVR_SV: { Sint64* p = nullptr; cond = pElement->getSint64Array(p); pData = p; break; }
+        case EVR_UV: case EVR_OV: { Uint64* p = nullptr; cond = pElement->getUint64Array(p); pData = p; break; }
+        default: return false;
+    }
+    if(cond.bad() || !pData) {
+        return false;
+    }
+    strBytes.assign(static_cast<const char*>(pData), pElement->getLength());
+    return true;
+}
+
+static std::string fValidUtf8(const std::string& strIn);   //Defined with the indexer below.
+
+//Characters in a text value: UTF-8 characters if it is valid UTF-8, else bytes.
+static std::size_t fTextChars(const std::string& strValue) {
+    if(fValidUtf8(strValue) != strValue) {
+        return strValue.size();
+    }
+    std::size_t intChars = 0;
+    for(unsigned char c : strValue) {
+        if((c & 0xC0) != 0x80) {
+            intChars++;
+        }
+    }
+    return intChars;
+}
+
+//Does a text value fit VR evrTo?  If not, strWhy says why.
+static bool fTextFits(DcmEVR evrTo, std::string strValue, std::string& strWhy) {
+    std::size_t intMax = 0;
+    bool bMulti = false;
+    fTextVR(evrTo, &intMax, &bMulti);
+    const std::string strTo = DcmVR(evrTo).getVRName();
+    while(!strValue.empty() && (strValue.back() == ' ' || strValue.back() == '\0')) {
+        strValue.pop_back();
+    }
+    std::vector<std::string> vecValues;
+    if(bMulti) {
+        if(strValue.find_first_of("\r\n\f") != std::string::npos) {
+            strWhy = "it has a line break, which " + strTo + " can't hold";
+            return false;
+        }
+        std::stringstream ss(strValue);
+        std::string strPart;
+        while(std::getline(ss, strPart, '\\')) {
+            vecValues.push_back(strPart);
+        }
+    } else {
+        vecValues.push_back(strValue);
+    }
+    for(const std::string& strPart : vecValues) {
+        const std::size_t intChars = fTextChars(strPart);
+        if(intMax > 0 && intChars > intMax) {
+            strWhy = "it is " + std::to_string(intChars) + " characters" + std::string(bMulti && vecValues.size() > 1 ? " (one of its values)" : "")
+                   + ", more than " + strTo + " holds (" + std::to_string(intMax) + ")";
+            return false;
+        }
+    }
+    return true;
+}
+
+//A VR rule on one file.  Returns as the other rule functions do (see below fRuleTag's comment).
+int fRuleVR(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, DcmFileFormat& fileFormat) {
+    const std::string strFilename = filePath.filename().string();
+    const std::string strPrefix = strPUID + " PROC " + rule.strName + " file " + strFilename + " ";
+    const std::string strFrom = DcmVR(rule.evrFrom).getVRName();
+    DcmDataset* pDataset = fileFormat.getDataset();
+    std::vector<std::pair<DcmItem*, DcmElement*>> vecFound = fFindVR(pDataset, rule.evrFrom);
+    if(vecFound.empty()) {
+        fWriteLog(strPrefix + "has no " + strFrom + " elements.  Skipping.", "/var/log/primal/primal.log");
+        return 0;
+    }
+    fWriteLog(strPrefix + "has " + std::to_string(vecFound.size()) + " " + strFrom + " element(s).  Processing.", "/var/log/primal/primal.log");
+    if(rule.strAction == "1") {
+        return 2;
+    }
+    if(rule.strAction == "2") {
+        return 3;
+    }
+    if(rule.strAction == "3") {
+        fWriteLog(strPrefix + "Stop: no more rules for this file.", "/var/log/primal/primal.log");
+        return 4;
+    }
+    if(rule.strAction != "7") {
+        fWriteLog(strPUID + " PROC " + rule.strName + " has an action of " + rule.strAction + ", which a VR rule can't use.  Skipping.", "/var/log/primal/primal.log");
+        return 0;
+    }
+
+    //Modify.  Read every value and check it first, so a file is changed completely or not at all.
+    const std::string strTo = DcmVR(rule.evrTo).getVRName();
+    if(fileFormat.loadAllDataIntoMemory().bad()) {
+        fWriteLog(strPrefix + "can't be read completely.  Not changed.", "/var/log/primal/primal.log");
+        return -1;
+    }
+    std::vector<std::string> vecBytes;
+    for(const auto& found : vecFound) {
+        std::string strBytes, strWhy;
+        const std::string strTag = found.second->getTag().toString().c_str();
+        if(!fElementBytes(found.second, strBytes)) {
+            fWriteLog(strPrefix + "the value of " + strTag + " (" + strFrom + ") can't be read to change it.  The file is not changed; the study will not be sent.",
+                      "/var/log/primal/primal.log");
+            return -1;
+        }
+        if(rule.evrTo != EVR_UN && !fTextFits(rule.evrTo, strBytes, strWhy)) {
+            fWriteLog(strPrefix + strTag + " can't be changed from " + strFrom + " to " + strTo + ": " + strWhy
+                      + ".  The file is not changed; the study will not be sent.", "/var/log/primal/primal.log");
+            return -1;
+        }
+        vecBytes.push_back(std::move(strBytes));
+    }
+    for(std::size_t i = 0; i < vecFound.size(); i++) {
+        DcmItem* pParent = vecFound[i].first;
+        DcmElement* pOld = vecFound[i].second;
+        const bool bText = pOld->isaString();
+        DcmTag tag(pOld->getTag());
+        tag.setVR(DcmVR(rule.evrTo));
+        std::string& strBytes = vecBytes[i];
+        DcmElement* pNew = nullptr;
+        OFCondition cond;
+        if(rule.evrTo == EVR_UN) {
+            if(strBytes.size() % 2) {
+                strBytes += bText ? ' ' : '\0';   //Values have an even length; text is padded with a space.
+            }
+            pNew = new DcmOtherByteOtherWord(tag);
+            cond = pNew->putUint8Array(reinterpret_cast<const Uint8*>(strBytes.data()), static_cast<unsigned long>(strBytes.size()));
+        } else {
+            switch(rule.evrTo) {
+                case EVR_SH: pNew = new DcmShortString(tag); break;
+                case EVR_LO: pNew = new DcmLongString(tag); break;
+                case EVR_UC: pNew = new DcmUnlimitedCharacters(tag); break;
+                case EVR_ST: pNew = new DcmShortText(tag); break;
+                case EVR_LT: pNew = new DcmLongText(tag); break;
+                default: pNew = new DcmUnlimitedText(tag); break;
+            }
+            cond = pNew->putString(strBytes.data(), static_cast<Uint32>(strBytes.size()));
+        }
+        if(cond.good()) {
+            cond = pParent->insert(pNew, OFTrue);   //Replaces (and deletes) the old element.
+        }
+        if(cond.bad()) {
+            delete pNew;
+            fWriteLog(strPrefix + "can't change " + tag.toString().c_str() + " to " + strTo + ": " + cond.text()
+                      + ".  The file is not changed; the study will not be sent.", "/var/log/primal/primal.log");
+            return -1;
+        }
+    }
+
+    //Save: in the file's transfer syntax, unless that doesn't write VRs (implicit VR) or is big endian.
+    E_TransferSyntax xfer = pDataset->getOriginalXfer();
+    std::string strXferNote;
+    if(xfer == EXS_LittleEndianImplicit || xfer == EXS_BigEndianExplicit || xfer == EXS_Unknown) {
+        xfer = EXS_LittleEndianExplicit;
+        strXferNote = "  Saved as Explicit VR Little Endian, so the VRs are kept in the file.";
+    }
+    const fs::path tmpPath = filePath.string() + ".primaltmp";
+    OFCondition cond = fileFormat.saveFile(OFFilename(tmpPath.c_str()), xfer);
+    std::error_code ec;
+    if(cond.good()) {
+        fs::rename(tmpPath, filePath, ec);
+    }
+    if(cond.bad() || ec) {
+        fs::remove(tmpPath, ec);
+        fWriteLog(strPrefix + "can't be saved: " + (cond.bad() ? std::string(cond.text()) : ec.message()) + ".  The study will not be sent.",
+                  "/var/log/primal/primal.log");
+        return -1;
+    }
+    fWriteLog(strPrefix + "changed " + std::to_string(vecFound.size()) + " element(s) from " + strFrom + " to " + strTo + "." + strXferNote,
+              "/var/log/primal/primal.log");
+    return 1;
+}
 //Rule functions work on one file.  They return 1 if they changed the file (so it must be read again
 //before the next rule), 0 if not, -1 on an error, and for fApplyFileRules 2 for Pass, 3 for Drop and 4 for
 //Stop, 5 when SR->SC added files to the folder.
@@ -2638,9 +2944,9 @@ static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath,
                 continue;
             }
             int intReturn = 0;
-            if(rule.strType == "tag") {
+            if(rule.strType == "tag" || rule.strType == "vr") {
                 if(bReadFailed) {
-                    continue;   //Already logged; tag rules can't run on this file.
+                    continue;   //Already logged; tag and VR rules can't run on this file.
                 }
                 if(!pFile) {
                     pFile = std::make_unique<DcmFileFormat>();
@@ -2654,7 +2960,7 @@ static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath,
                         continue;
                     }
                 }
-                intReturn = fRuleTag(strPUID, rule, filePath, pFile->getDataset());
+                intReturn = (rule.strType == "vr") ? fRuleVR(strPUID, rule, filePath, *pFile) : fRuleTag(strPUID, rule, filePath, pFile->getDataset());
             } else if(rule.strType == "date") {
                 intReturn = fRuleDate(strPUID, rule, filePath);
             } else if(rule.strType == "time") {
@@ -2740,6 +3046,7 @@ static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::p
 //get no more rules, so they are left out.
 //Returns 1 (yes, and logs which rule and file), 0 (no), or -1 on an error (logged).
 //An SR->SC that matches an SR whose pages aren't there yet is a change (it adds files).
+//A VR rule matches a file with an element of its VR, and its Modify is always a change.
 //A script rule may change anything, so it always counts as a change.  Other rule types that can
 //change files must be added here when they are implemented.
 static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, const FileMarks& marks) {
@@ -2752,8 +3059,9 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
     std::vector<const ProcRule*> vecTagRules;
     bool bAnyChange = false;
     for(const ProcRule* pRule : vecRules) {
-        if(pRule->bUsable && pRule->strType == "tag" && (pRule->strAction == "1" || pRule->strAction == "2" || pRule->strAction == "3" || pRule->strAction == "7"
-                                                                  || pRule->strAction == "8")) {
+        if(pRule->bUsable && (pRule->strType == "tag" || pRule->strType == "vr")
+           && (pRule->strAction == "1" || pRule->strAction == "2" || pRule->strAction == "3" || pRule->strAction == "7"
+               || (pRule->strAction == "8" && pRule->strType == "tag"))) {
             vecTagRules.push_back(pRule);
             bAnyChange = bAnyChange || pRule->strAction != "3";
         }
@@ -2777,11 +3085,20 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
         bool bDecided = marks.setDecided.count(strFilename) > 0;   //Only the first Pass or Drop counts.
         for(const ProcRule* pRule : vecTagRules) {
             std::string strTagValue;
-            if(!fGetDcmValue(fileFormat.getDataset(), pRule->tagKey, strTagValue)) {
+            if(pRule->strType == "vr") {
+                //A VR rule matches a file that has an element of its VR; its Modify always changes it.
+                if(fFindVR(fileFormat.getDataset(), pRule->evrFrom).empty()) {
+                    continue;
+                }
+                if(pRule->strAction == "7") {
+                    fWriteLog(strPUID + " PROC " + pRule->strName + " would change the " + pRule->strTag + " elements of " + strFilename + ".", "/var/log/primal/primal.log");
+                    return 1;
+                }
+            } else if(!fGetDcmValue(fileFormat.getDataset(), pRule->tagKey, strTagValue)) {
                 continue;
             }
             try {
-                if(!fRuleCondMatch(pRule->strOp, pRule->pRegexCond.get(), pRule->strCond, strTagValue)) {
+                if(pRule->strType == "tag" && !fRuleCondMatch(pRule->strOp, pRule->pRegexCond.get(), pRule->strCond, strTagValue)) {
                     continue;
                 }
                 if(pRule->strAction == "3") {
