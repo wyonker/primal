@@ -88,8 +88,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.07.00";
-const std::string strVersionDate = "2026-12-09";
+const std::string strVersionNum = "4.07.01";
+const std::string strVersionDate = "2026-12-10";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -1591,11 +1591,11 @@ bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey) {
 }
 
 //---------------------------------------------------------------------------------------------------
-//SR->Image (rule action 8): a structured report (e.g. a radiation dose report) made into Secondary
+//SR->SC (rule action 8): a structured report (e.g. a radiation dose report) made into Secondary
 //Capture images, so it shows with the rest of the study in a PACS viewer.  The report is laid out as
 //text (a header with the patient and study, then every content item in its tree order, indented by
 //level), drawn by Ghostscript (/usr/bin/gs) one page at a time, and each page is saved in the study
-//folder as <SR file name without .dcm>.srimg<N>.dcm: a new series in the same study, modality OT, described
+//folder as <SR file name without .dcm>.srimg<N>.dcm: a new series in the same study, modality SC, described
 //as the rule's Action Value, or as the report's title when the Action Value is empty.
 //The SR itself is left as it is.  If page 1 is already there (the rules ran before), nothing is made.
 //---------------------------------------------------------------------------------------------------
@@ -1905,7 +1905,7 @@ static std::string fTrunc(const std::string& strIn, std::size_t intMax);   //Def
 //folder), 0 if none were (not an SR, or made before), -1 on an error (logged).
 static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs::path& srPath) {
     const std::string strFilename = srPath.filename().string();
-    const std::string strLogPrefix = strPUID + " PROC " + rule.strName + " file " + strFilename + " SR->Image: ";
+    const std::string strLogPrefix = strPUID + " PROC " + rule.strName + " file " + strFilename + " SR->SC: ";
     if(fs::exists(fSRImagePath(srPath, 1))) {
         fWriteLog(strLogPrefix + "already made (" + fSRImagePath(srPath, 1).filename().string() + ").  Skipping.", "/var/log/primal/primal.log");
         return 0;
@@ -2112,7 +2112,7 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
         pOut->putAndInsertString(DCM_SOPClassUID, UID_SecondaryCaptureImageStorage);
         pOut->putAndInsertString(DCM_SOPInstanceUID, strSOP.c_str());
         pOut->putAndInsertString(DCM_SeriesInstanceUID, strSeriesUID.c_str());
-        pOut->putAndInsertString(DCM_Modality, "OT");
+        pOut->putAndInsertString(DCM_Modality, "SC");
         pOut->putAndInsertString(DCM_SeriesNumber, strSeriesNumber.c_str());
         pOut->putAndInsertString(DCM_SeriesDescription, strSeriesDesc.c_str());
         pOut->putAndInsertString(DCM_SeriesDate, strContentDate.c_str());
@@ -2163,7 +2163,7 @@ static int fSRToImage(const std::string& strPUID, const ProcRule& rule, const fs
 
 //Rule functions work on one file.  They return 1 if they changed the file (so it must be read again
 //before the next rule), 0 if not, -1 on an error, and for fApplyFileRules 2 for Pass, 3 for Drop and 4 for
-//Stop, 5 when SR->Image added files to the folder.
+//Stop, 5 when SR->SC added files to the folder.
 
 int fRuleTag(const std::string& strPUID, const ProcRule& rule, const fs::path& filePath, DcmDataset* pDataset) {
     std::string strLogMessage, strTagValue;
@@ -2615,7 +2615,7 @@ static bool fDropMarkedFiles(const std::string& strPUID, const fs::path& dirPath
 //remaining files and rules still run, so every problem is in the log.
 //marks carries each file's Stop and Drop from one run of rules to the next (after a script rule, or on a
 //destination's copy); see FileMarks.
-//bFilesAdded is set when a rule added files to the folder (SR->Image).
+//bFilesAdded is set when a rule added files to the folder (SR->SC).
 static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, FileMarks& marks,
                             bool& bFilesAdded) {
     std::string strLogMessage;
@@ -2683,7 +2683,7 @@ static bool fApplyFileRules(const std::string& strPUID, const fs::path& dirPath,
                 marks.setStopped.insert(strFilename);
                 break;              //Stop: the rest of the rules are not run on this file.
             } else if(intReturn == 5) {
-                bFilesAdded = true;  //SR->Image made pages beside it; the file itself is unchanged.
+                bFilesAdded = true;  //SR->SC made pages beside it; the file itself is unchanged.
             } else if(intReturn == 1) {
                 pFile.reset();      //The file changed: read it again for the next rule.
             } else if(intReturn < 0) {
@@ -2699,7 +2699,7 @@ static void fRecordNewFiles(MYSQL* mconnect, const std::string& strPUID, const f
 //Run rules, in the order given, on one folder (the study, or a destination's copy of it): each run of
 //per-file rules goes through every .dcm file (fApplyFileRules), and each script rule runs once for the
 //folder at its place in the order (fRuleScript), so later rules see what the script did.  intDest is 0
-//for the shared study, else the destination.  If a script or SR->Image ran on the shared study, any DICOM
+//for the shared study, else the destination.  If a script or SR->SC ran on the shared study, any DICOM
 //files they added are recorded in the database.  Returns false if any rule failed (all rules still run).  marks:
 //the files' Stop and Drop (fApplyFileRules); a script rule still runs, as it works on the folder.
 static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, int intDest,
@@ -2739,7 +2739,7 @@ static bool fApplyRules(MYSQL* mconnect, const std::string& strPUID, const fs::p
 //file must come from a rule that matches the file's current state.  Files the shared study's rules stopped
 //get no more rules, so they are left out.
 //Returns 1 (yes, and logs which rule and file), 0 (no), or -1 on an error (logged).
-//An SR->Image that matches an SR whose pages aren't there yet is a change (it adds files).
+//An SR->SC that matches an SR whose pages aren't there yet is a change (it adds files).
 //A script rule may change anything, so it always counts as a change.  Other rule types that can
 //change files must be added here when they are implemented.
 static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath, const std::vector<const ProcRule*>& vecRules, const FileMarks& marks) {
@@ -2795,7 +2795,7 @@ static int fRulesWouldModify(const std::string& strPUID, const fs::path& dirPath
                     continue;
                 }
                 if(pRule->strAction == "8") {
-                    //SR->Image adds pages unless the shared study already has them.
+                    //SR->SC adds pages unless the shared study already has them.
                     if(fIsSRDataset(fileFormat.getDataset()) && !fs::exists(fSRImagePath(filePath, 1))) {
                         fWriteLog(strPUID + " PROC " + pRule->strName + " would make images of the structured report " + strFilename + ".", "/var/log/primal/primal.log");
                         return 1;

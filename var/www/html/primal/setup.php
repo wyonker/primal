@@ -32,7 +32,7 @@ $strNoteStart = '<tr><td colspan="2" style="white-space:normal; text-align:left"
 $strNoteEnd = '</small></div></td></tr>';
 
 //Under Action Value on the rule forms: what the Action Value means for the chosen Action Type (fActionHint
-//fills it in and hides it when there is nothing to say).  SR->Image uses it as the series description.
+//fills it in and hides it when there is nothing to say).  SR->SC uses it as the series description.
 $strActionHint = '<tr id="actionHintRow" style="display:none"><td colspan="2" style="white-space:normal; text-align:left">'
 	. '<div style="width:0; min-width:100%"><small id="actionHint"></small></div></td></tr>'
 	. '<script>fActionHint();</script>';
@@ -216,7 +216,7 @@ function fActionHint() {
 	var hint = '', placeholder = '';
 	if (sel.value == '8') {
 		placeholder = 'Series description (optional)';
-		hint = 'SR-&gt;Image: the Action Value is the series description of the report images.  Leave it empty to use the report\'s own title (for a dose report, X-Ray Radiation Dose Report).';
+		hint = 'SR-&gt;SC: the Action Value is the series description of the report images.  Leave it empty to use the report\'s own title (for a dose report, X-Ray Radiation Dose Report).';
 	} else if (sel.value == '7') {
 		placeholder = 'New value';
 	}
@@ -973,7 +973,7 @@ if($_GET['action'] == 'Rec') {
 		if($row["proc_action"] == 8) {
 			echo ' selected';
 		}
-		echo '>SR-&gt;Image</option>';
+		echo '>SR-&gt;SC</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Action Value:</td>';
 		echo '<td><input type="text" name="proc_action_value" id="proc_action_value" value="' . htmlspecialchars($row["proc_action_value"], ENT_QUOTES) . '" /></td></tr>';
@@ -1039,7 +1039,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="5">Send</option>';
 		echo '<option value="6">Jump</option>';
 		echo '<option value="7">Modify</option>';
-		echo '<option value="8">SR-&gt;Image</option>';
+		echo '<option value="8">SR-&gt;SC</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Action Value:</td>';
 		echo '<td><input type="text" name="proc_action_value" id="proc_action_value" /></td></tr>';

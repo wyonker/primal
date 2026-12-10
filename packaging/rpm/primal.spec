@@ -1,4 +1,4 @@
-# Version 1.00.06
+# Version 1.00.07
 # 2026-12-09
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
@@ -38,7 +38,7 @@ Requires:       mariadb
 Requires:       curl
 # primal_db (database backup, upgrade and restore) gzips its dumps.
 Requires:       gzip
-# The SR->Image rule action draws the report pages with Ghostscript.
+# The SR->SC rule action draws the report pages with Ghostscript.
 Requires:       ghostscript
 Requires(pre):  shadow-utils
 Recommends:     mariadb-server

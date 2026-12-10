@@ -470,6 +470,6 @@ function Rule_Notes_HTML() {
 		. '<li><b>Drop</b>: the file is not sent: once all the rules have run it gets a .dropped extension and stays in the study folder.</li>'
 		. '<li>The <b>first</b> Pass or Drop that matches a file decides; a later Pass or Drop is ignored (a destination\'s own rules can\'t undo one for all destinations).  The other rules after it, such as Modify, still run.</li>'
 		. '<li><b>Stop</b>: no more rules run on the file (including the destination rules).  Whatever Pass or Drop decided so far stands.</li></ul>'
-		. '<p><b>SR-&gt;Image</b>: when the file is a structured report (e.g. a dose report), its content is made into Secondary Capture images added to the study as a new series, so a PACS viewer shows it with the images.  The SR itself is still sent.  The Action Value, if given, is the new series\' description; left empty, the report\'s own title is used.  Usual rule: tag (0008,0060), equals, SR.</p>';
+		. '<p><b>SR-&gt;SC</b>: when the file is a structured report (e.g. a dose report), its content is made into Secondary Capture images added to the study as a new series, so a PACS viewer shows it with the images.  The SR itself is still sent.  The Action Value, if given, is the new series\' description; left empty, the report\'s own title is used.  Usual rule: tag (0008,0060), equals, SR.</p>';
 }
 ?>
