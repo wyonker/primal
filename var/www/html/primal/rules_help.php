@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.03
-	//2026-12-10
+	//Version 1.01.04
+	//2026-12-11
 	//How processing rules work: the fields, the order they run in, each action and how the actions work
 	//together.  Linked from the rule notes pop-up on setup.php and setup_test.php.  Keep it in step with
 	//prim_server (fLoadRules, fApplyRules, fApplyFileRules, fRuleTag, fProcessStudy).
@@ -54,6 +54,7 @@ with the <b>test</b> link next to Rule Condition on the rule's page.</p>
 <li><a href="#actions">The actions</a></li>
 <li><a href="#together">How the actions work together</a></li>
 <li><a href="#vr">VR rules</a></li>
+<li><a href="#hl7">HL7 rules</a></li>
 <li><a href="#operators">Operators and conditions</a></li>
 <li><a href="#examples">Examples</a></li>
 <li><a href="#log">Where to see what happened</a></li>
@@ -64,10 +65,10 @@ with the <b>test</b> link next to Rule Condition on the rule's page.</p>
 <tr><th>Field</th><th>What it does</th></tr>
 <tr><td>Rule Name</td><td>Shown in primal.log on every line about the rule.</td></tr>
 <tr><td>Rule Type</td><td><b>tag</b>: tests and changes a DICOM tag in each file.  <b>Script</b>: runs a program on the study's folder.  <b>VR</b>: looks for elements of a VR
-	in each file and can change them to another VR (<a href="#vr">below</a>).
-	date, time, date/time and HL7 are not implemented yet: such rules do nothing.</td></tr>
+	in each file and can change them to another VR (<a href="#vr">below</a>).  <b>HL7</b>: tests a field of an HL7 receiver's messages (<a href="#hl7">below</a>).
+	date, time and date/time are not implemented yet: such rules do nothing.</td></tr>
 <tr><td>Tag ID</td><td>For a tag rule, the tag, such as <code>0008,103E</code> (Series Description).  For a script rule, the
-	script's file name in <code>/opt/primal/scripts</code>.  For a VR rule (shown as VR), the VR, such as <code>UT</code>.</td></tr>
+	script's file name in <code>/opt/primal/scripts</code>.  For a VR rule (shown as VR), the VR, such as <code>UT</code>.  For an HL7 rule, the field, such as <code>ORC-1</code> or <code>PID-3.1</code>.</td></tr>
 <tr><td>Operator Type</td><td>How the Rule Condition is compared with the tag's value (<a href="#operators">below</a>).</td></tr>
 <tr><td>Rule Condition</td><td>What the tag's value is compared with.  If it matches, the rule's action happens; if not, the rule does nothing to that file.</td></tr>
 <tr><td>Action</td><td>What happens when the condition matches (<a href="#actions">below</a>).</td></tr>
@@ -161,6 +162,29 @@ Data and sequences (SQ) themselves are never looked at.  The Operator and Condit
 <li><b>Pass</b>, <b>Drop</b> and <b>Stop</b> work as for a tag rule, on the files that have an element of the VR.</li>
 <li>Example: VR <code>UT</code>, action Modify, Action Value <code>UN</code>.  Give it a destination's number to change
 	only what is sent to that destination.</li>
+</ul>
+
+<h3 id="hl7">HL7 rules</h3>
+<p>An HL7 rule is for an HL7 receiver (Receiver Type HL7).  An HL7 engine, such as Mirth Connect, on the same server
+writes each whole message, as it was received, to the table <code>mirth_primal.hl7_msg</code> on that server's own
+database server.  prim_server takes each new message, gives it a PRIMAL ID, runs the receiver's HL7 rules on it and
+shows it on the <a href="hl7.php">HL7 Messages</a> page.  HL7 rules on DICOM or directory receivers do nothing, and
+DICOM rules (tag, VR, script) on an HL7 receiver do nothing.</p>
+<ul>
+<li>The <b>HL7 Field</b> is a field reference: the segment, a dash and the field number, then optionally a dot and the
+	component, and another dot and the subcomponent.  For example <code>MSH-9</code> (message type),
+	<code>ORC-1</code> (order control, such as NW or CA), <code>PID-3.1</code> (patient ID), <code>OBR-4.2</code>
+	(procedure description).  A segment name alone, such as <code>OBX</code>, is the whole segment;
+	<code>MSG</code> is the whole message, one segment per line.</li>
+<li>The rule matches if any value at that field meets the condition: each repetition of the field, and each copy of
+	a segment that repeats (OBX, NTE...).  Components are compared with escape sequences such as <code>\F\</code>
+	decoded.  The operators are the same as for tag rules.</li>
+<li><b>Stop</b> ends the rules for the message.  The other actions only note the match in primal.log for now; prefetch
+	actions will use them.</li>
+<li>Messages are kept 90 days, then deleted (the <code>hl7_keep_days</code> row of the config table; 0 keeps them).</li>
+<li>The engine's insert needs only the message: <code>INSERT INTO hl7_msg (message) VALUES (...)</code>.  If the server
+	has more than one HL7 receiver, set <code>rec_id</code> to the receiver's number; with none, the server's
+	lowest-numbered HL7 receiver takes it.</li>
 </ul>
 
 <h3 id="operators">Operators and conditions</h3>

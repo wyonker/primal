@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.27
-	//2026-12-10
+	//Version 1.00.28
+	//2026-12-11
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -30,6 +30,17 @@ $strOption .= '</select>';
 //the width the fields give the table (width 0 keeps the note from widening it).
 $strNoteStart = '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>';
 $strNoteEnd = '</small></div></td></tr>';
+
+//The Receiver Type choices, with the receiver's own type chosen (before, the edit form always showed
+//Dicom, so saving a directory receiver without looking made it a DICOM one).  3, HL7: messages an HL7
+//engine writes to mirth_primal.hl7_msg on the receiver's server (prim_server fHL7Intake).
+function fRecTypeOptions($strSelected) {
+	$strOut = '';
+	foreach(array('1' => 'Dicom', '2' => 'Directory', '3' => 'HL7') as $strValue => $strLabel) {
+		$strOut .= '<option value="' . $strValue . '"' . ((string)$strSelected === (string)$strValue ? ' selected' : '') . '>' . $strLabel . '</option>';
+	}
+	return $strOut;
+}
 
 //Under Action Value on the rule forms: what the Action Value means for the chosen Action Type (fActionHint
 //fills it in and hides it when there is nothing to say).  SR->SC uses it as the series description.
@@ -198,8 +209,8 @@ function jsFunction(value) {
 		value2 = value2 + '\"';
 		y=y.replace(value2, value2 + " selected");
 	} else if (value == "hl7") {
-	    x="HL7 Segment:";
-		y="<input type=\"text\" name=\"proc_tag\">";
+	    x="HL7 Field:";
+		y="<input type=\"text\" name=\"proc_tag\" placeholder=\"e.g. ORC-1, PID-3.1 or MSG\">";
 	} else if (value == "vr") {
 	    x="VR:";
 		y="<input type=\"text\" name=\"proc_tag\" placeholder=\"e.g. UT\">";
@@ -219,7 +230,9 @@ function fActionHint() {
 		return;
 	}
 	var hint = '', placeholder = '';
-	if (type && type.value == 'vr') {
+	if (type && type.value == 'hl7') {
+		hint = 'HL7 rule, for an HL7 receiver\'s messages: the field is a reference such as MSH-9, ORC-1, PID-3.1 or OBR-4.2, or MSG for the whole message (one segment per line).  It matches if any value there meets the condition.  Stop ends the rules for the message; the other actions only note the match in primal.log for now.';
+	} else 	if (type && type.value == 'vr') {
 		if (sel.value == '7') {
 			placeholder = 'New VR, e.g. UN';
 			hint = 'VR rule: Modify changes every element of the VR above, anywhere in the file (in sequences and private elements too; never Pixel Data or sequences), to the VR given here, keeping its value.  Any VR can become UN, and SH, LO, UC, ST, LT and UT can change to one another.  If a value doesn\'t fit the new VR, the study is marked in error and not sent.  The Operator and Condition aren\'t used.';
@@ -697,10 +710,9 @@ if($_GET['action'] == 'Rec') {
 		echo '<td>' . fServerSelect($conn, $row["conf_server"] ?? '') . '</td></tr>';
 		echo '<tr><td>' . '<label for="rec_type">Receiver Type:</label></td><td>';
 		echo '<select name="rec_type" id="rec_type">';
-		echo '<option value="1" selected>Dicom</option>';
-		echo '<option value="2">Directory</option>';
+		echo fRecTypeOptions($row["rec_type"] ?? "1");
 		echo '</select></td></tr>';
-		echo '<tr><td>' . 'Port number to listen on (not used for directory type)' . '</td>';
+		echo '<tr><td>' . 'Port number to listen on (DICOM type only)' . '</td>';
 		if($_GET['rec'] == "-1") {
 			echo '<td><input type="text" name="rec_port" value ="0" /></td></tr>';
 		} else {
@@ -796,10 +808,9 @@ if($_GET['action'] == 'Rec') {
 		echo '<td>' . fServerSelect($conn, '') . '</td></tr>';
 		echo '<tr><td>' . '<label for="rec_type">Receiver Type:</label></td><td>';
 		echo '<select name="rec_type" id="rec_type">';
-		echo '<option value="1" selected>Dicom</option>';
-		echo '<option value="2">Directory</option>';
+		echo fRecTypeOptions("1");
 		echo '</select></td></tr>';
-		echo '<tr><td>' . 'Port number to listen on (not used for directory type)' . '</td>';
+		echo '<tr><td>' . 'Port number to listen on (DICOM type only)' . '</td>';
 		echo '<td><input type="text" name="rec_port" value="2000"></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for receiver data' . '</td>';
 		echo '<td><input type="text" name="rec_dir" value="' . PRIMAL_DATA . '/inbound/"></td></tr>';
@@ -941,8 +952,8 @@ if($_GET['action'] == 'Rec') {
 			echo $strOption2;
 			echo '</span></td></tr>';
 		} elseif ($row["proc_type"] == "hl7") {
-			echo '<tr><td>' . '<span id="heading">HL7:</span></td>';
-			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" value="' . htmlspecialchars($row["proc_tag"], ENT_QUOTES) . '"></span></td></tr>';
+			echo '<tr><td>' . '<span id="heading">HL7 Field:</span></td>';
+			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" placeholder="e.g. ORC-1, PID-3.1 or MSG" value="' . htmlspecialchars($row["proc_tag"], ENT_QUOTES) . '"></span></td></tr>';
 		} elseif ($row["proc_type"] == "vr") {
 			echo '<tr><td>' . '<span id="heading">VR:</span></td>';
 			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" placeholder="e.g. UT" value="' . htmlspecialchars($row["proc_tag"], ENT_QUOTES) . '"></span></td></tr>';
@@ -1302,10 +1313,9 @@ if($_GET['action'] == 'Rec') {
 		echo '<td>' . fServerSelect($conn, $row["conf_server"] ?? '') . '</td></tr>';
 		echo '<tr><td>' . '<label for="rec_type">Receiver Type:</label></td><td>';
 		echo '<select name="rec_type" id="rec_type">';
-		echo '<option value="1" selected>Dicom</option>';
-		echo '<option value="2">Directory</option>';
+		echo fRecTypeOptions($row["rec_type"] ?? "1");
 		echo '</select></td></tr>';
-		echo '<tr><td>' . 'Port number to listen on (not used for directory type)' . '</td>';
+		echo '<tr><td>' . 'Port number to listen on (DICOM type only)' . '</td>';
 		echo '<td><input type="text" name="rec_port" value ="' . $row["rec_port"] . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for receiver data' . '</td>';
 		echo '<td><input type="text" name="rec_dir" value ="' . $row["rec_dir"] . '" /></td></tr>';
@@ -1395,6 +1405,13 @@ function fSaveRule($conn, $intRuleId, $arrPost) {
 	$intOrder = (int)($arrPost['proc_order'] ?? 1);
 	$intDest = (int)($arrPost['proc_dest'] ?? 0);
 	$intActive = (int)($arrPost['proc_active'] ?? 1);
+	if($strType == 'hl7') {
+		//HL7 rules (prim_server fApplyHl7Rules): the Tag is a field reference, SEG-F[.C[.S]], SEG or MSG.
+		$strTag = strtoupper(trim($strTag));
+		if(!preg_match('/^(MSG|[A-Z][A-Z0-9]{2}(-[1-9][0-9]{0,2}(\.[1-9][0-9]{0,2}){0,2})?)$/', $strTag)) {
+			return 'The HL7 field "' . $strTag . '" isn\'t a field reference.  Give one such as MSH-9, ORC-1, PID-3.1 or OBR-4.2, a segment name such as PID, or MSG for the whole message.';
+		}
+	}
 	if($strType == 'vr') {
 		//VR rules (prim_server fRuleVR): the Tag is a VR; Modify changes it to the Action Value's VR, only to UN
 		//or between the free-text VRs, so a value is never cut short.

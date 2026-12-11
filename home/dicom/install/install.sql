@@ -1,5 +1,5 @@
--- Version 1.05.00
--- 2026-12-09
+-- Version 1.06.00
+-- 2026-12-11
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
 --
@@ -125,6 +125,27 @@ create table image   (SOPIUID varchar(68) not null,
 	fiv varchar(128) default "0",
     TransferSyntaxUID varchar(64),
     primary key (SOPIUID, puid, servername));
+-- HL7 receivers (rec_type 3): PRIMAL's record of each message (from mirth_primal.hl7_msg), shown on the HL7
+-- Messages page.
+create table hl7msg (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
+	puid varchar(32) not null,
+	servername varchar(64) not null,
+	rec_id bigint(20) UNSIGNED not null,
+	inbox_id bigint(10) UNSIGNED,
+	tarrive datetime,
+	tprocessed datetime not null,
+	msg_type varchar(40),
+	control_id varchar(64),
+	order_control varchar(8),
+	pid varchar(64),
+	pname varchar(194),
+	procedure_text varchar(256),
+	perror tinyint(1) not null default 0,
+	error varchar(256),
+	message mediumtext not null,
+	primary key (puid, servername),
+	INDEX tprocessed (tprocessed),
+	INDEX pid (pid));
 create table monitor (SCP varchar(4) not null primary key,
 	status tinyint(4) not null,
 	begin_state datetime not null,
@@ -303,7 +324,8 @@ create index image_puid_indx on image(puid);
 create index series_modality on series(Modality);
 insert into config (conf_name, conf_value) values ('use_db', '0');
 insert into config (conf_name, conf_value) values ('study_group_minutes', '10');
-insert into config (conf_name, conf_value) values ('DBVER', '6');
+insert into config (conf_name, conf_value) values ('hl7_keep_days', '90');
+insert into config (conf_name, conf_value) values ('DBVER', '7');
 INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
 INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = '1', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;
@@ -320,6 +342,20 @@ create table rec (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
     send_date datetime not null default "1970-01-01 00:00:00",
     send_status int not null default 0,
     INDEX accn (accn));
+-- HL7 receivers' inbox: an HL7 engine inserts each whole message (and rec_id to pick one of several HL7
+-- receivers on a server).  status: 0 new, 1 being processed, 2 done, 3 failed (error says why).
+create table hl7_msg (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
+	rec_id bigint(20) UNSIGNED,
+	tarrive datetime not null default CURRENT_TIMESTAMP,
+	message mediumtext not null,
+	status tinyint(1) not null default 0,
+	servername varchar(64),
+	tclaimed datetime,
+	tdone datetime,
+	puid varchar(32),
+	error varchar(256),
+	primary key (id),
+	INDEX status (status, rec_id));
 -- No logins are created here.  install.bash (or, with the RPMs, the administrator) grants PRIMAL's
 -- login primal.* and mirth_primal.*, and Mirth Connect's 'mirth' login mirth_primal.* when it exists.
 

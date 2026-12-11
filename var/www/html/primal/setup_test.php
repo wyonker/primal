@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.03
-	//2026-12-10
+	//Version 1.01.04
+	//2026-12-11
     //Rule test (setup.php's "test" link: setup_test.php?action=Rule&rec=<receiver>&rule=<rule>).  Shows the
     //rule's type, tag, operator, condition and action value, which can be changed here to try them out.
     //Nothing here is saved: the rule is changed only on setup.php.  The test is run by prim_server -testrule,
@@ -236,8 +236,12 @@ foreach($arrTypes as $strKey => $strLabel) {
     echo '<option value="' . fH($strKey) . '"' . ($strKey == $strType ? ' selected' : '') . '>' . fH($strLabel) . '</option>';
 }
 echo '</select></td></tr>';
-echo '<tr><td>' . ($strType == 'script' ? 'Script:' : ($strType == 'hl7' ? 'HL7 Segment:' : ($strType == 'vr' ? 'VR:' : 'Tag ID:'))) . '</td>';
+echo '<tr><td>' . ($strType == 'script' ? 'Script:' : ($strType == 'hl7' ? 'HL7 Field:' : ($strType == 'vr' ? 'VR:' : 'Tag ID:'))) . '</td>';
 echo '<td><input type="text" name="proc_tag" value="' . fH($strTag) . '" /></td></tr>';
+if($strType == 'hl7') {
+    //HL7 rules (prim_server fApplyHl7Rules) run on HL7 receivers' messages; the value to test is what the message has at the field.
+    echo $strNoteStart . 'For an HL7 rule, put what the message has at this field (e.g. NW for ORC-1) in the value below.  In a message, the rule matches if any value there (each repetition, each repeated segment) meets the condition.' . $strNoteEnd;
+}
 if($strType == 'vr') {
     //VR rules (prim_server fRuleVR) have no condition: they match any file with an element of that VR.
     echo $strNoteStart . 'A VR rule has no condition to test: it matches any file that has an element of this VR, anywhere in it.  The Operator and Condition below are not used.' . $strNoteEnd;

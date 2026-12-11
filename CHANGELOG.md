@@ -43,6 +43,41 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.01.00 (2026-12-11)
+
+- New receiver type HL7 (prim_server 4.09.00, setup.php 1.00.28).  An HL7 engine (Mirth Connect or
+  any other) on the receiver's server inserts each whole message, as received, into the new table
+  `mirth_primal.hl7_msg`; PRIMAL does all the parsing.  prim_server reads that table on its own
+  machine's database server, even when the primal database is a central one, so each HL7 receiver
+  belongs to the server where its engine runs, and a server can have more than one (the message's
+  `rec_id` picks one; empty goes to the server's lowest-numbered HL7 receiver).  Each message gets a
+  PRIMAL ID, the receiver's HL7 rules run on it, and it is recorded for the new HL7 Messages page
+  (hl7.php 1.00.00, linked in the header once an HL7 receiver exists).  The key image workflow's
+  `mirth_primal.rec` table is unchanged.
+- HL7 rules work: the rule's HL7 Field is a reference such as `MSH-9`, `ORC-1`, `PID-3.1` or
+  `OBR-4.2`, a segment name, or `MSG` for the whole message.  It matches if any value there (each
+  repetition and repeated segment) meets the condition, with the tag rule operators.  Stop ends the
+  rules for a message; the other actions only log the match for now (prefetch will use them).  The
+  rule page checks the field reference when a rule is saved (setup_test.php 1.01.04 and
+  rules_help.php 1.01.04 explain it).
+- The receiver edit page now keeps the receiver's type selected; before, it always showed Dicom, so
+  saving a directory receiver without looking made it a DICOM one.
+- Messages are kept 90 days (`hl7_keep_days` in the config table; 0 keeps them).
+
+### Database
+
+DBVER 7 (`db/007.sql`, install.sql 1.06.00): adds `mirth_primal.hl7_msg` (the inbox), `hl7msg`
+(PRIMAL's record of each message) and the config row `hl7_keep_days`.  On a server with HL7
+receivers, prim_server also creates `mirth_primal.hl7_msg` on its own machine's database server
+if it is missing, since that may not be the primal database's server.
+
+### Upgrade notes
+
+- primal.db has optional HL7DBHOST, HL7DBPORT, HL7DBUSER and HL7DBPASS for the local inbox; the
+  defaults (localhost, 3306, DBUSER and DBPASS) are usually right.  The login needs CREATE, SELECT,
+  UPDATE and DELETE on mirth_primal (install.bash grants it all of mirth_primal), and the HL7 engine's
+  login needs INSERT on mirth_primal.hl7_msg.
+
 ## 5.00.04 (2026-12-10)
 
 - New rule type VR (prim_server 4.08.00, setup.php 1.00.27, setup_test.php 1.01.03, rules_help.php

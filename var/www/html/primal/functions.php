@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.22
-	//2026-12-09
+	//Version 1.00.23
+	//2026-12-11
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 6);
+define('PRIMAL_DBVER', 7);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.
@@ -83,6 +83,11 @@ function Display_Header2() {
 	$query="SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'primalarc';";
 	$result=$conn->query($query);
 	$num_rows = $result->num_rows;
+	//HL7 Messages (hl7.php), once there is an HL7 receiver (receiver type 3).
+	$resultHl7 = $conn->query("SELECT 1 FROM conf_rec WHERE rec_type = '3' LIMIT 1;");
+	if($resultHl7 instanceof mysqli_result && $resultHl7->num_rows > 0 && $_SERVER['PHP_SELF'] != "/primal/hl7.php") {
+		echo '<br><a href="/primal/hl7.php">HL7 Messages</a>';
+	}
 	if($_SERVER['PHP_SELF'] != "/primal/index.php")	{
 		echo '<br><a href="/primal/options.php">Options</a>';
 		if($num_rows > 0 && substr($_SESSION['login_sec_bit'], 0, 1) == 1)

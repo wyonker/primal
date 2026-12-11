@@ -88,8 +88,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.08.00";
-const std::string strVersionDate = "2026-12-10";
+const std::string strVersionNum = "4.09.00";
+const std::string strVersionDate = "2026-12-11";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -130,6 +130,12 @@ struct DataBase {
     std::string DBTYPE, DBNAME, DBUSER, DBPASS, DBHOST;
     int intDBPORT;
     std::string SERVERNAME;     //This server's name in the shared database (optional; see fServerName).
+    //The local HL7 inbox (mirth_primal.hl7_msg, connectHL7DB): always on this machine's database server, even when
+    //the primal database is a central one.  HL7DBHOST (default localhost), HL7DBPORT (3306), HL7DBUSER and
+    //HL7DBPASS (default DBUSER and DBPASS).
+    std::string HL7DBHOST = "localhost", HL7DBUSER, HL7DBPASS;
+    int intHL7DBPORT = 3306;
+    bool bHL7User = false, bHL7Pass = false;
 } mainDB;
 
 struct PatientData {
@@ -463,6 +469,16 @@ int ReadDBConfFile() {
                 mainDB.intDBPORT=atoi(strValue.c_str());
             } else if (strKey.compare("SERVERNAME") == 0) {
                 mainDB.SERVERNAME=strValue;
+            } else if (strKey == "HL7DBHOST") {
+                mainDB.HL7DBHOST = strValue;
+            } else if (strKey == "HL7DBPORT") {
+                mainDB.intHL7DBPORT = atoi(strValue.c_str());
+            } else if (strKey == "HL7DBUSER") {
+                mainDB.HL7DBUSER = strValue;
+                mainDB.bHL7User = true;
+            } else if (strKey == "HL7DBPASS") {
+                mainDB.HL7DBPASS = strValue;
+                mainDB.bHL7Pass = true;
             }
         }
     }
@@ -562,6 +578,47 @@ MYSQL* connectMainDB(const std::string& strSchema, const std::string& strLogPref
                   "/var/log/primal/primal.log");
         mysql_close(conn);
         return nullptr;
+    }
+    return conn;
+}
+
+//The local HL7 inbox's database (mirth_primal on this machine's database server; see DataBase).  An HL7
+//engine on this machine writes there, so it is never the central primal database's server unless
+//HL7DBHOST says so.  Creates the inbox table if it is missing: primal_db upgrade only reaches the primal
+//database's server, which may be a central one.  Returns NULL on failure (logged).
+MYSQL* connectHL7DB(const std::string& strLogPrefix) {
+    ReadDBConfFile();
+    MYSQL* conn = mysql_init(NULL);
+    if(!conn) {
+        fWriteLog(strLogPrefix + "  MySQL Initilization failed.", "/var/log/primal/primal.log");
+        return nullptr;
+    }
+    mysql_options(conn, MYSQL_OPT_RECONNECT, "1");
+    mysql_options(conn, MYSQL_SET_CHARSET_NAME, "utf8mb4");
+    const std::string& strUser = mainDB.bHL7User ? mainDB.HL7DBUSER : mainDB.DBUSER;
+    const std::string& strPass = mainDB.bHL7Pass ? mainDB.HL7DBPASS : mainDB.DBPASS;
+    if(!mysql_real_connect(conn, mainDB.HL7DBHOST.c_str(), strUser.c_str(), strPass.c_str(), NULL, mainDB.intHL7DBPORT, NULL, 0)) {
+        fWriteLog(strLogPrefix + "  Connecting to the local HL7 inbox (mirth_primal on " + mainDB.HL7DBHOST + ") failed: " + std::string(mysql_error(conn)),
+                  "/var/log/primal/primal.log");
+        mysql_close(conn);
+        return nullptr;
+    }
+    //primal_db upgrade only reaches the primal database's server, which may be a central one, so the inbox
+    //is created here if it is missing (as in database step 7, db/007.sql, and install.sql).
+    static const char* pszSetup[] = {
+        "CREATE DATABASE IF NOT EXISTS mirth_primal CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;",
+        "CREATE TABLE IF NOT EXISTS mirth_primal.hl7_msg (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT, rec_id bigint(20) UNSIGNED, "
+        "tarrive datetime not null default CURRENT_TIMESTAMP, message mediumtext not null, status tinyint(1) not null default 0, servername varchar(64), "
+        "tclaimed datetime, tdone datetime, puid varchar(32), error varchar(256), primary key (id), INDEX status (status, rec_id)) "
+        "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;",
+        "USE mirth_primal;" };
+    for(const char* pszSql : pszSetup) {
+        if(mysql_query(conn, pszSql) != 0) {
+            fWriteLog(strLogPrefix + "  The local HL7 inbox (mirth_primal.hl7_msg on " + mainDB.HL7DBHOST + ") can't be set up: " + std::string(mysql_error(conn)),
+                      "/var/log/primal/primal.log");
+            mysql_close(conn);
+            return nullptr;
+        }
     }
     return conn;
 }
@@ -823,6 +880,7 @@ int fRenameServer(const std::string& strOld, const std::string& strNew) {
         { "process",  "UPDATE process SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "send",     "UPDATE send SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "reprocess", "UPDATE reprocess SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
+        { "hl7msg",   "UPDATE hl7msg SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "image",    "UPDATE image SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "study",    "UPDATE study SET ServerName=" + strNewSql + " WHERE ServerName=" + strOldSql + ";" } };
     mysql_query(mconnect, "START TRANSACTION;");
@@ -987,6 +1045,9 @@ int fStartReceivers() {
                     fs::create_directories(strDir, ecDir);
                     strLogMessage = "SRECV  Receiver " + strRecID + " is a directory receiver watching " + strDir + ".";
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                } else if(strType == "3") {
+                    //HL7 receiver: an HL7 engine writes messages to the local mirth_primal.hl7_msg; fHL7Intake reads them.
+                    fWriteLog("SRECV  Receiver " + strRecID + " is an HL7 receiver reading mirth_primal.hl7_msg on this machine.", "/var/log/primal/primal.log");
                 }
             }
         }
@@ -1034,6 +1095,7 @@ static std::string fSqlEscape(MYSQL* mconnect, const std::string& strIn);
 void fIndexReceivers(MYSQL* mconnect);
 void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath);
 static void fReprocessRequests(MYSQL* mconnect);
+static void fHL7Intake(MYSQL* mconnect);
 
 void fEndReceive() {
     std::string strLogMessage, strQuery, strID, strPUID, strFullPath, strServerName, strRecID, strDateTime, strThisFilename, strTemp3, strRawDCMdump, strSerIUID, strSerDesc, strModality, strSopIUID, strStudyDateTime;
@@ -1063,6 +1125,7 @@ void fEndReceive() {
         fServerHeartbeat(mconnect);
         fIndexReceivers(mconnect);
         fReprocessRequests(mconnect);
+        fHL7Intake(mconnect);
 
         strQuery = "SELECT id, puid, fullpath, servername, rec_id, tstartrec FROM receive WHERE complete = 0 AND servername = '" + strThisServerName + "';";
         mysql_query(mconnect, strQuery.c_str());
@@ -1451,6 +1514,61 @@ static std::string fRowStr(MYSQL_ROW row, int intCol) {
 bool fParseTagKey(const std::string& strTag, DcmTagKey& tagKey);
 
 //One processing rule from conf_proc, prepared once per study before the files are looped over.
+//An HL7 rule's field reference (the rule's Tag): SEG-F[.C[.S]] in the usual notation, e.g. MSH-9, ORC-1,
+//PID-3.1, OBR-4.2 or PID-5.1.1; SEG alone for the whole segment; MSG for the whole message.
+struct Hl7Ref {
+    bool bWholeMsg = false;
+    std::string strSeg;     //Three letters or digits, e.g. OBR.
+    int intField = 0;       //0: the whole segment.
+    int intComp = 0;        //0: the whole field repetition, as written.
+    int intSub = 0;         //0: the whole component.
+};
+
+//Parse a field reference (any case, spaces around ignored).  False if it isn't one.
+static bool fParseHl7Ref(std::string strRef, Hl7Ref& ref) {
+    ref = Hl7Ref();
+    trim(strRef);
+    std::transform(strRef.begin(), strRef.end(), strRef.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if(strRef == "MSG") {
+        ref.bWholeMsg = true;
+        return true;
+    }
+    if(strRef.size() < 3 || !std::isupper(static_cast<unsigned char>(strRef[0]))
+       || !std::isalnum(static_cast<unsigned char>(strRef[1])) || !std::isalnum(static_cast<unsigned char>(strRef[2]))) {
+        return false;
+    }
+    ref.strSeg = strRef.substr(0, 3);
+    if(strRef.size() == 3) {
+        return true;
+    }
+    if(strRef[3] != '-') {
+        return false;
+    }
+    int* pParts[3] = { &ref.intField, &ref.intComp, &ref.intSub };
+    std::size_t intPos = 4;
+    for(int i = 0; i < 3; i++) {
+        std::size_t intEnd = intPos;
+        while(intEnd < strRef.size() && std::isdigit(static_cast<unsigned char>(strRef[intEnd]))) {
+            intEnd++;
+        }
+        if(intEnd == intPos || intEnd - intPos > 3) {
+            return false;
+        }
+        *pParts[i] = std::stoi(strRef.substr(intPos, intEnd - intPos));
+        if(*pParts[i] < 1) {
+            return false;
+        }
+        if(intEnd == strRef.size()) {
+            return true;
+        }
+        if(strRef[intEnd] != '.' || i == 2) {
+            return false;
+        }
+        intPos = intEnd + 1;
+    }
+    return false;
+}
+
 struct ProcRule {
     int intId = 0;
     std::string strName, strType, strTag, strOperator, strCond, strAction, strActionValue;
@@ -1462,6 +1580,7 @@ struct ProcRule {
     std::unique_ptr<PrimRegex> pRegexCond;  //Tag rules with the regex operator: the compiled condition.
     DcmEVR evrFrom = EVR_UNKNOWN;           //VR rules: the VR to look for (the rule's Tag).
     DcmEVR evrTo = EVR_UNKNOWN;             //VR rules with Modify: the VR to change it to (the Action Value).
+    Hl7Ref hl7Ref;                          //HL7 rules: the field reference, parsed from strTag.
     bool bUsable = true;                    //False if the rule can't run (no tag, bad regex); logged once.
 };
 
@@ -1535,6 +1654,25 @@ std::vector<ProcRule> fLoadRules(MYSQL* mconnect, const std::string& strRecID, c
                 } catch(const PrimRegexError& e) {
                     strLogMessage = strPUID + " PROC " + rule.strName + " has an invalid condition regex '" + rule.strCond + "': " + e.what() + ".  Skipping rule.";
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                    rule.bUsable = false;
+                }
+            }
+        }
+        if(rule.strType == "hl7") {
+            //HL7 rules run on HL7 receivers' messages (fHL7Intake): the Tag is a field reference.
+            if(!fParseHl7Ref(rule.strTag, rule.hl7Ref)) {
+                fWriteLog(strPUID + " PROC " + rule.strName + " has HL7 field '" + rule.strTag + "', which isn't a field reference such as ORC-1, PID-3.1 or MSG.  Skipping rule.",
+                          "/var/log/primal/primal.log");
+                rule.bUsable = false;
+            } else if((rule.strOp = fRuleOperator(rule.strOperator)).empty()) {
+                fWriteLog(strPUID + " PROC " + rule.strName + " has the operator '" + rule.strOperator + "', which an HL7 rule can't use.  Skipping rule.", "/var/log/primal/primal.log");
+                rule.bUsable = false;
+            } else if(rule.strOp == "regex") {
+                try {
+                    rule.pRegexCond = std::make_unique<PrimRegex>(rule.strCond);
+                } catch(const PrimRegexError& e) {
+                    fWriteLog(strPUID + " PROC " + rule.strName + " has an invalid condition regex '" + rule.strCond + "': " + e.what() + ".  Skipping rule.",
+                              "/var/log/primal/primal.log");
                     rule.bUsable = false;
                 }
             }
@@ -4283,6 +4421,9 @@ void fIndexReceivers(MYSQL* mconnect) {
     }
     g_intGroupMinutes = intGroup;
     for(const RecvConf& rec : fLoadThisServerReceivers(mconnect)) {
+        if(rec.strType == "3") {
+            continue;   //HL7 receivers have no folder; fHL7Intake reads their messages.
+        }
         if(rec.strRecDir.empty() || !fs::is_directory(rec.strRecDir)) {
             fLogOnce("recdir:" + rec.strId + ":" + rec.strRecDir, rec.strId + " RECV  Receiver " + rec.strId + "'s rec_dir '" + rec.strRecDir + "' does not exist.");
             continue;
@@ -4460,6 +4601,379 @@ static void fReprocessRequests(MYSQL* mconnect) {
         fWriteLog(strOld + " RECV  Reprocess request " + strID + ": copied " + std::to_string(intFiles) + " file(s) from " + oldDir.string()
                   + " to " + newDir.string() + "; " + strNew + " goes to processing.", "/var/log/primal/primal.log");
         fWriteLog(strNew + " RECV  Reprocess of " + strOld + ".", "/var/log/primal/primal.log");
+    }
+}
+
+//---------------------------------------------------------------------------------------------------
+//HL7 receivers (rec_type 3).  An HL7 engine (Mirth Connect or any other) inserts each whole message, as
+//received, into mirth_primal.hl7_msg on this machine's own database server (connectHL7DB), even when the
+//primal database is a central one.  (The key image workflow's mirth_primal.rec is separate and unchanged.)  On every pass of the end
+//receive thread, fHL7Intake:
+//  1. Claims each new message (status 0 -> 1) for one of this server's active HL7 receivers: the one in
+//     its rec_id, or, if rec_id is empty, this server's lowest-numbered HL7 receiver.  A message whose
+//     rec_id is another server's receiver is left for that server.  A claim older than 10 minutes (the
+//     server stopped part way) is released and done again.
+//  2. Gives it a PRIMAL ID (<receiver>_<date>_<time>, as for studies), parses it, and runs the
+//     receiver's HL7 rules (and the !Global! ones) on it, in rule order.  A rule's Tag is a field
+//     reference (Hl7Ref): it matches if any value there meets its condition, with the same operators as
+//     tag rules.  Stop ends the rules for the message; the other actions only log the match for now.
+//  3. Records it in primal.hl7msg (shown on the HL7 Messages page) and marks the inbox row 2 (done) or 3
+//     (failed, error says why: the message couldn't be parsed or a rule failed).
+//Done messages are deleted from both tables after config hl7_keep_days days (90; 0 keeps them).
+//---------------------------------------------------------------------------------------------------
+
+//A parsed HL7 message (ER7, the usual | form).  Segments end in CR (LF and CRLF are accepted too); the
+//separators come from MSH-1 and MSH-2.  Each segment is its fields, [0] being its name; MSH gets MSH-1 put
+//in, so MSH-n is [n] as for every other segment.
+struct Hl7Message {
+    char cField = '|', cComp = '^', cRep = '~', cEsc = '\\', cSub = '&';
+    std::vector<std::vector<std::string>> vecSegs;
+    std::string strText;    //The segments, one per line (LF), for MSG.
+};
+
+static std::vector<std::string> fSplitChar(const std::string& str, char c) {
+    std::vector<std::string> vecParts;
+    std::size_t intStart = 0;
+    while(true) {
+        const std::size_t intPos = str.find(c, intStart);
+        vecParts.push_back(str.substr(intStart, intPos == std::string::npos ? std::string::npos : intPos - intStart));
+        if(intPos == std::string::npos) {
+            return vecParts;
+        }
+        intStart = intPos + 1;
+    }
+}
+
+//Parse a message.  False (strError says why) if it doesn't start with an MSH segment.
+static bool fParseHl7(const std::string& strRaw, Hl7Message& msg, std::string& strError) {
+    msg = Hl7Message();
+    std::string strLine;
+    std::vector<std::string> vecLines;
+    for(char c : strRaw) {
+        if(c == '\r' || c == '\n') {
+            if(!strLine.empty()) {
+                vecLines.push_back(strLine);
+            }
+            strLine.clear();
+        } else if(c != '\x0b' && c != '\x1c') {   //MLLP framing, if the engine kept it.
+            strLine += c;
+        }
+    }
+    if(!strLine.empty()) {
+        vecLines.push_back(strLine);
+    }
+    while(!vecLines.empty() && vecLines[0].find_first_not_of(" \t") != 0) {
+        trim(vecLines[0]);
+        if(vecLines[0].empty()) {
+            vecLines.erase(vecLines.begin());
+        } else {
+            break;
+        }
+    }
+    if(vecLines.empty() || vecLines[0].size() < 8 || vecLines[0].compare(0, 3, "MSH") != 0) {
+        strError = "it doesn't start with an MSH segment";
+        return false;
+    }
+    msg.cField = vecLines[0][3];
+    const std::string strEnc = vecLines[0].substr(4, vecLines[0].find(msg.cField, 4) - 4);
+    if(strEnc.size() < 3) {
+        strError = "MSH-2 (the encoding characters) is '" + strEnc + "'";
+        return false;
+    }
+    msg.cComp = strEnc[0];
+    msg.cRep = strEnc[1];
+    msg.cEsc = strEnc[2];
+    if(strEnc.size() > 3) {
+        msg.cSub = strEnc[3];
+    }
+    for(const std::string& strSeg : vecLines) {
+        std::vector<std::string> vecFields = fSplitChar(strSeg, msg.cField);
+        if(vecFields[0] == "MSH") {
+            vecFields.insert(vecFields.begin() + 1, std::string(1, msg.cField));
+        }
+        msg.vecSegs.push_back(std::move(vecFields));
+        msg.strText += strSeg + "\n";
+    }
+    return true;
+}
+
+//A component or subcomponent with its escape sequences decoded: \F\ \S\ \T\ \R\ \E\ to the separators,
+//\Xhh..\ to those bytes.  Others (\H\, \N\, \.br\...) are left as they are.
+static std::string fHl7Unescape(const std::string& str, const Hl7Message& msg) {
+    std::string strOut;
+    for(std::size_t i = 0; i < str.size(); i++) {
+        if(str[i] != msg.cEsc) {
+            strOut += str[i];
+            continue;
+        }
+        const std::size_t intEnd = str.find(msg.cEsc, i + 1);
+        if(intEnd == std::string::npos) {
+            strOut += str.substr(i);
+            break;
+        }
+        const std::string strCode = str.substr(i + 1, intEnd - i - 1);
+        if(strCode == "F") {
+            strOut += msg.cField;
+        } else if(strCode == "S") {
+            strOut += msg.cComp;
+        } else if(strCode == "T") {
+            strOut += msg.cSub;
+        } else if(strCode == "R") {
+            strOut += msg.cRep;
+        } else if(strCode == "E") {
+            strOut += msg.cEsc;
+        } else if(strCode.size() > 1 && strCode[0] == 'X' && strCode.size() % 2 == 1
+                  && std::all_of(strCode.begin() + 1, strCode.end(), [](unsigned char c) { return std::isxdigit(c); })) {
+            for(std::size_t k = 1; k < strCode.size(); k += 2) {
+                strOut += static_cast<char>(std::stoi(strCode.substr(k, 2), nullptr, 16));
+            }
+        } else {
+            strOut += str.substr(i, intEnd - i + 1);
+        }
+        i = intEnd;
+    }
+    return strOut;
+}
+
+//Every value at a field reference: one per matching segment and field repetition.  A whole segment or a
+//whole field repetition is given as written; a component or subcomponent is decoded.  Empty if the message
+//has no such segment or field.
+static std::vector<std::string> fHl7Values(const Hl7Message& msg, const Hl7Ref& ref) {
+    std::vector<std::string> vecValues;
+    if(ref.bWholeMsg) {
+        vecValues.push_back(msg.strText);
+        return vecValues;
+    }
+    for(const auto& vecFields : msg.vecSegs) {
+        if(vecFields[0] != ref.strSeg) {
+            continue;
+        }
+        if(ref.intField == 0) {
+            std::string strSeg = vecFields[0];
+            for(std::size_t i = 1; i < vecFields.size(); i++) {
+                if(!(vecFields[0] == "MSH" && i == 1)) {
+                    strSeg += msg.cField + vecFields[i];
+                }
+            }
+            vecValues.push_back(strSeg);
+            continue;
+        }
+        if(static_cast<std::size_t>(ref.intField) >= vecFields.size()) {
+            continue;
+        }
+        const std::string& strField = vecFields[ref.intField];
+        if(vecFields[0] == "MSH" && ref.intField <= 2) {
+            vecValues.push_back(strField);   //The separators themselves.
+            continue;
+        }
+        for(const std::string& strRep : fSplitChar(strField, msg.cRep)) {
+            if(ref.intComp == 0) {
+                vecValues.push_back(strRep);
+                continue;
+            }
+            const std::vector<std::string> vecComps = fSplitChar(strRep, msg.cComp);
+            std::string strComp = (static_cast<std::size_t>(ref.intComp) <= vecComps.size()) ? vecComps[ref.intComp - 1] : "";
+            if(ref.intSub > 0) {
+                const std::vector<std::string> vecSubs = fSplitChar(strComp, msg.cSub);
+                strComp = (static_cast<std::size_t>(ref.intSub) <= vecSubs.size()) ? vecSubs[ref.intSub - 1] : "";
+            }
+            vecValues.push_back(fHl7Unescape(strComp, msg));
+        }
+    }
+    return vecValues;
+}
+
+//The first value at a field reference ("" if none), for the message list.
+static std::string fHl7First(const Hl7Message& msg, const std::string& strRef) {
+    Hl7Ref ref;
+    if(!fParseHl7Ref(strRef, ref)) {
+        return "";
+    }
+    const std::vector<std::string> vecValues = fHl7Values(msg, ref);
+    return vecValues.empty() ? "" : vecValues[0];
+}
+
+//Run an HL7 receiver's rules on one message.  False if a rule failed (logged).
+static bool fApplyHl7Rules(MYSQL* mconnect, const std::string& strPUID, const std::string& strRecId, const Hl7Message& msg) {
+    static const std::map<std::string, std::string> mapActions = {
+        {"1", "Pass"}, {"2", "Drop"}, {"4", "Error"}, {"5", "Send"}, {"6", "Jump"}, {"7", "Modify"}, {"8", "SR->SC"}};
+    bool bAllOK = true;
+    for(const ProcRule& rule : fLoadRules(mconnect, strRecId, strPUID)) {
+        if(rule.strType != "hl7" || !rule.bUsable) {
+            continue;   //DICOM rules (tag, VR, script) don't apply to messages.
+        }
+        const std::string strPrefix = strPUID + " HL7  " + rule.strName + " ";
+        const std::vector<std::string> vecValues = fHl7Values(msg, rule.hl7Ref);
+        if(vecValues.empty()) {
+            fWriteLog(strPrefix + "the message has no " + rule.strTag + ".  Skipping.", "/var/log/primal/primal.log");
+            continue;
+        }
+        bool bMatch = false;
+        std::string strMatched;
+        try {
+            for(const std::string& strValue : vecValues) {
+                if(fRuleCondMatch(rule.strOp, rule.pRegexCond.get(), rule.strCond, strValue)) {
+                    bMatch = true;
+                    strMatched = strValue;
+                    break;
+                }
+            }
+        } catch(const PrimRegexError& e) {
+            fWriteLog(strPrefix + "condition regex '" + rule.strCond + "' failed while matching: " + e.what() + ".", "/var/log/primal/primal.log");
+            bAllOK = false;
+            continue;
+        }
+        const std::string strShown = rule.hl7Ref.bWholeMsg ? std::string("the message") : "'" + strMatched.substr(0, 200) + "'";
+        if(!bMatch) {
+            fWriteLog(strPrefix + rule.strTag + " does not match the condition.  Skipping.", "/var/log/primal/primal.log");
+            continue;
+        }
+        if(rule.strAction == "3") {
+            fWriteLog(strPrefix + rule.strTag + " " + strShown + " matches.  Stop: no more rules for this message.", "/var/log/primal/primal.log");
+            break;
+        }
+        auto it = mapActions.find(rule.strAction);
+        fWriteLog(strPrefix + rule.strTag + " " + strShown + " matches.  " + (it == mapActions.end() ? "Action " + rule.strAction : it->second)
+                  + " does nothing for HL7 messages yet.", "/var/log/primal/primal.log");
+    }
+    return bAllOK;
+}
+
+//See the comment above Hl7Message.
+static void fHL7Intake(MYSQL* mconnect) {
+    static MYSQL* pMirth = nullptr;
+    static std::string strLastPUID;
+    static auto tLastCleanup = std::chrono::steady_clock::time_point();
+    const std::string strServer = fServerName();
+
+    std::vector<std::string> vecRecIds;
+    for(const RecvConf& rec : fLoadThisServerReceivers(mconnect)) {
+        if(rec.strType == "3") {
+            vecRecIds.push_back(rec.strId);
+        }
+    }
+    if(vecRecIds.empty()) {
+        if(pMirth) {
+            mysql_close(pMirth);
+            pMirth = nullptr;
+        }
+        return;
+    }
+    std::sort(vecRecIds.begin(), vecRecIds.end(), [](const std::string& a, const std::string& b) { return std::stoll(a) < std::stoll(b); });
+
+    //The inbox's database.
+    if(pMirth && mysql_ping(pMirth) != 0) {
+        mysql_close(pMirth);
+        pMirth = nullptr;
+    }
+    if(!pMirth) {
+        static auto tLastTry = std::chrono::steady_clock::time_point();
+        if(std::chrono::steady_clock::now() - tLastTry < std::chrono::minutes(1)) {
+            return;   //Tried less than a minute ago.
+        }
+        tLastTry = std::chrono::steady_clock::now();
+        pMirth = connectHL7DB("RECV");
+        if(!pMirth) {
+            return;   //Logged by connectHL7DB.
+        }
+        fWriteLog("RECV  Reading HL7 messages from mirth_primal.hl7_msg for receiver(s) " + [&]() { std::string s; for(const auto& r : vecRecIds) s += (s.empty() ? "" : ", ") + r; return s; }() + ".",
+                  "/var/log/primal/primal.log");
+    }
+    const std::string strServerSql = fSqlStr(pMirth, strServer, 64);
+    std::string strRecList;
+    for(const std::string& strRec : vecRecIds) {
+        strRecList += (strRecList.empty() ? "" : ",") + strRec;
+    }
+
+    //Claims left by a stop part way.
+    mysql_query(pMirth, ("UPDATE hl7_msg SET status = 0, servername = NULL, tclaimed = NULL WHERE status = 1 AND servername = " + strServerSql
+                         + " AND tclaimed < NOW() - INTERVAL 10 MINUTE;").c_str());
+
+    std::vector<std::vector<std::string>> vecNew;
+    if(!fQueryRows(pMirth, "SELECT id, IFNULL(rec_id, ''), IFNULL(tarrive, '') FROM hl7_msg WHERE status = 0 AND (rec_id IS NULL OR rec_id IN (" + strRecList
+                   + ")) ORDER BY id LIMIT 200;", vecNew)) {
+        return;
+    }
+    for(const auto& row : vecNew) {
+        const std::string& strInboxId = row[0];
+        const std::string strRecId = row[1].empty() ? vecRecIds[0] : row[1];
+        if(mysql_query(pMirth, ("UPDATE hl7_msg SET status = 1, servername = " + strServerSql + ", tclaimed = NOW() WHERE id = " + strInboxId + " AND status = 0;").c_str()) != 0
+           || mysql_affected_rows(pMirth) != 1) {
+            continue;
+        }
+        std::vector<std::vector<std::string>> vecMsg;
+        if(!fQueryRows(pMirth, "SELECT message FROM hl7_msg WHERE id = " + strInboxId + ";", vecMsg) || vecMsg.empty()) {
+            continue;   //Released again after 10 minutes.
+        }
+        const std::string& strRaw = vecMsg[0][0];
+
+        std::string strPUID = fNewPUID(strRecId);
+        while(strPUID == strLastPUID) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            strPUID = fNewPUID(strRecId);
+        }
+        strLastPUID = strPUID;
+
+        Hl7Message msg;
+        std::string strError;
+        bool bOK = fParseHl7(strRaw, msg, strError);
+        if(!bOK) {
+            strError = "The message can't be read: " + strError + ".";
+            fWriteLog(strPUID + " HL7  Message " + strInboxId + " for receiver " + strRecId + ": " + strError, "/var/log/primal/primal.log");
+        } else {
+            fWriteLog(strPUID + " HL7  Message " + strInboxId + " for receiver " + strRecId + ": " + fHl7First(msg, "MSH-9") + ", control ID "
+                      + fHl7First(msg, "MSH-10") + ".", "/var/log/primal/primal.log");
+            if(!fApplyHl7Rules(mconnect, strPUID, strRecId, msg)) {
+                bOK = false;
+                strError = "A rule failed; see primal.log.";
+            }
+        }
+        std::string strPName = fHl7First(msg, "PID-5");
+        std::string strProc = fHl7First(msg, "OBR-4.2");
+        if(strProc.empty()) {
+            strProc = fHl7First(msg, "OBR-4.1");
+        }
+        const std::string strInsert = "INSERT INTO hl7msg SET puid = " + fSqlStr(mconnect, strPUID, 32) + ", servername = " + fSqlStr(mconnect, strServer, 64)
+            + ", rec_id = " + strRecId + ", inbox_id = " + strInboxId + ", tarrive = " + (row[2].empty() ? std::string("NULL") : fSqlStr(mconnect, row[2], 32))
+            + ", tprocessed = NOW(), msg_type = " + fSqlStr(mconnect, fTrunc(fHl7First(msg, "MSH-9"), 40), 160)
+            + ", control_id = " + fSqlStr(mconnect, fTrunc(fHl7First(msg, "MSH-10"), 64), 256)
+            + ", order_control = " + fSqlStr(mconnect, fTrunc(fHl7First(msg, "ORC-1"), 8), 32)
+            + ", pid = " + fSqlStr(mconnect, fTrunc(fHl7First(msg, "PID-3.1"), 64), 256)
+            + ", pname = " + fSqlStr(mconnect, fTrunc(strPName, 194), 776)
+            + ", procedure_text = " + fSqlStr(mconnect, fTrunc(strProc, 256), 1024)
+            + ", perror = " + std::string(bOK ? "0" : "1") + ", error = " + fSqlStr(mconnect, fTrunc(strError, 256), 1024)
+            + ", message = " + fSqlStr(mconnect, strRaw, strRaw.size() + 1) + ";";
+        if(mysql_query(mconnect, strInsert.c_str()) != 0) {
+            const std::string strSqlError = mysql_error(mconnect);
+            fWriteLog(strPUID + " HL7  Message " + strInboxId + " can't be recorded: " + strSqlError, "/var/log/primal/primal.log");
+            mysql_query(pMirth, ("UPDATE hl7_msg SET status = 3, tdone = NOW(), puid = " + fSqlStr(pMirth, strPUID, 32) + ", error = "
+                                 + fSqlStr(pMirth, fTrunc("Not recorded: " + strSqlError, 256), 1024) + " WHERE id = " + strInboxId + ";").c_str());
+            continue;
+        }
+        mysql_query(pMirth, ("UPDATE hl7_msg SET status = " + std::string(bOK ? "2" : "3") + ", tdone = NOW(), puid = " + fSqlStr(pMirth, strPUID, 32)
+                             + ", error = " + (bOK ? std::string("NULL") : fSqlStr(pMirth, fTrunc(strError, 256), 1024)) + " WHERE id = " + strInboxId + ";").c_str());
+    }
+
+    //Once an hour: delete this server's messages older than hl7_keep_days.
+    const auto tNow = std::chrono::steady_clock::now();
+    if(tNow - tLastCleanup >= std::chrono::hours(1)) {
+        tLastCleanup = tNow;
+        int intDays = 90;
+        std::vector<std::vector<std::string>> vecKeep;
+        if(fQueryRows(mconnect, "SELECT conf_value FROM config WHERE conf_name = 'hl7_keep_days' LIMIT 1;", vecKeep) && !vecKeep.empty()
+           && !vecKeep[0][0].empty() && vecKeep[0][0].size() <= 5 && std::all_of(vecKeep[0][0].begin(), vecKeep[0][0].end(), ::isdigit)) {
+            intDays = std::stoi(vecKeep[0][0]);
+        }
+        if(intDays > 0) {
+            const std::string strDays = std::to_string(intDays);
+            mysql_query(pMirth, ("DELETE FROM hl7_msg WHERE status IN (2, 3) AND servername = " + strServerSql + " AND tdone < NOW() - INTERVAL " + strDays + " DAY;").c_str());
+            const my_ulonglong intInbox = mysql_affected_rows(pMirth);
+            mysql_query(mconnect, ("DELETE FROM hl7msg WHERE servername = " + fSqlStr(mconnect, strServer, 64) + " AND tprocessed < NOW() - INTERVAL " + strDays + " DAY;").c_str());
+            const my_ulonglong intKept = mysql_affected_rows(mconnect);
+            if((intInbox != (my_ulonglong) -1 && intInbox > 0) || (intKept != (my_ulonglong) -1 && intKept > 0)) {
+                fWriteLog("RECV  Deleted HL7 messages older than " + strDays + " days.", "/var/log/primal/primal.log");
+            }
+        }
     }
 }
 

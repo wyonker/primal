@@ -11,3 +11,10 @@ DBPORT=3306
 #each a different name and set each receiver's Server field to the name of the server that runs it.
 #Leave it unset on a single server to use the hostname.
 #SERVERNAME=primal01
+
+#HL7 receivers read their messages from mirth_primal on this machine's own database server, even when
+#DBHOST is a central one.  Only needed if that isn't localhost with the login above:
+#HL7DBHOST=localhost
+#HL7DBPORT=3306
+#HL7DBUSER=primal
+#HL7DBPASS=primal
