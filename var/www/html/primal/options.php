@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
-	//2026-12-08
+	//Version 1.01.01
+	//2026-12-11
 	//The logged-in user's own settings: name, page size, how often the study list refreshes, and its columns.
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -241,7 +241,7 @@ echo <<<EOT
 EOT;
 echo '<form action="options.php" method="post">';
 Display_Header2();
-echo '<a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/password.php">Reset Password</a><br><br>';
+echo '<a href="/primal/password.php">Reset Password</a><br><br>';
 if(isset($_SESSION['options_message'])) {
 	echo htmlspecialchars($_SESSION['options_message']) . '<br><br>';
 	unset($_SESSION['options_message']);
@@ -281,18 +281,18 @@ while ($lc3 <= count($ucolumns)) {
             echo '<tr>';
             if ( $ucolumns[$lc4]["visible"] == 1) {
                 echo '<td>Hidden: ' . $ucolumns[$lc4]["name"] . '</td>';
-                echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/options.php?e=' . $_session['loginid'] . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '">Unhide</a></td>';
+                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '">Unhide</a></td>';
             } else {
                 echo '<td>' . $ucolumns[$lc4]["name"] . '</td>';
-                echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/options.php?e=' . $_session['loginid'] . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '">Hide</a></td>';
+                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '">Hide</a></td>';
             }
             if ($lc3 > 1) {
-                echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/options.php?e=' . $_session['loginid'] . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=u">Up</a></td>';
+                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&o=u">Up</a></td>';
             } else {
                 echo '<td></td>';
             }
             if ($lc3 < count($ucolumns)) {
-                echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/options.php?e=' . $_session['loginid'] . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=d">Down</a></td>';
+                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&o=d">Down</a></td>';
             } else {
                 echo '<td></td>';
             }

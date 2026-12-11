@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.04.01
-	//2026-12-09
+	//Version 1.04.03
+	//2026-12-11
 	//The study list: one line per study and destination it was sent to (a study not sent yet has one line).
 	//A study is a group of receives (receive.group_puid): a sender that sends each series of a study in its
 	//own association makes one receive (PUID) per series, and prim_server puts those of one study that arrive
@@ -392,10 +392,14 @@ if($strGroupView !== '') {
 }
 
 //Columns: page_columns gives each one's name and default order; user_columns the user's own (Visible 1 hides it).
+//A user with no settings yet gets the same columns hidden as user_columns' defaults: End Receive, Start and
+//End Process, Start and End Send, and PRIMAL ID.
+$arrHiddenByDefault = array(8, 10, 11, 13, 14, 16);
 $ucolumns = array();
 $result = $conn->query('SELECT id, name, dorder FROM page_columns ORDER BY id;');
 while($result && ($row = $result->fetch_assoc())) {
-	$ucolumns[(int)$row['id']] = array('name' => $row['name'], 'order' => (int)$row['dorder'], 'visible' => 0);
+	$ucolumns[(int)$row['id']] = array('name' => $row['name'], 'order' => (int)$row['dorder'],
+		'visible' => in_array((int)$row['id'], $arrHiddenByDefault) ? 1 : 0);
 }
 $result = $conn->query('SELECT * FROM user_columns WHERE user_id = ' . fQ(isset($_SESSION['loginid']) ? $_SESSION['loginid'] : '') . ';');
 if($result && ($row = $result->fetch_assoc())) {
@@ -424,9 +428,17 @@ echo '</HEAD>';
 echo '<BODY>';
 Display_Header2();
 echo '<br>';
-if(isset($_SESSION['login_sec_level']) && $_SESSION['login_sec_level'] >= 250) {
-	echo '<div id="setup"><a href="setup.php">Setup</a></div>';
+//The toolbar, above the list: Search (and Clear, with a search in use) on the left, and Setup on the right
+//for those allowed to change it.  A group's own page has no search.
+echo '<div class="toolbar"><div>';
+if($strGroupView === '') {
+	Show_Search('index.php?' . http_build_query(array('c' => $intSortColumn, 'o' => $intSortAsc)), $arrAnySearch);
 }
+echo '</div>';
+if(isset($_SESSION['login_sec_level']) && $_SESSION['login_sec_level'] >= 250) {
+	echo '<a class="button" href="setup.php">Setup</a>';
+}
+echo '</div>';
 if($strGroupView !== '') {
 	echo '<div><b>The receives of study ' . fH($strGroupView) . '</b>, one line for each receive and each of its sends.  <a href="index.php">Back to the study list</a></div><br>';
 }
@@ -450,8 +462,6 @@ if($strGroupView !== '') {
 	echo '<div>' . $intParts . ' receive' . ($intParts == 1 ? '' : 's') . '</div><br>';
 } else {
 	echo '<div>' . $intTotal . ' stud' . ($intTotal == 1 ? 'y' : 'ies') . '</div><br>';
-	//The Search button, under the list.
-	Show_Search('index.php?' . http_build_query(array('c' => $intSortColumn, 'o' => $intSortAsc)), $arrAnySearch);
 }
 if($intPages > 1) {
 	$fLink = function($intTo, $strText) use ($intSortColumn, $intSortAsc) {
@@ -483,7 +493,7 @@ Display_Footer();
 echo '</BODY>';
 echo '</HTML>';
 
-//The Search button, and with a search in use, Clear and the search below.  The button opens the search boxes (see
+//The Search button (in the toolbar above the list), and with a search in use, Clear and the search below.  The button opens the search boxes (see
 //$arrSearchBoxes) in a pop-up, with Search, Clear and Cancel.  Each Any field search in use is a line of
 //its own, the field's name and its box; the "Any field" line under them, which adds one more, lists every
 //field fSearchFields offers, and for a date field its box becomes a date.
@@ -518,7 +528,7 @@ function Show_Search($strAction, $arrAnySearch) {
 		echo ' <form method="post" action="' . fH($strAction) . '" style="display:inline"><button type="submit" name="reset">Clear</button></form>';
 		echo '<div style="margin-top:0.3em">Showing the studies where ' . implode(' and ', $arrInUse) . '.</div>';
 	}
-	echo '</div><br>';
+	echo '</div>';
 	echo '<dialog id="searchDlg" style="text-align:left" onclick="if(event.target === this) this.close();">';
 	echo '<form method="post" action="' . fH($strAction) . '" id="searchForm">';
 	echo '<p><b>Search</b>: the studies that match every box that is filled in.</p>';

@@ -243,3 +243,31 @@ td.rulescell {
 	width: 80%;
   }
   
+/* The study list's toolbar (index.php): Search on the left, Setup on the right. */
+.toolbar {
+	display: flex;
+	justify-content: space-between;
+	align-items: flex-start;
+	gap: 1em;
+	margin-bottom: 0.6em;
+}
+
+/* A link that looks like a button (the toolbar's Setup). */
+a.button {
+	display: inline-block;
+	padding: 1px 6px;
+	border: 1px solid #767676;
+	border-radius: 3px;
+	background-color: #efefef;
+	color: #000000;
+	font: 13.3333px Arial, sans-serif;
+	text-decoration: none;
+	white-space: nowrap;
+}
+a.button:hover {
+	background-color: #e5e5e5;
+}
+a.button:active {
+	background-color: #f5f5f5;
+	color: #000000;
+}

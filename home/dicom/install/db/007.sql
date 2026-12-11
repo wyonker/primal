@@ -44,3 +44,12 @@ CREATE TABLE IF NOT EXISTS hl7msg (id bigint(10) UNSIGNED UNIQUE not null AUTO_I
 
 -- How many days messages are kept (both tables).
 INSERT IGNORE INTO config (conf_name, conf_value) VALUES ('hl7_keep_days', '90');
+
+-- A new user's study list starts without End Receive, Start/End Process, Start/End Send and PRIMAL ID
+-- (Visible 1 hides a column).  Users who already have settings keep them.
+ALTER TABLE user_columns ALTER COLUMN Column8_Visible SET DEFAULT TRUE,
+	ALTER COLUMN Column10_Visible SET DEFAULT TRUE,
+	ALTER COLUMN Column11_Visible SET DEFAULT TRUE,
+	ALTER COLUMN Column13_Visible SET DEFAULT TRUE,
+	ALTER COLUMN Column14_Visible SET DEFAULT TRUE,
+	ALTER COLUMN Column16_Visible SET DEFAULT TRUE;

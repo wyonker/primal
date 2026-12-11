@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.02
-	//2026-12-08
+	//Version 1.01.03
+	//2026-12-11
 	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
 	//and study-list columns.
     session_start();
@@ -59,7 +59,7 @@ if(isset($_GET["o"]) && $_GET["o"] !== "u" && $_GET["o"] !== "d") {
 
 if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	if(isset($_POST['cancel']))	{
-		header("Location: http://" . $_SERVER['HTTP_HOST'] . "/primal/setup.php");
+		header("Location: /primal/setup.php");
 		exit();
 	}
 	if(isset($_POST['reset'])) {
@@ -149,7 +149,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			$result = $conn->query($query);
 		}
 		unset($_SESSION['orig_loginid']);
-		header("Location: http://" . $_SERVER['HTTP_HOST'] . "/primal/setup.php");
+		header("Location: /primal/setup.php");
 		exit();
 	} else {
 		echo $_SESSION['add_error'] . '<br>';
@@ -365,7 +365,7 @@ EOT;
 
 echo '<form action="update_user.php" method="post">';
 Display_Header2();
-echo '<a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/password.php">Reset Password</a><br><br>';
+echo '<a href="/primal/password.php">Reset Password</a><br><br>';
 echo '<table border="1">';
 echo '<tr>';
 echo '<td>' . 'Login ID' . '</td>';
@@ -449,18 +449,18 @@ while ($lc3 <= count($ucolumns)) {
 			echo '<tr>';
 			if ( $ucolumns[$lc4]["visible"] == 1) {
 				echo '<td>Hidden: ' . $ucolumns[$lc4]["name"] . '</td>';
-				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '">Unhide</a></td>';
+				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '">Unhide</a></td>';
 			} else {
 				echo '<td>' . $ucolumns[$lc4]["name"] . '</td>';
-				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '">Hide</a></td>';
+				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '">Hide</a></td>';
 			}
 			if ($lc3 > 1) {
-				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=u">Up</a></td>';
+				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=u">Up</a></td>';
 			} else {
 				echo '<td></td>';
 			}
 			if ($lc3 < count($ucolumns)) {
-				echo '<td><a href="http://' . $_SERVER['HTTP_HOST'] . '/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=d">Down</a></td>';
+				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=d">Down</a></td>';
 			} else {
 				echo '<td></td>';
 			}

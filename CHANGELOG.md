@@ -63,11 +63,22 @@ finds one.
 - The receiver edit page now keeps the receiver's type selected; before, it always showed Dicom, so
   saving a directory receiver without looking made it a DICOM one.
 - Messages are kept 90 days (`hl7_keep_days` in the config table; 0 keeps them).
+- Pages opened over https now stay on https (issue #11): the redirects after adding or editing a
+  user and the Reset Password, Hide, Unhide, Up and Down links no longer build `http://` addresses
+  (add_user.php 2.99.02, update_user.php 1.01.03, options.php 1.01.01).  The options page's column
+  links also drop an `e=` value that was always empty and never read.
+- A new user's study list is shorter: End Receive, Start and End Process, Start and End Send, and
+  PRIMAL ID start hidden (index.php 1.04.02).  Each can be shown again on the Options page; users who
+  already have column settings keep them.
+- The study list has a toolbar above it (index.php 1.04.03, default.css): Search and Clear, and the
+  search in use, moved up from under the list, and Setup is now a button at the toolbar's right end
+  instead of a small link.
 
 ### Database
 
 DBVER 7 (`db/007.sql`, install.sql 1.06.00): adds `mirth_primal.hl7_msg` (the inbox), `hl7msg`
-(PRIMAL's record of each message) and the config row `hl7_keep_days`.  On a server with HL7
+(PRIMAL's record of each message) and the config row `hl7_keep_days`, and makes `user_columns`
+hide the six columns above by default.  On a server with HL7
 receivers, prim_server also creates `mirth_primal.hl7_msg` on its own machine's database server
 if it is missing, since that may not be the primal database's server.
 

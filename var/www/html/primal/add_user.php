@@ -1,7 +1,7 @@
 <?php
-    //Version 2.99.01
+    //Version 2.99.02
     //Build 2
-    //2026-06-10
+    //2026-12-11
     //License GPLv3
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -27,7 +27,7 @@ $result=$conn->query($query);
 $has_migration = $result->num_rows;
 if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	if(isset($_POST['cancel'])) {
-		header("Location: http://" . $_SERVER['HTTP_HOST'] . "/primal/setup.php");
+		header("Location: /primal/setup.php");
 		//http_redirect('http://' . $_SERVER['HTTP_HOST'] . '/setup.php', true, HTTP_REDIRECT_PERM);
 	}
 	if(isset($_POST['reset'])) {
@@ -131,7 +131,7 @@ one number.  Please try again...<br>";
 			echo 'Query = ' . $query . '<br>';
 			echo mysql_errno() . ": " . mysql_error(). "<br>";
 		}
-		header("Location: http://" . $_SERVER['HTTP_HOST'] . "/primal/setup.php");
+		header("Location: /primal/setup.php");
 	} else {
 		echo $_SESSION['add_error'] . '<br>';
 		unset($_SESSION['add_error']);
