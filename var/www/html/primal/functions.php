@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.23
+	//Version 1.00.24
 	//2026-12-11
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 7);
+define('PRIMAL_DBVER', 8);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.

@@ -88,7 +88,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.09.00";
+const std::string strVersionNum = "4.10.00";
 const std::string strVersionDate = "2026-12-11";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -881,6 +881,7 @@ int fRenameServer(const std::string& strOld, const std::string& strNew) {
         { "send",     "UPDATE send SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "reprocess", "UPDATE reprocess SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "hl7msg",   "UPDATE hl7msg SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
+        { "tag_edit", "UPDATE tag_edit SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "image",    "UPDATE image SET servername=" + strNewSql + " WHERE servername=" + strOldSql + ";" },
         { "study",    "UPDATE study SET ServerName=" + strNewSql + " WHERE ServerName=" + strOldSql + ";" } };
     mysql_query(mconnect, "START TRANSACTION;");
@@ -1095,6 +1096,7 @@ static std::string fSqlEscape(MYSQL* mconnect, const std::string& strIn);
 void fIndexReceivers(MYSQL* mconnect);
 void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath);
 static void fReprocessRequests(MYSQL* mconnect);
+static void fTagEditRequests(MYSQL* mconnect);
 static void fHL7Intake(MYSQL* mconnect);
 
 void fEndReceive() {
@@ -1125,6 +1127,7 @@ void fEndReceive() {
         fServerHeartbeat(mconnect);
         fIndexReceivers(mconnect);
         fReprocessRequests(mconnect);
+        fTagEditRequests(mconnect);
         fHL7Intake(mconnect);
 
         strQuery = "SELECT id, puid, fullpath, servername, rec_id, tstartrec FROM receive WHERE complete = 0 AND servername = '" + strThisServerName + "';";
@@ -4601,6 +4604,756 @@ static void fReprocessRequests(MYSQL* mconnect) {
         fWriteLog(strOld + " RECV  Reprocess request " + strID + ": copied " + std::to_string(intFiles) + " file(s) from " + oldDir.string()
                   + " to " + newDir.string() + "; " + strNew + " goes to processing.", "/var/log/primal/primal.log");
         fWriteLog(strNew + " RECV  Reprocess of " + strOld + ".", "/var/log/primal/primal.log");
+    }
+}
+
+//---------------------------------------------------------------------------------------------------
+//Editing DICOM tags (tagedit.php adds a tag_edit row with status 0, and a tag_edit_change row for each
+//tag).  An edit never changes the study it was asked on, unless that study is itself an unsent edited
+//copy.  prim_server on the server that holds the study:
+//  1. Picks the copy to change: the study itself if it is an unsent edited copy (receive.edit_of set and
+//     no send rows), else the newest unsent edited copy of it, else a new one.  A new copy is the study's
+//     files copied to <out_dir>/<new ID>, with its receive, series, image and study_puid rows (sender
+//     EDIT, edit_of the study's ID).  It gets no process row: an edited copy isn't processed, and is sent
+//     only to the destinations picked on its study page.
+//  2. Checks every change again (fTagEditTag, fTagEditValue): the page's checks aren't trusted.
+//  3. Changes every file each change applies to (scope: study, series or image) in memory and saves it
+//     to a temporary file; only when all are saved are they swapped in, so a failure changes nothing (and
+//     a copy made for this request is removed again).
+//  4. Makes the copy's patient, study and series rows match its files.  The copy has its own study row
+//     (study.edit_puid), so the study it was copied from keeps showing its own values.
+//Action 2 deletes an unsent edited copy: its files and rows (the tag_edit rows are kept as its history).
+//A request ends as status 2 (draft_puid is the copy) or 3 (message says why).  Called on every pass of
+//the end receive thread.
+//---------------------------------------------------------------------------------------------------
+
+//The VRs an edit may set: text, and the binary numbers (given as text, as dcmdump shows them).  UIDs,
+//sequences, attribute tags and the other binary VRs (OB, OW, UN and so on) can't be edited.
+static bool fEditableVR(DcmEVR evr) {
+    switch(evr) {
+        case EVR_AE: case EVR_AS: case EVR_CS: case EVR_DA: case EVR_DS: case EVR_DT: case EVR_IS: case EVR_LO:
+        case EVR_LT: case EVR_PN: case EVR_SH: case EVR_ST: case EVR_TM: case EVR_UC: case EVR_UR: case EVR_UT:
+        case EVR_US: case EVR_SS: case EVR_UL: case EVR_SL: case EVR_FL: case EVR_FD:
+            return true;
+        default:
+            return false;
+    }
+}
+
+//A tag an edit may change, "gggg,eeee": a standard (even group) element of the data set, not a group
+//length, not the file meta header (group 0002) and not Specific Character Set, whose VR in the DICOM
+//dictionary is one fEditableVR allows.  Gives its key and VR, or returns false with the reason.
+static bool fTagEditTag(const std::string& strTag, DcmTagKey& key, DcmEVR& evr, std::string& strWhy) {
+    if(!fParseTagKey(strTag, key)) {
+        strWhy = strTag + " isn't a tag (gggg,eeee)";
+        return false;
+    }
+    if(key.getGroup() % 2 == 1) {
+        strWhy = strTag + " is a private tag, which can't be edited";
+        return false;
+    }
+    if(key.getGroup() <= 0x0002 || key.getElement() == 0x0000 || key == DCM_SpecificCharacterSet) {
+        strWhy = strTag + " can't be edited";
+        return false;
+    }
+    DcmTag tag(key);
+    evr = tag.getEVR();
+    if(!fEditableVR(evr)) {
+        strWhy = strTag + " (" + std::string(tag.getTagName()) + ", VR " + std::string(DcmVR(evr).getVRName()) + ") can't be edited";
+        return false;
+    }
+    return true;
+}
+
+//Whether a value suits a VR (DICOM PS3.5 6.2), the same checks tagedit.php makes.  An empty value is
+//allowed (it clears the element).  Values of a VR that allows several are separated by \.
+static bool fTagEditValue(DcmEVR evr, const std::string& strValue, std::string& strWhy) {
+    const std::string strVR = DcmVR(evr).getVRName();
+    auto chars = [](const std::string& s) {
+        std::size_t n = 0;
+        for(unsigned char c : s) {
+            if((c & 0xC0) != 0x80) {
+                n++;
+            }
+        }
+        return n;
+    };
+    auto digits = [](const std::string& s, std::size_t from, std::size_t len) {
+        if(from + len > s.size()) {
+            return false;
+        }
+        for(std::size_t i = from; i < from + len; i++) {
+            if(!std::isdigit(static_cast<unsigned char>(s[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto num = [](const std::string& s, std::size_t from, std::size_t len) {
+        return std::stoi(s.substr(from, len));
+    };
+    auto validDate = [&](int y, int m, int d) {
+        static const int arrDays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+        if(m < 1 || m > 12 || d < 1) {
+            return false;
+        }
+        int intMax = arrDays[m - 1];
+        if(m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) {
+            intMax = 29;
+        }
+        return d <= intMax;
+    };
+    //Time: HH[MM[SS[.F{1,6}]]] from position p to the end (or to intEnd).
+    auto validTime = [&](const std::string& s, std::size_t p, std::size_t intEnd) {
+        std::size_t intLen = intEnd - p;
+        if(intLen < 2 || !digits(s, p, 2) || num(s, p, 2) > 23) {
+            return false;
+        }
+        if(intLen == 2) {
+            return true;
+        }
+        if(intLen < 4 || !digits(s, p + 2, 2) || num(s, p + 2, 2) > 59) {
+            return false;
+        }
+        if(intLen == 4) {
+            return true;
+        }
+        if(intLen < 6 || !digits(s, p + 4, 2) || num(s, p + 4, 2) > 60) {
+            return false;
+        }
+        if(intLen == 6) {
+            return true;
+        }
+        return s[p + 6] == '.' && intLen >= 8 && intLen <= 13 && digits(s, p + 7, intLen - 7);
+    };
+    auto trimmed = [](std::string s) {
+        trim(s);
+        return s;
+    };
+    //An integer in [lngMin, lngMax], spaces around it allowed.
+    auto integer = [&](const std::string& s, long long lngMin, long long lngMax) {
+        std::string t = trimmed(s);
+        std::size_t p = (!t.empty() && (t[0] == '+' || t[0] == '-')) ? 1 : 0;
+        if(t.size() == p || t.size() - p > 18 || !digits(t, p, t.size() - p)) {
+            return false;
+        }
+        long long lng = std::stoll(t);
+        return lng >= lngMin && lng <= lngMax;
+    };
+    auto decimal = [&](const std::string& s) {
+        std::string t = trimmed(s);
+        if(t.empty() || t.find_first_not_of("0123456789+-.eE") != std::string::npos) {
+            return false;
+        }
+        char* pEnd = nullptr;
+        double dbl = std::strtod(t.c_str(), &pEnd);
+        return pEnd != nullptr && *pEnd == '\0' && std::isfinite(dbl);
+    };
+
+    const bool bText = (evr == EVR_LT || evr == EVR_ST || evr == EVR_UT);   //Line breaks allowed; one value.
+    const bool bSingle = bText || evr == EVR_UR;
+    //Characters other than plain ASCII: only in the VRs that may use the Specific Character Set.
+    const bool bNonAscii = (evr == EVR_LO || evr == EVR_SH || evr == EVR_PN || evr == EVR_UC || bText);
+    for(unsigned char c : strValue) {
+        if(c >= 0x80 && !bNonAscii) {
+            strWhy = "a " + strVR + " value may only have plain ASCII characters";
+            return false;
+        }
+        if((c < 0x20 || c == 0x7F) && !(bText && (c == '\r' || c == '\n' || c == '\t' || c == '\f'))) {
+            strWhy = "the value has a control character";
+            return false;
+        }
+    }
+    std::vector<std::string> vecValues;
+    if(bSingle) {
+        vecValues.push_back(strValue);
+    } else {
+        std::size_t intStart = 0, intPos;
+        while((intPos = strValue.find('\\', intStart)) != std::string::npos) {
+            vecValues.push_back(strValue.substr(intStart, intPos - intStart));
+            intStart = intPos + 1;
+        }
+        vecValues.push_back(strValue.substr(intStart));
+    }
+    const bool bBinary = (evr == EVR_US || evr == EVR_SS || evr == EVR_UL || evr == EVR_SL || evr == EVR_FL || evr == EVR_FD);
+    for(const std::string& v : vecValues) {
+        if(trimmed(v).empty()) {
+            //Empty (or only spaces) is allowed, but one of several binary numbers must be a number.
+            if(bBinary && vecValues.size() > 1) {
+                strWhy = "each of several " + strVR + " values must be a number";
+                return false;
+            }
+            continue;
+        }
+        std::string t = trimmed(v);
+        bool bOK = true;
+        std::string strRule;
+        switch(evr) {
+            case EVR_AE: bOK = chars(v) <= 16; strRule = "at most 16 characters"; break;
+            case EVR_AS:
+                bOK = t.size() == 4 && digits(t, 0, 3) && std::string("DWMY").find(t[3]) != std::string::npos;
+                strRule = "nnnD, nnnW, nnnM or nnnY (an age)";
+                break;
+            case EVR_CS:
+                bOK = chars(v) <= 16 && v.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _") == std::string::npos;
+                strRule = "at most 16 characters: capital letters, digits, space and _";
+                break;
+            case EVR_DA:
+                bOK = t.size() == 8 && digits(t, 0, 8) && validDate(num(t, 0, 4), num(t, 4, 2), num(t, 6, 2));
+                strRule = "a date, YYYYMMDD";
+                break;
+            case EVR_DT: {
+                std::size_t intEnd = t.size();
+                std::size_t intZone = t.find_first_of("+-");
+                if(intZone != std::string::npos) {
+                    bOK = intZone >= 4 && t.size() - intZone == 5 && digits(t, intZone + 1, 4);
+                    intEnd = intZone;
+                }
+                bOK = bOK && intEnd >= 4 && digits(t, 0, 4);
+                if(bOK && intEnd > 4) {
+                    bOK = intEnd >= 6 && digits(t, 4, 2) && num(t, 4, 2) >= 1 && num(t, 4, 2) <= 12;
+                }
+                if(bOK && intEnd > 6) {
+                    bOK = intEnd >= 8 && digits(t, 6, 2) && validDate(num(t, 0, 4), num(t, 4, 2), num(t, 6, 2));
+                }
+                if(bOK && intEnd > 8) {
+                    bOK = validTime(t, 8, intEnd);
+                }
+                strRule = "a date and time, YYYYMMDDHHMMSS.FFFFFF&ZZXX (the later parts optional)";
+                break;
+            }
+            case EVR_DS: bOK = chars(v) <= 16 && decimal(v); strRule = "a decimal number of at most 16 characters"; break;
+            case EVR_IS: bOK = chars(v) <= 12 && integer(v, -2147483648LL, 2147483647LL); strRule = "a whole number of at most 12 characters"; break;
+            case EVR_LO: bOK = chars(v) <= 64; strRule = "at most 64 characters"; break;
+            case EVR_SH: bOK = chars(v) <= 16; strRule = "at most 16 characters"; break;
+            case EVR_ST: bOK = chars(v) <= 1024; strRule = "at most 1024 characters"; break;
+            case EVR_LT: bOK = chars(v) <= 10240; strRule = "at most 10240 characters"; break;
+            case EVR_UT: case EVR_UC: bOK = chars(v) <= 1000000; strRule = "at most 1000000 characters"; break;
+            case EVR_UR:
+                bOK = v.size() <= 1000000 && v.find_first_of(" \\") == std::string::npos;
+                strRule = "a URI, without spaces";
+                break;
+            case EVR_PN: {
+                int intGroups = 0;
+                std::size_t intStart = 0;
+                while(bOK) {
+                    std::size_t intPos = v.find('=', intStart);
+                    std::string strGroup = v.substr(intStart, intPos == std::string::npos ? std::string::npos : intPos - intStart);
+                    intGroups++;
+                    bOK = chars(strGroup) <= 64 && std::count(strGroup.begin(), strGroup.end(), '^') <= 4 && intGroups <= 3;
+                    if(intPos == std::string::npos) {
+                        break;
+                    }
+                    intStart = intPos + 1;
+                }
+                strRule = "a name: at most 5 parts separated by ^ (Family^Given^Middle^Prefix^Suffix), up to 64 characters";
+                break;
+            }
+            case EVR_TM: bOK = validTime(t, 0, t.size()); strRule = "a time, HHMMSS.FFFFFF (the later parts optional)"; break;
+            case EVR_US: bOK = integer(v, 0, 65535); strRule = "a whole number from 0 to 65535"; break;
+            case EVR_SS: bOK = integer(v, -32768, 32767); strRule = "a whole number from -32768 to 32767"; break;
+            case EVR_UL: bOK = integer(v, 0, 4294967295LL); strRule = "a whole number from 0 to 4294967295"; break;
+            case EVR_SL: bOK = integer(v, -2147483648LL, 2147483647LL); strRule = "a whole number from -2147483648 to 2147483647"; break;
+            case EVR_FL: case EVR_FD: bOK = decimal(v); strRule = "a number"; break;
+            default: bOK = false; strRule = "an editable VR"; break;
+        }
+        if(!bOK) {
+            strWhy = "'" + v + "' isn't valid for VR " + strVR + ": it must be " + strRule;
+            return false;
+        }
+    }
+    return true;
+}
+
+//One value from a query, or "" (bFound says whether there was a row).
+static std::string fScalar(MYSQL* mconnect, const std::string& strSql, bool* bFound = nullptr) {
+    std::string strValue;
+    if(bFound) {
+        *bFound = false;
+    }
+    if(mysql_query(mconnect, strSql.c_str()) == 0) {
+        if(MYSQL_RES* res = mysql_store_result(mconnect)) {
+            if(MYSQL_ROW row = mysql_fetch_row(res)) {
+                strValue = fRowStr(row, 0);
+                if(bFound) {
+                    *bFound = true;
+                }
+            }
+            mysql_free_result(res);
+        }
+    }
+    return strValue;
+}
+
+//Whether a study on this server is an unsent edited copy: it has edit_of and no send rows.
+static bool fIsEditDraft(MYSQL* mconnect, const std::string& strPUID) {
+    const std::string strPUIDSql = fSqlStr(mconnect, strPUID, 32);
+    return fScalar(mconnect, "SELECT COUNT(*) FROM receive WHERE puid = " + strPUIDSql + " AND servername = " + fSqlStr(mconnect, fServerName(), 64)
+                   + " AND edit_of IS NOT NULL AND edit_of <> '';") != "0"
+           && fScalar(mconnect, "SELECT COUNT(*) FROM send WHERE puid = " + strPUIDSql + ";") == "0";
+}
+
+//Remove an edited copy: its folder and its image, series, study_puid, own study and receive rows.
+static bool fRemoveEditCopy(MYSQL* mconnect, const std::string& strPUID, std::string& strWhy) {
+    const std::string strPUIDSql = fSqlStr(mconnect, strPUID, 32);
+    const std::string strServerSql = fSqlStr(mconnect, fServerName(), 64);
+    const fs::path dir = fScalar(mconnect, "SELECT fullpath FROM receive WHERE puid = " + strPUIDSql + " AND servername = " + strServerSql + " LIMIT 1;");
+    const std::vector<std::string> vecSql = {
+        "START TRANSACTION;",
+        "DELETE FROM image WHERE puid = " + strPUIDSql + " AND servername = " + strServerSql + ";",
+        "DELETE FROM series WHERE puid = " + strPUIDSql + ";",
+        "DELETE FROM study_puid WHERE puid = " + strPUIDSql + ";",
+        "DELETE FROM study WHERE edit_puid = " + strPUIDSql + ";",
+        "DELETE FROM receive WHERE puid = " + strPUIDSql + " AND servername = " + strServerSql + ";",
+        "COMMIT;" };
+    for(const std::string& strSql : vecSql) {
+        if(mysql_query(mconnect, strSql.c_str()) != 0) {
+            strWhy = std::string(mysql_error(mconnect));
+            mysql_query(mconnect, "ROLLBACK;");
+            return false;
+        }
+    }
+    std::error_code ec;
+    if(!dir.empty() && dir.filename() == strPUID) {
+        fs::remove_all(dir, ec);
+    }
+    return true;
+}
+
+//Copy a study to a new edited copy in its receiver's out_dir (see above).  Returns the new PRIMAL ID,
+//or "" with the reason.
+static std::string fMakeEditCopy(MYSQL* mconnect, const std::string& strOld, std::string& strWhy) {
+    const std::string strServerSql = fSqlStr(mconnect, fServerName(), 64);
+    const std::string strOldSql = fSqlStr(mconnect, strOld, 32);
+    bool bFound = false;
+    const std::string strRecId = fScalar(mconnect, "SELECT rec_id FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " LIMIT 1;", &bFound);
+    if(!bFound) {
+        strWhy = "there is no receive of " + strOld + " on this server.";
+        return "";
+    }
+    const fs::path oldDir = fScalar(mconnect, "SELECT ilocation FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql
+                                    + " AND ilocation IS NOT NULL AND ilocation <> '' LIMIT 1;");
+    std::error_code ec;
+    if(oldDir.empty() || !fs::is_directory(oldDir, ec)) {
+        strWhy = "the study's files are no longer on this server.";
+        return "";
+    }
+    RecDirs dirs;
+    if(!fGetRecDirs(mconnect, strRecId, strOld, "EDIT ", dirs) || dirs.strOutDir.empty()) {
+        strWhy = "receiver " + strRecId + " has no out_dir.";
+        return "";
+    }
+    std::string strNew;
+    for(int intTry = 0; intTry < 50; intTry++) {
+        strNew = fNewPUID(strRecId);
+        if(fScalar(mconnect, "SELECT COUNT(*) FROM receive WHERE puid = " + fSqlStr(mconnect, strNew, 32) + ";") == "0"
+           && !fs::exists(fs::path(dirs.strOutDir) / strNew, ec)) {
+            break;
+        }
+        strNew.clear();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if(strNew.empty()) {
+        strWhy = "no free PRIMAL ID could be made.";
+        return "";
+    }
+    const std::string strNewSql = fSqlStr(mconnect, strNew, 32);
+    const fs::path newDir = fs::path(dirs.strOutDir) / strNew;
+    const std::string strNewDirSql = fSqlStr(mconnect, newDir.string(), 256);
+    //Into a folder of another name first, so nothing sees a half-copied study.
+    const fs::path tmpDir = fs::path(dirs.strOutDir) / (strNew + ".copying");
+    try {
+        fs::create_directories(tmpDir);
+        for(const auto& entry : fs::directory_iterator(oldDir)) {
+            if(entry.is_regular_file() && !entry.is_symlink()) {
+                fs::copy_file(entry.path(), tmpDir / entry.path().filename());
+            }
+        }
+        fs::rename(tmpDir, newDir);
+    } catch(const std::exception& e) {
+        fs::remove_all(tmpDir, ec);
+        strWhy = "copying " + oldDir.string() + " to " + newDir.string() + " failed: " + e.what();
+        return "";
+    }
+    const std::vector<std::string> vecSql = {
+        "START TRANSACTION;",
+        "INSERT INTO receive (puid, group_puid, edit_of, fullpath, servername, SIUID, upid, studyID, rec_id, tstartrec, tendrec,"
+            " rec_images, rerror, senderAET, callingAET, complete)"
+            " SELECT " + strNewSql + ", " + strNewSql + ", puid, " + strNewDirSql + ", servername, SIUID, upid, studyID, rec_id, NOW(), NOW(),"
+            " (SELECT COUNT(*) FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql + "), 0, 'EDIT', callingAET, 1"
+            " FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " LIMIT 1;",
+        "INSERT INTO series (SIUID, SERIUID, puid, SeriesDesc, SeriesNumImg, Modality)"
+            " SELECT SIUID, SERIUID, " + strNewSql + ", SeriesDesc, SeriesNumImg, Modality FROM series WHERE puid = " + strOldSql + ";",
+        "INSERT INTO image (SOPIUID, SERIUID, puid, servername, ifilename, idate, iarchive, ilocation, fkey, fiv, TransferSyntaxUID)"
+            " SELECT SOPIUID, SERIUID, " + strNewSql + ", servername, ifilename, NOW(), iarchive, " + strNewDirSql + ", fkey, fiv, TransferSyntaxUID"
+            " FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql + ";",
+        "INSERT IGNORE INTO study_puid (studyID, puid) SELECT studyID, " + strNewSql + " FROM study_puid WHERE puid = " + strOldSql + ";",
+        "COMMIT;" };
+    for(const std::string& strSql : vecSql) {
+        if(mysql_query(mconnect, strSql.c_str()) != 0) {
+            strWhy = "recording the copy failed: " + std::string(mysql_error(mconnect)) + " (" + strSql.substr(0, 60) + "...)";
+            mysql_query(mconnect, "ROLLBACK;");
+            fs::remove_all(newDir, ec);
+            return "";
+        }
+    }
+    fWriteLog(strOld + " EDIT  Copied to " + strNew + " (" + newDir.string() + ") for editing.", "/var/log/primal/primal.log");
+    fWriteLog(strNew + " EDIT  Edited copy of " + strOld + ".", "/var/log/primal/primal.log");
+    return strNew;
+}
+
+//Make an edited copy's patient, study and series rows match its files, after an edit.  The copy gets its
+//own study row (edit_puid = its ID); the package.conf values (client, case ID) are kept from the study
+//row it was linked to.
+static bool fRecordEditCopy(MYSQL* mconnect, const std::string& strPUID, std::string& strWhy) {
+    const std::string strPUIDSql = fSqlStr(mconnect, strPUID, 32);
+    const std::string strServer = fServerName();
+    const std::string strServerSql = fSqlStr(mconnect, strServer, 64);
+    std::vector<std::vector<std::string>> vecFiles;
+    if(!fQueryRows(mconnect, "SELECT SERIUID, MIN(CONCAT(ilocation, '/', ifilename)) FROM image WHERE puid = " + strPUIDSql + " AND servername = "
+                   + strServerSql + " GROUP BY SERIUID;", vecFiles) || vecFiles.empty()) {
+        strWhy = "the copy has no images.";
+        return false;
+    }
+    DcmInfo d;
+    std::map<std::string, DcmInfo> mapSeries;
+    for(const auto& vecRow : vecFiles) {
+        DcmInfo info;
+        if(!fReadDcmInfo(vecRow[1], info, strWhy)) {
+            strWhy = vecRow[1] + ": " + strWhy;
+            return false;
+        }
+        mapSeries[vecRow[0]] = info;
+        d = info;
+    }
+    const std::string strOrg = d.strAccn.size() > 3 ? d.strAccn.substr(d.strAccn.size() - 3) : d.strAccn;
+    std::string strFamily = d.strPName, strGiven;
+    std::size_t posCaret = d.strPName.find('^');
+    if(posCaret != std::string::npos) {
+        strFamily = d.strPName.substr(0, posCaret);
+        strGiven = d.strPName.substr(posCaret + 1);
+        strGiven = strGiven.substr(0, strGiven.find('^'));
+    }
+    const std::string strPNameKey = strFamily + "^" + strGiven;
+    auto isDate = [](const std::string& s) {
+        return s.size() == 8 && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
+    };
+    const std::string strDOB = isDate(d.strDOB) ? d.strDOB.substr(0, 4) + "-" + d.strDOB.substr(4, 2) + "-" + d.strDOB.substr(6, 2) : "1900-01-01";
+    std::string strStudyDate = "NULL";
+    if(isDate(d.strStudyDate)) {
+        std::string strTime = "00:00:00";
+        if(d.strStudyTime.size() >= 6 && std::all_of(d.strStudyTime.begin(), d.strStudyTime.begin() + 6, [](unsigned char c) { return std::isdigit(c); })) {
+            strTime = d.strStudyTime.substr(0, 2) + ":" + d.strStudyTime.substr(2, 2) + ":" + d.strStudyTime.substr(4, 2);
+        }
+        strStudyDate = "'" + d.strStudyDate.substr(0, 4) + "-" + d.strStudyDate.substr(4, 2) + "-" + d.strStudyDate.substr(6, 2) + " " + strTime + "'";
+    }
+    const std::string strImages = fScalar(mconnect, "SELECT COUNT(*) FROM image WHERE puid = " + strPUIDSql + " AND servername = " + strServerSql + ";");
+    //The package.conf values of the study row the copy is linked to now.
+    std::vector<std::vector<std::string>> vecClient;
+    fQueryRows(mconnect, "SELECT s.sClientName, s.sClientID, s.sCaseID, s.sRequestedProcedureID FROM study_puid sp JOIN study s ON s.ID = sp.studyID"
+               " WHERE sp.puid = " + strPUIDSql + " ORDER BY s.ID DESC LIMIT 1;", vecClient);
+    std::string strClient = ", sClientName=NULL, sClientID=NULL, sRequestedProcedureID=NULL";
+    if(!vecClient.empty() && vecClient[0].size() == 4) {
+        strClient = ", sClientName=" + fSqlStr(mconnect, vecClient[0][0], 256) + ", sClientID=" + fSqlStr(mconnect, vecClient[0][1], 64)
+                    + ", sCaseID=" + fSqlStr(mconnect, vecClient[0][2], 64) + ", sRequestedProcedureID=" + fSqlStr(mconnect, vecClient[0][3], 66);
+    }
+
+    auto fail = [&](const std::string& strSql) {
+        strWhy = "recording the copy's new values failed: " + std::string(mysql_error(mconnect)) + " (" + strSql.substr(0, 60) + "...)";
+        mysql_query(mconnect, "ROLLBACK;");
+        return false;
+    };
+    auto run = [&](const std::string& strSql) {
+        return mysql_query(mconnect, strSql.c_str()) == 0;
+    };
+    if(!run("START TRANSACTION;")) {
+        return fail("START TRANSACTION");
+    }
+    //Patient: the row with exactly these values, or a new one.
+    std::string strSql = "INSERT INTO patient SET pname=" + fSqlStr(mconnect, strPNameKey, 194) + ", org=" + fSqlStr(mconnect, strOrg, 5)
+                         + ", pid=" + fSqlStr(mconnect, d.strMRN, 64) + ", dob='" + strDOB + "' ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id);";
+    if(!run(strSql)) {
+        return fail(strSql);
+    }
+    const std::string strUPID = std::to_string(mysql_insert_id(mconnect));
+    strSql = "INSERT INTO study SET SIUID=" + fSqlStr(mconnect, d.strSIUID, 68) + ", upid=" + strUPID + ", ServerName=" + strServerSql
+             + ", StudyDesc=" + fSqlStr(mconnect, d.strStudyDesc, 256) + ", StudyNumImg=" + (strImages.empty() ? "0" : strImages)
+             + ", AccessionNum=" + fSqlStr(mconnect, d.strAccn, 32) + ", StudyDate=" + strStudyDate + ", StudyModType=" + fSqlStr(mconnect, d.strModality, 16)
+             + ", org=" + fSqlStr(mconnect, strOrg, 16) + strClient + ", edit_puid=" + strPUIDSql
+             + " ON DUPLICATE KEY UPDATE ID=LAST_INSERT_ID(ID), upid=VALUES(upid), StudyDesc=VALUES(StudyDesc), StudyNumImg=VALUES(StudyNumImg),"
+               " AccessionNum=VALUES(AccessionNum), StudyDate=VALUES(StudyDate), StudyModType=VALUES(StudyModType);";
+    if(!run(strSql)) {
+        return fail(strSql);
+    }
+    const std::string strStudyID = std::to_string(mysql_insert_id(mconnect));
+    const std::vector<std::string> vecSql = {
+        "DELETE FROM study_puid WHERE puid = " + strPUIDSql + ";",
+        "INSERT INTO study_puid SET studyID = " + strStudyID + ", puid = " + strPUIDSql + ";",
+        //An accession number with another organization makes a new study row: remove the copy's old one.
+        "DELETE FROM study WHERE edit_puid = " + strPUIDSql + " AND ID <> " + strStudyID + ";",
+        "UPDATE receive SET upid = " + strUPID + ", studyID = " + strStudyID + " WHERE puid = " + strPUIDSql + " AND servername = " + strServerSql + ";" };
+    for(const std::string& strOne : vecSql) {
+        if(!run(strOne)) {
+            return fail(strOne);
+        }
+    }
+    for(const auto& series : mapSeries) {
+        strSql = "UPDATE series SET SeriesDesc = " + fSqlStr(mconnect, series.second.strSeriesDesc, 256) + ", Modality = " + fSqlStr(mconnect, series.second.strModality, 16)
+                 + " WHERE puid = " + strPUIDSql + " AND SERIUID = " + fSqlStr(mconnect, series.first, 68) + ";";
+        if(!run(strSql)) {
+            return fail(strSql);
+        }
+    }
+    if(!run("COMMIT;")) {
+        return fail("COMMIT");
+    }
+    return true;
+}
+
+static void fTagEditRequests(MYSQL* mconnect) {
+    const std::string strServer = fServerName();
+    const std::string strServerSql = fSqlStr(mconnect, strServer, 64);
+    std::vector<std::vector<std::string>> vecRequests;
+    if(mysql_query(mconnect, ("SELECT id, puid, action FROM tag_edit WHERE status = 0 AND servername = " + strServerSql + " ORDER BY id;").c_str()) != 0) {
+        //Before primal_db upgrade has added the table: say so once.
+        fLogOnce("tag_edit:sql", "EDIT  Tag edit requests can't be read: " + std::string(mysql_error(mconnect)));
+        return;
+    }
+    if(MYSQL_RES* result = mysql_store_result(mconnect)) {
+        while(MYSQL_ROW row = mysql_fetch_row(result)) {
+            vecRequests.push_back({ fRowStr(row, 0), fRowStr(row, 1), fRowStr(row, 2) });
+        }
+        mysql_free_result(result);
+    }
+    for(const auto& request : vecRequests) {
+        const std::string& strID = request[0];
+        const std::string& strSrc = request[1];
+        const std::string strSrcSql = fSqlStr(mconnect, strSrc, 32);
+        //Claim it, so it is done once.
+        if(mysql_query(mconnect, ("UPDATE tag_edit SET status = 1 WHERE id = " + strID + " AND status = 0;").c_str()) != 0
+           || mysql_affected_rows(mconnect) != 1) {
+            continue;
+        }
+        auto fail = [&](const std::string& strWhy) {
+            fWriteLog(strSrc + " EDIT  Tag edit request " + strID + " failed: " + strWhy, "/var/log/primal/primal.log");
+            mysql_query(mconnect, ("UPDATE tag_edit SET status = 3, tdone = NOW(), message = " + fSqlStr(mconnect, strWhy, 256)
+                                   + " WHERE id = " + strID + ";").c_str());
+        };
+        auto done = [&](const std::string& strDraft, const std::string& strMessage) {
+            mysql_query(mconnect, ("UPDATE tag_edit SET status = 2, tdone = NOW(), draft_puid = " + fSqlStr(mconnect, strDraft, 32) + ", message = "
+                                   + fSqlStr(mconnect, strMessage, 256) + " WHERE id = " + strID + ";").c_str());
+        };
+
+        //Delete an unsent edited copy.
+        if(request[2] == "2") {
+            std::string strWhy;
+            if(!fIsEditDraft(mconnect, strSrc)) {
+                fail("only an edited copy that hasn't been sent can be deleted.");
+            } else if(fScalar(mconnect, "SELECT COUNT(*) FROM tag_edit WHERE status < 2 AND id <> " + strID + " AND (puid = " + strSrcSql
+                              + " OR draft_puid = " + strSrcSql + ");") != "0") {
+                fail("another request for this copy is waiting.");
+            } else if(!fRemoveEditCopy(mconnect, strSrc, strWhy)) {
+                fail("removing the copy failed: " + strWhy);
+            } else {
+                fWriteLog(strSrc + " EDIT  Edited copy deleted (request " + strID + ").", "/var/log/primal/primal.log");
+                done(strSrc, "Deleted.");
+            }
+            continue;
+        }
+
+        //The changes, checked again.
+        std::vector<std::vector<std::string>> vecChanges;
+        if(!fQueryRows(mconnect, "SELECT id, tag, scope, seriuid, sopiuid, new_value FROM tag_edit_change WHERE edit_id = " + strID + " ORDER BY id;", vecChanges)
+           || vecChanges.empty()) {
+            fail("the request has no changes.");
+            continue;
+        }
+        struct Change {
+            std::string strRowID, strTag, strSeries, strSOP, strValue, strOld;
+            int intScope = 1;
+            DcmTagKey key;
+            DcmEVR evr = EVR_UNKNOWN;
+            int intImages = 0;
+            bool bNonAscii = false;
+        };
+        std::vector<Change> vecChange;
+        std::string strWhy;
+        for(const auto& vecRow : vecChanges) {
+            Change c;
+            c.strRowID = vecRow[0];
+            c.strTag = vecRow[1];
+            c.intScope = std::atoi(vecRow[2].c_str());
+            c.strSeries = vecRow[3];
+            c.strSOP = vecRow[4];
+            c.strValue = vecRow[5];
+            if(!fTagEditTag(c.strTag, c.key, c.evr, strWhy) || !fTagEditValue(c.evr, c.strValue, strWhy)) {
+                strWhy = c.strTag + ": " + strWhy;
+                break;
+            }
+            if(c.intScope < 1 || c.intScope > 3 || (c.intScope == 2 && c.strSeries.empty()) || (c.intScope == 3 && c.strSOP.empty())) {
+                strWhy = c.strTag + ": the change has no valid scope.";
+                break;
+            }
+            c.bNonAscii = std::any_of(c.strValue.begin(), c.strValue.end(), [](unsigned char ch) { return ch >= 0x80; });
+            vecChange.push_back(c);
+        }
+        if(!strWhy.empty()) {
+            fail(strWhy);
+            continue;
+        }
+
+        //Not while the study is still being received or processed.
+        if(fScalar(mconnect, "SELECT COUNT(*) FROM receive WHERE puid = " + strSrcSql + " AND servername = " + strServerSql + " AND complete = 0;") != "0"
+           || fScalar(mconnect, "SELECT COUNT(*) FROM process WHERE puid = " + strSrcSql + " AND servername = " + strServerSql + " AND complete = 0;") != "0") {
+            fail("the study is still being received or processed; try again when it is done.");
+            continue;
+        }
+        //The copy to change.
+        std::string strTarget;
+        bool bNewCopy = false;
+        if(fIsEditDraft(mconnect, strSrc)) {
+            strTarget = strSrc;
+        } else {
+            strTarget = fScalar(mconnect, "SELECT r.puid FROM receive r WHERE r.edit_of = " + strSrcSql + " AND r.servername = " + strServerSql
+                                + " AND NOT EXISTS (SELECT 1 FROM send s WHERE s.puid = r.puid) ORDER BY r.id DESC LIMIT 1;");
+            if(strTarget.empty()) {
+                strTarget = fMakeEditCopy(mconnect, strSrc, strWhy);
+                if(strTarget.empty()) {
+                    fail(strWhy);
+                    continue;
+                }
+                bNewCopy = true;
+            }
+        }
+        const std::string strTargetSql = fSqlStr(mconnect, strTarget, 32);
+        auto failCopy = [&](const std::string& strReason) {
+            std::string strIgnore;
+            if(bNewCopy) {
+                fRemoveEditCopy(mconnect, strTarget, strIgnore);
+            }
+            fail(strReason);
+        };
+        if(fScalar(mconnect, "SELECT COUNT(*) FROM image WHERE puid = " + strTargetSql + " AND servername = " + strServerSql
+                   + " AND fkey IS NOT NULL AND fkey <> '' AND fkey <> '0';") != "0") {
+            failCopy("the study's images are stored encrypted, so they can't be edited.");
+            continue;
+        }
+        std::vector<std::vector<std::string>> vecImages;
+        if(!fQueryRows(mconnect, "SELECT CONCAT(ilocation, '/', ifilename), SERIUID, SOPIUID FROM image WHERE puid = " + strTargetSql + " AND servername = "
+                       + strServerSql + " ORDER BY ifilename;", vecImages) || vecImages.empty()) {
+            failCopy("the copy has no images.");
+            continue;
+        }
+
+        //Change each file in memory and save it beside itself; swap them all in only when every one is saved.
+        std::vector<std::pair<fs::path, fs::path>> vecSaved;
+        std::error_code ec;
+        for(const auto& vecImage : vecImages) {
+            std::vector<Change*> vecHere;
+            for(Change& c : vecChange) {
+                if(c.intScope == 1 || (c.intScope == 2 && c.strSeries == vecImage[1]) || (c.intScope == 3 && c.strSOP == vecImage[2])) {
+                    vecHere.push_back(&c);
+                }
+            }
+            if(vecHere.empty()) {
+                continue;
+            }
+            const fs::path filePath = vecImage[0];
+            DcmFileFormat fileFormat;
+            if(!fLoadDcmFile(filePath, fileFormat, strWhy)) {
+                strWhy = filePath.filename().string() + ": " + strWhy;
+                break;
+            }
+            DcmDataset* pDataset = fileFormat.getDataset();
+            OFCondition cond = pDataset->loadAllDataIntoMemory();
+            if(cond.bad()) {
+                strWhy = filePath.filename().string() + ": cannot read the whole file: " + cond.text();
+                break;
+            }
+            std::string strCharset;
+            fGetDcmValue(pDataset, DCM_SpecificCharacterSet, strCharset);
+            for(Change* c : vecHere) {
+                if(c->bNonAscii && strCharset.find("ISO_IR 192") == std::string::npos) {
+                    strWhy = c->strTag + ": the value has characters other than plain ASCII, but " + filePath.filename().string()
+                             + " isn't in UTF-8 (its Specific Character Set is '" + strCharset + "').";
+                    break;
+                }
+                if(c->intImages == 0) {
+                    //The value before, from the first image changed, as UTF-8 (read from a second copy of the file).
+                    DcmFileFormat fileOld;
+                    std::string strIgnore;
+                    if(fLoadDcmFile(filePath, fileOld, strIgnore)) {
+                        fileOld.convertToUTF8();
+                        if(!fGetDcmValue(fileOld.getDataset(), c->key, c->strOld)) {
+                            c->strOld = "(not there)";
+                        }
+                        c->strOld = fValidUtf8(c->strOld);
+                    }
+                }
+                cond = pDataset->putAndInsertString(DcmTag(c->key), c->strValue.c_str(), OFTrue);
+                if(cond.bad()) {
+                    strWhy = c->strTag + ": cannot set it in " + filePath.filename().string() + ": " + cond.text();
+                    break;
+                }
+                c->intImages++;
+            }
+            if(!strWhy.empty()) {
+                break;
+            }
+            const fs::path tmpPath = filePath.string() + ".primaltmp";
+            cond = fileFormat.saveFile(OFFilename(tmpPath.c_str()), EXS_Unknown);
+            if(cond.bad()) {
+                fs::remove(tmpPath, ec);
+                strWhy = filePath.filename().string() + ": cannot save: " + cond.text();
+                break;
+            }
+            vecSaved.emplace_back(tmpPath, filePath);
+        }
+        if(strWhy.empty() && vecSaved.empty()) {
+            strWhy = "no image of the copy matches the changes' series or image.";
+        }
+        if(!strWhy.empty()) {
+            for(const auto& saved : vecSaved) {
+                fs::remove(saved.first, ec);
+            }
+            failCopy(strWhy);
+            continue;
+        }
+        int intSwapped = 0;
+        for(const auto& saved : vecSaved) {
+            fs::rename(saved.first, saved.second, ec);
+            if(ec) {
+                strWhy = saved.second.filename().string() + ": cannot replace the file: " + ec.message();
+                break;
+            }
+            intSwapped++;
+        }
+        if(!strWhy.empty()) {
+            //Some files are changed and some not: keep the copy (never the original) and say so.
+            for(const auto& saved : vecSaved) {
+                fs::remove(saved.first, ec);
+            }
+            fail(strWhy + "  " + std::to_string(intSwapped) + " of " + std::to_string(vecSaved.size()) + " image(s) of " + strTarget
+                 + " were changed; delete that copy and edit again.");
+            continue;
+        }
+
+        //Record what was changed, and make the copy's rows match its files.
+        std::string strList;
+        for(const Change& c : vecChange) {
+            mysql_query(mconnect, ("UPDATE tag_edit_change SET old_value = " + fSqlStr(mconnect, c.strOld, 1000000) + ", images = " + std::to_string(c.intImages)
+                                   + " WHERE id = " + c.strRowID + ";").c_str());
+            strList += (strList.empty() ? "" : ", ") + c.strTag + " '" + fTrunc(c.strOld, 64) + "' -> '" + fTrunc(c.strValue, 64) + "' ("
+                       + std::to_string(c.intImages) + " image(s))";
+        }
+        std::string strMessage = std::to_string(vecSaved.size()) + " image(s) changed.";
+        if(!fRecordEditCopy(mconnect, strTarget, strWhy)) {
+            strMessage += "  The study list may still show the old values: " + strWhy;
+            fWriteLog(strTarget + " EDIT  " + strWhy, "/var/log/primal/primal.log");
+        }
+        fWriteLog(strTarget + " EDIT  Request " + strID + " by " + fScalar(mconnect, "SELECT requested_by FROM tag_edit WHERE id = " + strID + ";")
+                  + (strTarget == strSrc ? "" : " (on " + strSrc + ")") + ": " + strList + ".", "/var/log/primal/primal.log");
+        done(strTarget, strMessage);
     }
 }
 

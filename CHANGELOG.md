@@ -43,6 +43,60 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.02.00 (2026-12-11)
+
+- DICOM tags can be edited from the study page (new tagedit.php 1.00.00; an Edit tags button on
+  resend.php 1.03.00, also beside an image's header dump), from security level 240 up, so editing can
+  be allowed without Setup (250).  The page shows the common tags (patient name, ID, birth date and
+  sex, accession number, study and series descriptions, referring physician); Show all editable adds
+  every other tag of the image that can be edited.  Each value is checked against its VR on the page
+  and again by prim_server.  UIDs, sequences, private tags, binary data, the file meta header and
+  Specific Character Set can't be edited, nor can encrypted images.  The common tags apply to the whole
+  study, except Series Description, which applies to its series; any other tag applies to the whole
+  study, the series or the image, as picked.
+- An edit never changes the study it is made on.  prim_server (4.10.00) on the server that holds the
+  study copies it under a new PRIMAL ID, an edited copy (sender EDIT), and changes the copy; every file
+  is changed or none is.  Until the copy is sent, further edits change that same copy (and the original's
+  page points to it), so repeated edits don't fill the server with copies; an unsent copy can also be
+  deleted.  Once it is sent it is locked, and an edit makes a new copy from it.  An edited copy isn't
+  processed by the rules (its Reprocess button is off until it is sent): it is sent only to the
+  destinations picked on its page.  It has its own
+  patient and study rows, so the study list shows the new values for the copy and the old ones for the
+  original.  Each edit is listed on the page with who made it and the values before and after.
+- The study page sends to several destinations at once: tick them and Send to selected (it was one
+  Send button per destination).
+- add_user.php (2.99.03) says what levels 240 and 250 allow.
+
+### Database
+
+DBVER 8 (`db/008.sql`, install.sql 1.07.00, PRIMAL_DBVER in functions.php 1.00.24): adds `receive.edit_of`, `study.edit_puid` (now part of
+the study table's primary key, so an edited copy can have its own row), and the tables `tag_edit`
+(the requests) and `tag_edit_change` (each tag changed, with the values before and after).
+
+## 5.01.01 (2026-12-11)
+
+- Pages opened over https now stay on https (issue #11): the redirects after adding or editing a
+  user and the Reset Password, Hide, Unhide, Up and Down links no longer build `http://` addresses
+  (add_user.php 2.99.02, update_user.php 1.01.03, options.php 1.01.01).  The options page's column
+  links also drop an `e=` value that was always empty and never read.
+- A new user's study list is shorter: End Receive, Start and End Process, Start and End Send, and
+  PRIMAL ID start hidden (index.php 1.04.02).  Each can be shown again on the Options page; users who
+  already have column settings keep them.
+- The study list has a toolbar above it (index.php 1.04.03, default.css): Search and Clear, and the
+  search in use, moved up from under the list, and Setup is now a button at the toolbar's right end
+  instead of a small link.
+
+### Database
+
+No new step: the column defaults were added to DBVER 7's step (`db/007.sql`, install.sql), which
+5.01.00 introduced the same day.
+
+### Upgrade notes
+
+- A server already upgraded to 5.01.00 (DBVER 7) doesn't rerun step 7, so new users there still
+  start with every column shown.  To get the shorter list, run the `ALTER TABLE user_columns` at the
+  end of `db/007.sql` once with `mysql primal`.
+
 ## 5.01.00 (2026-12-11)
 
 - New receiver type HL7 (prim_server 4.09.00, setup.php 1.00.28).  An HL7 engine (Mirth Connect or
@@ -63,22 +117,11 @@ finds one.
 - The receiver edit page now keeps the receiver's type selected; before, it always showed Dicom, so
   saving a directory receiver without looking made it a DICOM one.
 - Messages are kept 90 days (`hl7_keep_days` in the config table; 0 keeps them).
-- Pages opened over https now stay on https (issue #11): the redirects after adding or editing a
-  user and the Reset Password, Hide, Unhide, Up and Down links no longer build `http://` addresses
-  (add_user.php 2.99.02, update_user.php 1.01.03, options.php 1.01.01).  The options page's column
-  links also drop an `e=` value that was always empty and never read.
-- A new user's study list is shorter: End Receive, Start and End Process, Start and End Send, and
-  PRIMAL ID start hidden (index.php 1.04.02).  Each can be shown again on the Options page; users who
-  already have column settings keep them.
-- The study list has a toolbar above it (index.php 1.04.03, default.css): Search and Clear, and the
-  search in use, moved up from under the list, and Setup is now a button at the toolbar's right end
-  instead of a small link.
 
 ### Database
 
 DBVER 7 (`db/007.sql`, install.sql 1.06.00): adds `mirth_primal.hl7_msg` (the inbox), `hl7msg`
-(PRIMAL's record of each message) and the config row `hl7_keep_days`, and makes `user_columns`
-hide the six columns above by default.  On a server with HL7
+(PRIMAL's record of each message) and the config row `hl7_keep_days`.  On a server with HL7
 receivers, prim_server also creates `mirth_primal.hl7_msg` on its own machine's database server
 if it is missing, since that may not be the primal database's server.
 

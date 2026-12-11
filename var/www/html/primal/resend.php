@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.02.00
-	//2026-12-09
+	//Version 1.03.00
+	//2026-12-11
 	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
 	//package files, and resending it to a destination.  Everything comes from the database; the old
 	///etc/primal/primal.conf is not used.  A resend is a send row with complete = 6, which the prim_server
@@ -60,7 +60,7 @@ if(!preg_match('/^[0-9A-Za-z][0-9A-Za-z_.-]{0,31}$/', $strPUID)) {
 $strPUIDq = fQ($strPUID);
 
 //The study, as received.
-$arrStudy = fRows("SELECT r.servername, r.tstartrec, r.tendrec, r.rec_images, r.senderAET, r.reprocess_of, r.complete AS rcomplete,"
+$arrStudy = fRows("SELECT r.servername, r.tstartrec, r.tendrec, r.rec_images, r.senderAET, r.reprocess_of, r.edit_of, r.complete AS rcomplete,"
 	. " p.tstartproc, p.tendproc, p.perror, p.complete AS pcomplete,"
 	. " t.StudyDesc, t.SIUID, t.AccessionNum, t.StudyDate, t.org, a.pname, a.pid, a.dob"
 	. " FROM receive r LEFT JOIN process p ON p.puid = r.puid AND p.servername = r.servername"
@@ -92,25 +92,48 @@ if(empty($study) && empty($arrLoc)) {
 	$strError = "This study's DICOM files are no longer stored on " . fH($strStudyServer != "" ? $strStudyServer : "this server") . ", so it can't be resent or viewed.";
 }
 
-//Resend to a destination (a form post, so reloading the page doesn't queue it again).
-if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['resend']) && isset($_POST['dest']) && ctype_digit((string)$_POST['dest'])) {
-	if($strError == "") {
+//An edited copy (tagedit.php) that hasn't been sent yet: it is sent only from here, and editing it changes it
+//directly.  Once a send is queued it is locked: a further edit makes a new copy.
+$bEditCopy = ((string)($study['edit_of'] ?? "") != "");
+$arrSendCount = fRows("SELECT COUNT(*) AS n FROM send WHERE puid = " . $strPUIDq . ";");
+$bEditDraft = $bEditCopy && (int)($arrSendCount[0]['n'] ?? 0) == 0;
+$arrTagWaiting = fRows("SELECT id FROM tag_edit WHERE status < 2 AND (puid = " . $strPUIDq . " OR draft_puid = " . $strPUIDq . ") LIMIT 1;");
+
+//Send to the destinations ticked (a form post, so reloading the page doesn't queue it again).
+if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['resend'])) {
+	$arrPicked = [];
+	foreach((isset($_POST['dests']) && is_array($_POST['dests'])) ? $_POST['dests'] : [] as $strDest) {
+		if(ctype_digit((string)$strDest)) {
+			$arrPicked[(int)$strDest] = true;
+		}
+	}
+	if($strError == "" && empty($arrPicked)) {
+		$strError = "Tick the destinations to send to first.";
+	} elseif($strError == "" && !empty($arrTagWaiting)) {
+		$strError = "An edit of this study is being applied; send it once that is done.";
+	} elseif($strError == "") {
 		$strStudyOrg = $study['org'] ?? substr((string)($study['AccessionNum'] ?? ""), -3);
-		$arrDest = fRows("SELECT conf_send_id, send_name FROM conf_send WHERE conf_send_id = " . (int)$_POST['dest'] . " AND active = 1 AND send_org = " . fQ($strStudyOrg) . ";");
-		if(empty($arrDest)) {
-			$strError = "Error:  That destination doesn't exist, isn't active, or isn't for this study's organization.";
+		$arrDest = fRows("SELECT conf_send_id, send_name FROM conf_send WHERE conf_send_id IN (" . implode(',', array_keys($arrPicked)) . ")"
+			. " AND active = 1 AND send_org = " . fQ($strStudyOrg) . " ORDER BY send_order, send_name;");
+		if(count($arrDest) != count($arrPicked)) {
+			$strError = "Error:  A destination ticked doesn't exist, isn't active, or isn't for this study's organization.  Nothing was queued.";
 		} else {
 			$arrCount = fRows("SELECT COUNT(*) AS n FROM image WHERE puid = " . $strPUIDq . ";");
 			$strServer = ($strStudyServer != "") ? $strStudyServer : fPrimalServerName();
-			$strQuery = "INSERT INTO send SET puid = " . $strPUIDq . ", servername = " . fQ($strServer)
-				. ", tdestnum = " . (int)$arrDest[0]['conf_send_id'] . ", tdest = " . fQ($arrDest[0]['send_name'])
-				. ", slocation = " . fQ($strLocation)
-				. ", tstartsend = NOW(), timages = " . (int)($arrCount[0]['n'] ?? 0) . ", complete = 6;";
-			if($conn->query($strQuery) === true) {
-				header("Location: resend.php?p=" . urlencode($strPUID) . "&q=" . (int)$arrDest[0]['conf_send_id']);
+			$conn->begin_transaction();
+			$bOK = true;
+			foreach($arrDest as $dest) {
+				$bOK = $bOK && $conn->query("INSERT INTO send SET puid = " . $strPUIDq . ", servername = " . fQ($strServer)
+					. ", tdestnum = " . (int)$dest['conf_send_id'] . ", tdest = " . fQ($dest['send_name'])
+					. ", slocation = " . fQ($strLocation)
+					. ", tstartsend = NOW(), timages = " . (int)($arrCount[0]['n'] ?? 0) . ", complete = 6;") === true;
+			}
+			if($bOK && $conn->commit()) {
+				header("Location: resend.php?p=" . urlencode($strPUID) . "&q=" . implode('.', array_column($arrDest, 'conf_send_id')));
 				exit();
 			}
-			$strError = "Error:  The resend could not be queued: " . fH($conn->error);
+			$conn->rollback();
+			$strError = "Error:  The send could not be queued: " . fH($conn->error);
 		}
 	}
 }
@@ -126,6 +149,8 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['reprocess'])) {
 			$strError = "This study is still being received or processed; it can be reprocessed once that is done.";
 		} elseif(!empty($arrWaiting)) {
 			$strError = "A reprocess of this study is already waiting.";
+		} elseif($bEditDraft) {
+			$strError = "An edited copy that hasn't been sent isn't processed: send it to the destinations it should go to.";
 		} else {
 			$strServer = ($strStudyServer != "") ? $strStudyServer : fPrimalServerName();
 			$strQuery = "INSERT INTO reprocess SET puid = " . $strPUIDq . ", servername = " . fQ($strServer)
@@ -142,9 +167,10 @@ if(isset($_GET['r'])) {
 	$strMessage = "Queued for reprocessing.  " . fH($strStudyServer != "" ? $strStudyServer : "prim_server")
 		. " copies the study under a new PRIMAL ID within a few seconds; it is listed under Reprocessing below.";
 }
-if(isset($_GET['q']) && ctype_digit((string)$_GET['q'])) {
-	$arrDest = fRows("SELECT send_name FROM conf_send WHERE conf_send_id = " . (int)$_GET['q'] . ";");
-	$strMessage = "Queued for resend to " . fH($arrDest[0]['send_name'] ?? ("destination " . (int)$_GET['q']))
+if(isset($_GET['q']) && preg_match('/^[0-9]{1,10}(\.[0-9]{1,10}){0,99}$/', (string)$_GET['q'])) {
+	$arrIDs = array_map('intval', explode('.', $_GET['q']));
+	$arrNames = array_column(fRows("SELECT send_name FROM conf_send WHERE conf_send_id IN (" . implode(',', $arrIDs) . ") ORDER BY send_order, send_name;"), 'send_name');
+	$strMessage = "Queued to send to " . fH(!empty($arrNames) ? implode(', ', $arrNames) : "the destinations picked")
 		. ".  " . fH($strStudyServer != "" ? $strStudyServer : "prim_server") . " sends it within a few seconds; see Send history.";
 }
 
@@ -181,6 +207,10 @@ if(!empty($study['reprocess_of'])) {
 	echo '<tr><td>Reprocessed From</td><td align="left"><a href="resend.php?p=' . urlencode($study['reprocess_of']) . '">'
 		. fH($study['reprocess_of']) . '</a></td></tr>';
 }
+if($bEditCopy) {
+	echo '<tr><td>Edited From</td><td align="left"><a href="resend.php?p=' . urlencode($study['edit_of']) . '">'
+		. fH($study['edit_of']) . '</a></td></tr>';
+}
 if($bHaveFiles && $bThisServer && is_file($strLocation . "/payload.json")) {
 	echo '<tr><td>JSON File</td><td align="left"><a href="' . $strBase . '&j=1">View</a></td></tr>';
 }
@@ -188,6 +218,30 @@ if($bHaveFiles && $bThisServer && is_file($strLocation . "/package.conf")) {
 	echo '<tr><td>PKG File</td><td align="left"><a href="' . $strBase . '&k=1">View</a></td></tr>';
 }
 echo '</table><br>';
+
+//Tag editing (tagedit.php), from security level 240: this study's state, its edited copies, and the button.
+$bCanEdit = (int)($_SESSION['login_sec_level'] ?? 0) >= 240;
+if($bEditDraft) {
+	echo '<h3>This is an edited copy of ' . fH($study['edit_of']) . ' that hasn\'t been sent.  It isn\'t processed by the rules:'
+		. ' tick the destinations below and Send to selected.  Until it is sent, edits change this copy.</h3>';
+} elseif($bEditCopy) {
+	echo '<p>This edited copy of ' . fH($study['edit_of']) . ' has been sent, so a further edit makes a new copy of it.</p>';
+}
+$arrCopies = fRows("SELECT r.puid, (SELECT COUNT(*) FROM send s WHERE s.puid = r.puid) AS sends FROM receive r WHERE r.edit_of = " . $strPUIDq . " ORDER BY r.id;");
+if($bCanEdit || !empty($arrCopies)) {
+	echo '<table border="1"><tr><th colspan="2">Tag edits</th></tr>';
+	foreach($arrCopies as $copy) {
+		echo '<tr><td>Edited copy</td><td align="left"><a href="resend.php?p=' . urlencode($copy['puid']) . '">' . fH($copy['puid']) . '</a> '
+			. ((int)$copy['sends'] == 0 ? '(not sent yet)' : '(sent)') . '</td></tr>';
+	}
+	if($bCanEdit && $bHaveFiles && $bThisServer) {
+		echo '<tr><td colspan="2" style="text-align:left"><a class="button" href="tagedit.php?p=' . urlencode($strPUID) . '">Edit tags</a>'
+			. ($bEditDraft ? '' : ' <small>Edits are made to a copy; this study isn\'t changed.</small>') . '</td></tr>';
+	} elseif($bCanEdit && $bHaveFiles) {
+		echo '<tr><td colspan="2" style="text-align:left"><small>Open this page on ' . fH($strStudyServer) . ' to edit its tags.</small></td></tr>';
+	}
+	echo '</table><br>';
+}
 
 if($strMessage != "") {
 	echo '<h3>' . $strMessage . '</h3>';
@@ -223,15 +277,22 @@ if($bHaveFiles) {
 		$strDestNote = "No active destination has organization " . fH($strOrg != "" ? $strOrg : "(none)") . ", the study's organization (the end of its accession number).  prim_server resends only to destinations of the study's organization.";
 	}
 	echo '<form action="' . $strBase . '" method="post">';
-	echo '<table border="1"><tr><th colspan="6">Resend</th></tr>';
-	echo '<tr><th>Destination</th><th>AEC</th><th>Hostname/IP</th><th>Port</th><th>Compression Level</th><th>Action</th></tr>';
+	echo '<table border="1"><tr><th colspan="6">' . ($bEditDraft ? 'Send' : 'Resend') . '</th></tr>';
+	echo '<tr><th>Send</th><th>Destination</th><th>AEC</th><th>Hostname/IP</th><th>Port</th><th>Compression Level</th></tr>';
 	if(empty($arrDests)) {
-		echo '<tr><td colspan="6">No active destinations to resend to.</td></tr>';
+		echo '<tr><td colspan="6">No active destinations to send to.</td></tr>';
 	}
 	foreach($arrDests as $row) {
-		echo '<tr><td>' . fH($row['send_name']) . '</td><td>' . fH($row['send_aec']) . '</td><td>' . fH($row['send_hip']) . '</td><td>'
-			. fH($row['send_port']) . '</td><td>' . fH($row['send_comp_level']) . '</td>'
-			. '<td><button type="submit" name="dest" value="' . (int)$row['conf_send_id'] . '">Send</button></td></tr>';
+		$strBox = 'dest' . (int)$row['conf_send_id'];
+		echo '<tr><td><input type="checkbox" name="dests[]" id="' . $strBox . '" value="' . (int)$row['conf_send_id'] . '"></td>'
+			. '<td><label for="' . $strBox . '">' . fH($row['send_name']) . '</label></td><td>' . fH($row['send_aec']) . '</td><td>' . fH($row['send_hip']) . '</td><td>'
+			. fH($row['send_port']) . '</td><td>' . fH($row['send_comp_level']) . '</td></tr>';
+	}
+	if(!empty($arrDests)) {
+		echo '<tr><td colspan="6" style="text-align:left"><button type="submit" name="send" value="1"'
+			. ($bEditDraft ? ' onclick="return confirm(\'Send this edited copy?  Once it is sent, a further edit makes a new copy.\');"' : '')
+			. '>Send to selected</button>'
+			. ($bEditDraft ? ' <small>Sending locks this copy: a further edit makes a new copy.</small>' : '') . '</td></tr>';
 	}
 	echo '</table>';
 	echo '<input type="hidden" name="resend" value="1">';
@@ -262,7 +323,8 @@ if($bHaveFiles || !empty($arrReproc)) {
 			. fH($strState) . '</td><td>' . $strNew . '</td></tr>';
 	}
 	if($bHaveFiles) {
-		$strNote = $bBusy ? 'The study is still being received or processed.' : (!empty($arrWaiting) ? 'A reprocess is waiting.' : '');
+		$strNote = $bBusy ? 'The study is still being received or processed.' : (!empty($arrWaiting) ? 'A reprocess is waiting.'
+			: ($bEditDraft ? 'An edited copy that hasn\'t been sent isn\'t processed; send it below.' : ''));
 		echo '<tr><td colspan="5" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>'
 			. 'Reprocess copies the study\'s images, as they are now, under a new PRIMAL ID, and runs that through the receiver\'s rules'
 			. ' and sends it again, like a new receive.  Nothing earlier processing did is undone, and this PRIMAL ID is unchanged.</small></div></td></tr>';
@@ -357,7 +419,9 @@ if(!$bHaveFiles || !$bThisServer) {
 		} elseif($strDump != "") {
 			$arrOut = [];
 			exec(PRIMAL_BIN . "/dcmdump " . escapeshellarg($strFile) . " 2>&1", $arrOut, $intRet);
-			$strPanel .= '<pre>' . fH(implode("\n", $arrOut)) . '</pre><a href="' . $strBase . '&e=' . urlencode($strOpen) . '">Back</a><br><br>';
+			$strPanel .= '<pre>' . fH(implode("\n", $arrOut)) . '</pre><a href="' . $strBase . '&e=' . urlencode($strOpen) . '">Back</a>'
+				. ((int)($_SESSION['login_sec_level'] ?? 0) >= 240 ? '  <a class="button" href="tagedit.php?p=' . urlencode($strPUID) . '&s=' . urlencode($strSOP) . '">Edit tags</a>' : '')
+				. '<br><br>';
 		} else {
 			//Converted to a temporary JPEG, sent inline and deleted: no copies of patient images are left behind.
 			$strJpg = tempnam(sys_get_temp_dir(), 'primal');

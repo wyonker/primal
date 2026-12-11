@@ -1,5 +1,5 @@
 <?php
-    //Version 2.99.02
+    //Version 2.99.03
     //Build 2
     //2026-12-11
     //License GPLv3
@@ -231,7 +231,7 @@ echo '</table><br>';
 echo 'Active should be -1 to force the user to change their password<br>';
 echo '0 for an inactive account (user can not log in)<br>';
 echo '1 for an active account<br>';
-echo 'Their security level must be less than or equal to your security level.  The higher the security level, the more permissions the user has.  A user with a higher security level than you will not be able to be modified or added by you.<br>';
+echo 'Their security level must be less than or equal to your security level.  The higher the security level, the more permissions the user has.  A user with a higher security level than you will not be able to be modified or added by you.  240 and up can edit DICOM tags (as an edited copy); 250 and up can use Setup.<br>';
 echo '<br><button type="submit" name="submit">Add</button>';
 echo '<button type="submit" name="reset">Clear</button>';
 echo '<button type="submit" name="cancel">Cancel</button>';
