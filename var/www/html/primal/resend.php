@@ -1,12 +1,14 @@
 <?php
 	//License GPLv3
-	//Version 1.03.00
-	//2026-12-11
+	//Version 1.04.00
+	//2026-12-14
 	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
 	//package files, and resending it to a destination.  Everything comes from the database; the old
 	///etc/primal/primal.conf is not used.  A resend is a send row with complete = 6, which the prim_server
 	//that holds the study (image.servername) sends from the study's folder.  Reprocess is a reprocess row, which that
 	//prim_server turns into a copy of the study under a new PRIMAL ID (receive.reprocess_of) and processes again.
+	//Anonymize (security level 240) is a tag_edit row with action 3, which that prim_server turns into an
+	//anonymized copy (receive.anon_of), not sent until someone sends it from its page.
 	session_start();
 	header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
 	header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -60,7 +62,7 @@ if(!preg_match('/^[0-9A-Za-z][0-9A-Za-z_.-]{0,31}$/', $strPUID)) {
 $strPUIDq = fQ($strPUID);
 
 //The study, as received.
-$arrStudy = fRows("SELECT r.servername, r.tstartrec, r.tendrec, r.rec_images, r.senderAET, r.reprocess_of, r.edit_of, r.complete AS rcomplete,"
+$arrStudy = fRows("SELECT r.servername, r.tstartrec, r.tendrec, r.rec_images, r.senderAET, r.reprocess_of, r.edit_of, r.anon_of, r.complete AS rcomplete,"
 	. " p.tstartproc, p.tendproc, p.perror, p.complete AS pcomplete,"
 	. " t.StudyDesc, t.SIUID, t.AccessionNum, t.StudyDate, t.org, a.pname, a.pid, a.dob"
 	. " FROM receive r LEFT JOIN process p ON p.puid = r.puid AND p.servername = r.servername"
@@ -92,12 +94,47 @@ if(empty($study) && empty($arrLoc)) {
 	$strError = "This study's DICOM files are no longer stored on " . fH($strStudyServer != "" ? $strStudyServer : "this server") . ", so it can't be resent or viewed.";
 }
 
-//An edited copy (tagedit.php) that hasn't been sent yet: it is sent only from here, and editing it changes it
-//directly.  Once a send is queued it is locked: a further edit makes a new copy.
+//An edited copy (tagedit.php) or anonymized copy that hasn't been sent yet: it is sent only from here, and
+//editing it changes it directly.  Once a send is queued it is locked: a further edit makes a new copy.
 $bEditCopy = ((string)($study['edit_of'] ?? "") != "");
+$bAnonCopy = ((string)($study['anon_of'] ?? "") != "");
+$strCopyOf = $bEditCopy ? $study['edit_of'] : ($bAnonCopy ? $study['anon_of'] : "");
+$strCopyKind = $bEditCopy ? "edited" : "anonymized";
 $arrSendCount = fRows("SELECT COUNT(*) AS n FROM send WHERE puid = " . $strPUIDq . ";");
-$bEditDraft = $bEditCopy && (int)($arrSendCount[0]['n'] ?? 0) == 0;
+$bEditDraft = ($bEditCopy || $bAnonCopy) && (int)($arrSendCount[0]['n'] ?? 0) == 0;
 $arrTagWaiting = fRows("SELECT id FROM tag_edit WHERE status < 2 AND (puid = " . $strPUIDq . " OR draft_puid = " . $strPUIDq . ") LIMIT 1;");
+$bCanEdit = (int)($_SESSION['login_sec_level'] ?? 0) >= 240;
+
+//Anonymize (a form post): queue a tag_edit request with action 3 and the options picked.
+if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['anonymize'])) {
+	$strDates = (string)($_POST['anon_dates'] ?? 'blank');
+	if(!$bCanEdit) {
+		$strError = "Anonymizing needs security level 240 or higher.";
+	} elseif($strError == "" && !in_array($strDates, ['blank', 'keep', 'shift'], true)) {
+		$strError = "Pick what to do with the dates.";
+	} elseif($strError == "" && !$bThisServer) {
+		$strError = "This study's files are on " . fH($strStudyServer) . ": open this page there to anonymize it.";
+	} elseif($strError == "" && (((int)($study['rcomplete'] ?? 1) == 0) || (isset($study['pcomplete']) && $study['pcomplete'] !== null && (int)$study['pcomplete'] == 0))) {
+		$strError = "This study is still being received or processed; it can be anonymized once that is done.";
+	} elseif($strError == "" && !empty($arrTagWaiting)) {
+		$strError = "A request for this study is already waiting.";
+	} elseif($strError == "") {
+		$strOptions = "dates=" . $strDates . " private=" . (isset($_POST['anon_private']) ? "keep" : "remove")
+			. " patient=" . (isset($_POST['anon_patient']) ? "keep" : "remove") . " descriptions=" . (isset($_POST['anon_desc']) ? "clean" : "remove");
+		$strServer = ($strStudyServer != "") ? $strStudyServer : fPrimalServerName();
+		if($conn->query("INSERT INTO tag_edit SET puid = " . $strPUIDq . ", servername = " . fQ($strServer) . ", action = 3, options = " . fQ($strOptions)
+			. ", trequest = NOW(), requested_by = " . fQ(substr((string)($_SESSION['loginid'] ?? ""), 0, 128)) . ", status = 0;") === true) {
+			header("Location: resend.php?p=" . urlencode($strPUID) . "&a=" . (int)$conn->insert_id);
+			exit();
+		}
+		$strError = "Error:  The request could not be queued: " . fH($conn->error);
+	}
+}
+//The anonymize request just made: its result once prim_server has done it.
+$arrAnonJust = [];
+if(isset($_GET['a']) && ctype_digit((string)$_GET['a'])) {
+	$arrAnonJust = fRows("SELECT status, draft_puid, message FROM tag_edit WHERE id = " . (int)$_GET['a'] . " AND puid = " . $strPUIDq . " AND action = 3;");
+}
 
 //Send to the destinations ticked (a form post, so reloading the page doesn't queue it again).
 if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['resend'])) {
@@ -150,7 +187,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['reprocess'])) {
 		} elseif(!empty($arrWaiting)) {
 			$strError = "A reprocess of this study is already waiting.";
 		} elseif($bEditDraft) {
-			$strError = "An edited copy that hasn't been sent isn't processed: send it to the destinations it should go to.";
+			$strError = "An " . $strCopyKind . " copy that hasn't been sent isn't processed: send it to the destinations it should go to.";
 		} else {
 			$strServer = ($strStudyServer != "") ? $strStudyServer : fPrimalServerName();
 			$strQuery = "INSERT INTO reprocess SET puid = " . $strPUIDq . ", servername = " . fQ($strServer)
@@ -174,6 +211,7 @@ if(isset($_GET['q']) && preg_match('/^[0-9]{1,10}(\.[0-9]{1,10}){0,99}$/', (stri
 		. ".  " . fH($strStudyServer != "" ? $strStudyServer : "prim_server") . " sends it within a few seconds; see Send history.";
 }
 
+$strRefresh = (!empty($arrAnonJust) && (int)$arrAnonJust[0]['status'] < 2) ? '<meta http-equiv="refresh" content="3">' : '';
 echo <<<EOT
 <HTML>
 <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
@@ -182,6 +220,7 @@ echo <<<EOT
 	<!-- Written by Will Yonker-->
 	<TITLE>PRIMAL Web Interface</TITLE>
 	<link rel="stylesheet" href="default.css">
+	$strRefresh
 </HEAD>
 <BODY>
 EOT;
@@ -207,9 +246,9 @@ if(!empty($study['reprocess_of'])) {
 	echo '<tr><td>Reprocessed From</td><td align="left"><a href="resend.php?p=' . urlencode($study['reprocess_of']) . '">'
 		. fH($study['reprocess_of']) . '</a></td></tr>';
 }
-if($bEditCopy) {
-	echo '<tr><td>Edited From</td><td align="left"><a href="resend.php?p=' . urlencode($study['edit_of']) . '">'
-		. fH($study['edit_of']) . '</a></td></tr>';
+if($bEditCopy || $bAnonCopy) {
+	echo '<tr><td>' . ($bEditCopy ? 'Edited From' : 'Anonymized From') . '</td><td align="left"><a href="resend.php?p=' . urlencode($strCopyOf) . '">'
+		. fH($strCopyOf) . '</a></td></tr>';
 }
 if($bHaveFiles && $bThisServer && is_file($strLocation . "/payload.json")) {
 	echo '<tr><td>JSON File</td><td align="left"><a href="' . $strBase . '&j=1">View</a></td></tr>';
@@ -219,13 +258,20 @@ if($bHaveFiles && $bThisServer && is_file($strLocation . "/package.conf")) {
 }
 echo '</table><br>';
 
-//Tag editing (tagedit.php), from security level 240: this study's state, its edited copies, and the button.
-$bCanEdit = (int)($_SESSION['login_sec_level'] ?? 0) >= 240;
+//Tag editing (tagedit.php) and anonymizing, from security level 240: this study's state, its copies, and the buttons.
 if($bEditDraft) {
-	echo '<h3>This is an edited copy of ' . fH($study['edit_of']) . ' that hasn\'t been sent.  It isn\'t processed by the rules:'
+	echo '<h3>This is an ' . $strCopyKind . ' copy of ' . fH($strCopyOf) . ' that hasn\'t been sent.  It isn\'t processed by the rules:'
 		. ' tick the destinations below and Send to selected.  Until it is sent, edits change this copy.</h3>';
-} elseif($bEditCopy) {
-	echo '<p>This edited copy of ' . fH($study['edit_of']) . ' has been sent, so a further edit makes a new copy of it.</p>';
+} elseif($bEditCopy || $bAnonCopy) {
+	echo '<p>This ' . $strCopyKind . ' copy of ' . fH($strCopyOf) . ' has been sent, so a further edit makes a new copy of it.</p>';
+}
+if($bAnonCopy) {
+	//The warning from when it was made (images that may have details burned into the pixels).
+	$arrMade = fRows("SELECT message FROM tag_edit WHERE action = 3 AND status = 2 AND draft_puid = " . $strPUIDq . " ORDER BY id DESC LIMIT 1;");
+	$strMade = (string)($arrMade[0]['message'] ?? '');
+	if(stripos($strMade, 'burned') !== false) {
+		echo '<h3 style="color:#c00">' . fH($strMade) . '</h3><p>The pixel data isn\'t changed by anonymizing.  View the images (below) before sending this copy.</p>';
+	}
 }
 $arrCopies = fRows("SELECT r.puid, (SELECT COUNT(*) FROM send s WHERE s.puid = r.puid) AS sends FROM receive r WHERE r.edit_of = " . $strPUIDq . " ORDER BY r.id;");
 if($bCanEdit || !empty($arrCopies)) {
@@ -241,6 +287,60 @@ if($bCanEdit || !empty($arrCopies)) {
 		echo '<tr><td colspan="2" style="text-align:left"><small>Open this page on ' . fH($strStudyServer) . ' to edit its tags.</small></td></tr>';
 	}
 	echo '</table><br>';
+}
+
+//Anonymizing: the anonymized copies made from this study (by the button or a rule), and the button.
+$arrAnon = fRows("SELECT t.id, t.options, t.trequest, t.requested_by, t.status, t.draft_puid, t.message,"
+	. " (SELECT COUNT(*) FROM send s WHERE s.puid = t.draft_puid) AS sends FROM tag_edit t WHERE t.action = 3 AND t.puid = " . $strPUIDq . " ORDER BY t.id;");
+if(!empty($arrAnonJust)) {
+	$just = $arrAnonJust[0];
+	if((int)$just['status'] < 2) {
+		echo '<h3>Anonymizing...  This page refreshes until it is done.</h3>';
+	} elseif((int)$just['status'] == 2) {
+		echo '<h3' . (stripos((string)$just['message'], 'burned') !== false ? ' style="color:#c00"' : '') . '>Anonymized copy <a href="resend.php?p=' . urlencode($just['draft_puid']) . '">'
+			. fH($just['draft_puid']) . '</a> made: ' . fH($just['message']) . '</h3>';
+	} else {
+		echo '<h3>Anonymizing failed: ' . fH($just['message']) . '</h3>';
+	}
+}
+if($bCanEdit || !empty($arrAnon)) {
+	$arrAnonState = [0 => 'Queued', 1 => 'Working', 2 => 'Done', 3 => 'Failed'];
+	echo '<form action="' . $strBase . '" method="post">';
+	echo '<table border="1"><tr><th colspan="5">Anonymize</th></tr>';
+	if(!empty($arrAnon)) {
+		echo '<tr><th>Requested</th><th>By</th><th>Options</th><th>Copy</th><th>Result</th></tr>';
+	}
+	foreach($arrAnon as $row) {
+		$strCopy = '';
+		if((string)$row['draft_puid'] != '') {
+			$strCopy = '<a href="resend.php?p=' . urlencode($row['draft_puid']) . '">' . fH($row['draft_puid']) . '</a> '
+				. ((int)$row['sends'] == 0 ? '(not sent yet)' : '(sent)');
+		}
+		$strState = $arrAnonState[(int)$row['status']] ?? ('State ' . (int)$row['status']);
+		if((int)$row['status'] >= 2 && $row['message'] != '') {
+			$strState .= ': ' . $row['message'];
+		}
+		echo '<tr><td>' . fH($row['trequest']) . '</td><td>' . fH($row['requested_by']) . '</td><td>' . fH($row['options']) . '</td><td>' . $strCopy
+			. '</td><td style="white-space:normal; text-align:left">' . fH($strState) . '</td></tr>';
+	}
+	if($bCanEdit && $bHaveFiles && $bThisServer) {
+		echo '<tr><td colspan="5" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>'
+			. 'Anonymize makes a copy of this study under a new PRIMAL ID with the patient\'s details taken out (DICOM PS3.15 basic profile):'
+			. ' names, IDs, addresses, accession number, institution, physicians and comments removed; a random patient name and ID;'
+			. ' new UIDs.  This study isn\'t changed.  The copy isn\'t sent: look at it, then send it from its page.'
+			. '  The pixel data isn\'t changed: ultrasound, screen captures and other images with text burned in are flagged.</small></div></td></tr>';
+		echo '<tr><td colspan="5" style="text-align:left">Dates: <select name="anon_dates">'
+			. '<option value="blank">Remove</option><option value="shift">Move back a random number of days</option><option value="keep">Keep</option></select>'
+			. ' &nbsp;<label><input type="checkbox" name="anon_patient" value="1"> Keep sex, age, size and weight</label>'
+			. ' &nbsp;<label><input type="checkbox" name="anon_desc" value="1"> Keep descriptions, with names and IDs taken out</label>'
+			. ' &nbsp;<label><input type="checkbox" name="anon_private" value="1"> Keep private tags (they may hold patient details)</label></td></tr>';
+		echo '<tr><td colspan="5" style="text-align:left"><button type="submit" name="anonymize" value="1"'
+			. (!empty($arrTagWaiting) ? ' disabled title="A request for this study is waiting."' : '')
+			. ' onclick="return confirm(\'Make an anonymized copy of this study?\');">Anonymize</button></td></tr>';
+	} elseif($bCanEdit && $bHaveFiles) {
+		echo '<tr><td colspan="5" style="text-align:left"><small>Open this page on ' . fH($strStudyServer) . ' to anonymize it.</small></td></tr>';
+	}
+	echo '</table></form><br>';
 }
 
 if($strMessage != "") {
@@ -290,7 +390,7 @@ if($bHaveFiles) {
 	}
 	if(!empty($arrDests)) {
 		echo '<tr><td colspan="6" style="text-align:left"><button type="submit" name="send" value="1"'
-			. ($bEditDraft ? ' onclick="return confirm(\'Send this edited copy?  Once it is sent, a further edit makes a new copy.\');"' : '')
+			. ($bEditDraft ? ' onclick="return confirm(\'Send this ' . $strCopyKind . ' copy?  Once it is sent, a further edit makes a new copy.\');"' : '')
 			. '>Send to selected</button>'
 			. ($bEditDraft ? ' <small>Sending locks this copy: a further edit makes a new copy.</small>' : '') . '</td></tr>';
 	}
@@ -324,7 +424,7 @@ if($bHaveFiles || !empty($arrReproc)) {
 	}
 	if($bHaveFiles) {
 		$strNote = $bBusy ? 'The study is still being received or processed.' : (!empty($arrWaiting) ? 'A reprocess is waiting.'
-			: ($bEditDraft ? 'An edited copy that hasn\'t been sent isn\'t processed; send it below.' : ''));
+			: ($bEditDraft ? 'An ' . $strCopyKind . ' copy that hasn\'t been sent isn\'t processed; send it below.' : ''));
 		echo '<tr><td colspan="5" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>'
 			. 'Reprocess copies the study\'s images, as they are now, under a new PRIMAL ID, and runs that through the receiver\'s rules'
 			. ' and sends it again, like a new receive.  Nothing earlier processing did is undone, and this PRIMAL ID is unchanged.</small></div></td></tr>';

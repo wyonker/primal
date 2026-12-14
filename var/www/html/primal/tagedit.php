@@ -1,14 +1,15 @@
 <?php
 	//License GPLv3
-	//Version 1.00.00
-	//2026-12-11
+	//Version 1.01.00
+	//2026-12-14
 	//Editing a study's DICOM tags.  An edit never changes the study it is made on: the prim_server that
 	//holds the study copies it under a new PRIMAL ID (an edited copy, receive.edit_of) and changes the copy
 	//(fTagEditRequests).  Until that copy is sent, further edits change the same copy; once it has been
 	//sent, an edit makes a new copy from it.  An edited copy isn't processed by the rules: it is sent only
 	//to the destinations picked on its study page (resend.php).  A common set of tags is shown; "Show all
 	//editable" adds every other tag of the image that can be edited.  Every value is checked against its VR
-	//here and again by prim_server.  Security level 240 and up.
+	//here and again by prim_server.  Security level 240 and up.  An anonymized copy (receive.anon_of) that
+	//hasn't been sent is treated the same way: edits change it directly.
 	session_start();
 	header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
 	header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -224,7 +225,7 @@ if(!empty($arrJust) && (int)$arrJust[0]['action'] == 2 && (int)$arrJust[0]['stat
 	fPage('<h3>The edited copy ' . fH($strPUID) . ' has been deleted.</h3><a href="index.php">Main Page</a>');
 }
 
-$arrStudy = fRows("SELECT r.servername, r.edit_of, r.complete AS rcomplete, p.complete AS pcomplete, t.AccessionNum, a.pname, a.pid"
+$arrStudy = fRows("SELECT r.servername, r.edit_of, r.anon_of, r.complete AS rcomplete, p.complete AS pcomplete, t.AccessionNum, a.pname, a.pid"
 	. " FROM receive r LEFT JOIN process p ON p.puid = r.puid AND p.servername = r.servername"
 	. " LEFT JOIN study t ON t.ID = r.studyID LEFT JOIN patient a ON a.id = r.upid WHERE r.puid = " . $strPUIDq . " LIMIT 1;");
 if(empty($arrStudy)) {
@@ -243,7 +244,7 @@ foreach($arrImages as $image) {
 	}
 }
 $arrSends = fRows("SELECT COUNT(*) AS n FROM send WHERE puid = " . $strPUIDq . ";");
-$bCopy = ((string)$study['edit_of'] != '');
+$bCopy = ((string)$study['edit_of'] != '') || ((string)$study['anon_of'] != '');
 $bDraft = $bCopy && (int)($arrSends[0]['n'] ?? 0) == 0;
 //An unsent edited copy of this study: edit that instead of making another.
 $arrDraftOf = $bDraft ? [] : fRows("SELECT r.puid FROM receive r WHERE r.edit_of = " . $strPUIDq
@@ -390,7 +391,8 @@ echo '<br>';
 echo '<h3>Edit tags: ' . fH($study['pname']) . ' (' . fH($study['pid']) . '), accession ' . fH($study['AccessionNum']) . '</h3>';
 echo '<p>PRIMAL ID <a href="' . fH($strBack) . '">' . fH($strPUID) . '</a>';
 if($bCopy) {
-	echo ', an edited copy of <a href="resend.php?p=' . urlencode($study['edit_of']) . '">' . fH($study['edit_of']) . '</a>';
+	$strFrom = ((string)$study['edit_of'] != '') ? $study['edit_of'] : $study['anon_of'];
+	echo ((string)$study['edit_of'] != '' ? ', an edited copy of ' : ', an anonymized copy of ') . '<a href="resend.php?p=' . urlencode($strFrom) . '">' . fH($strFrom) . '</a>';
 }
 echo '.  <a href="' . fH($strBack) . '">Back to the study</a></p>';
 
@@ -469,12 +471,12 @@ if($strCant != '') {
 	echo '</form>';
 	if($bDraft) {
 		echo '<form action="' . fH($strSelf) . '" method="post"><button type="submit" name="delete" value="1"'
-			. ' onclick="return confirm(\'Delete this edited copy?  Its files and rows are removed; the study it was copied from is not changed.\');">Delete this copy</button></form>';
+			. ' onclick="return confirm(\'Delete this copy?  Its files and rows are removed; the study it was copied from is not changed.\');">Delete this copy</button></form>';
 	}
 }
 
 //The edits made on this study, or that changed it.
-$arrHistory = fRows("SELECT id, puid, action, trequest, requested_by, tdone, status, draft_puid, message FROM tag_edit WHERE puid = " . $strPUIDq
+$arrHistory = fRows("SELECT id, puid, action, options, trequest, requested_by, tdone, status, draft_puid, message FROM tag_edit WHERE puid = " . $strPUIDq
 	. " OR draft_puid = " . $strPUIDq . " ORDER BY id DESC LIMIT 50;");
 if(!empty($arrHistory)) {
 	$arrState = [0 => 'Queued', 1 => 'Working', 2 => 'Done', 3 => 'Failed'];
@@ -483,6 +485,8 @@ if(!empty($arrHistory)) {
 		$strChanges = '';
 		if((int)$row['action'] == 2) {
 			$strChanges = 'Delete the copy';
+		} elseif((int)$row['action'] == 3) {
+			$strChanges = 'Anonymize (' . fH((string)($row['options'] ?? '')) . ')';
 		}
 		foreach(fRows("SELECT tag, scope, old_value, new_value, images FROM tag_edit_change WHERE edit_id = " . (int)$row['id'] . " ORDER BY id;") as $change) {
 			$strChanges .= ($strChanges != '' ? '<br>' : '') . '(' . fH($change['tag']) . ') '
@@ -494,7 +498,7 @@ if(!empty($arrHistory)) {
 		if((int)$row['status'] >= 2 && $row['message'] != '') {
 			$strState .= ': ' . $row['message'];
 		}
-		$strCopy = ((string)$row['draft_puid'] != '' && (int)$row['action'] == 1)
+		$strCopy = ((string)$row['draft_puid'] != '' && ((int)$row['action'] == 1 || (int)$row['action'] == 3))
 			? '<a href="resend.php?p=' . urlencode($row['draft_puid']) . '">' . fH($row['draft_puid']) . '</a>' : '';
 		echo '<tr><td>' . fH($row['trequest']) . '</td><td>' . fH($row['requested_by']) . '</td><td style="white-space:normal; text-align:left">'
 			. fH($strState) . '</td><td>' . $strCopy . '</td><td style="text-align:left">' . $strChanges . '</td></tr>';

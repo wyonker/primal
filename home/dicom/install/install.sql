@@ -1,5 +1,5 @@
--- Version 1.07.00
--- 2026-12-11
+-- Version 1.08.00
+-- 2026-12-14
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
 --
@@ -24,6 +24,7 @@ create table receive (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	group_puid varchar(32),
 	reprocess_of varchar(32),
 	edit_of varchar(32),
+	anon_of varchar(32),
 	fullpath varchar(256) not null,
 	servername varchar(64) not null,
 	SIUID varchar(68) not null,
@@ -43,7 +44,8 @@ create table receive (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	INDEX group_puid (group_puid, tstartrec),
 	INDEX studyID (studyID),
 	INDEX reprocess_of (reprocess_of),
-	INDEX edit_of (edit_of));
+	INDEX edit_of (edit_of),
+	INDEX anon_of (anon_of));
 -- Requests to reprocess a study (resend.php); prim_server copies it under a new PRIMAL ID (receive.reprocess_of).
 -- status: 0 queued, 1 working, 2 done (new_puid is the copy), 3 failed (message says why).
 create table reprocess (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
@@ -59,14 +61,16 @@ create table reprocess (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	INDEX puid (puid),
 	INDEX status (status, servername));
 -- Requests to edit DICOM tags (tagedit.php); prim_server makes or changes an edited copy (receive.edit_of).
--- action: 1 edit tags, 2 delete an unsent edited copy.  status: 0 queued, 1 working, 2 done
+-- action: 1 edit tags, 2 delete an unsent edited or anonymized copy, 3 anonymize (options: its settings).
+-- status: 0 queued, 1 working, 2 done
 -- (draft_puid is the copy changed), 3 failed (message says why).
 create table tag_edit (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	puid varchar(32) not null,
 	servername varchar(64) not null,
 	action tinyint(1) not null default 1,
+	options varchar(64),
 	trequest datetime not null,
-	requested_by varchar(36),
+	requested_by varchar(128),
 	tdone datetime,
 	status tinyint(1) not null default 0,
 	draft_puid varchar(32),
@@ -359,7 +363,7 @@ create index series_modality on series(Modality);
 insert into config (conf_name, conf_value) values ('use_db', '0');
 insert into config (conf_name, conf_value) values ('study_group_minutes', '10');
 insert into config (conf_name, conf_value) values ('hl7_keep_days', '90');
-insert into config (conf_name, conf_value) values ('DBVER', '8');
+insert into config (conf_name, conf_value) values ('DBVER', '9');
 INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
 INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = '1', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;

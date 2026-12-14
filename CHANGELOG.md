@@ -43,6 +43,62 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.03.00 (2026-12-14)
+
+- Studies can be anonymized, by a rule or by a button.  Anonymizing always makes a copy under a new
+  PRIMAL ID (an anonymized copy, sender ANON) and keeps the original.  The copy follows the DICOM
+  PS3.15 Annex E basic profile (prim_server 4.11.00):
+  - Every person name, IDs, addresses, the accession number, institution, physicians, operators,
+    device serial numbers, comments and similar text are removed or emptied.
+  - The patient name and ID become random values, new for every copy.
+  - Every instance UID becomes a new random 2.25 UID, the same throughout the copy, so references
+    inside the study still work.  No mapping is kept.
+  - Dates and times are removed by default.  Options keep them, or move the dates back by a random
+    number of days, one number per copy.
+  - Private tags, overlays and curves are removed.  Private tags can be kept.
+  - Sequences, structured report content included, are treated the same way.
+  - Patient Identity Removed (0012,0062) is set to YES, and the method is recorded in (0012,0063),
+    (0012,0064) and (0028,0303).
+  - Other options keep the patient's sex, age, size and weight, or clean the descriptions.  Cleaning
+    keeps the study, series, protocol and procedure descriptions but takes out every name and ID found
+    in the study's own headers: name parts, the patient ID and other IDs, the accession number and the
+    birth date.  It matches whole words in any case.  Initials and common imaging words (HEAD, LEFT,
+    CT) are left in, so a patient named Head doesn't empty "CT HEAD".  A name that appears in no header
+    can't be found.
+
+- The pixel data isn't changed.  Images that may have text burned into the pixels are flagged:
+  ultrasound, secondary and screen captures, encapsulated documents, or Burned In Annotation YES.
+- The new rule action 9, Anonymize (setup.php 1.00.29), works with tag rules.  If any file matches
+  the condition (All matches every study that has the tag), the rule's destinations get an anonymized
+  copy instead of the study.  It looks at the study after all the other rules.
+  - With Destination 0, every destination gets the copy and the original is sent nowhere; the rule
+    list marks such a rule in red.  With one destination, only that destination gets the copy and the
+    others get the original.
+  - The Action Value holds the options, such as `dates=shift patient=keep`.
+  - A copy with flagged images is held: it is sent nowhere, and nor is the original, until someone
+    looks at it and sends it from its page.  If a copy can't be made, those destinations get nothing
+    and the study is marked in error.
+- The Anonymize button on the study page (resend.php 1.04.00, security level 240) makes an anonymized
+  copy with the options picked and doesn't send it.  Its page warns if images were flagged.  Until it
+  is sent, its tags can be edited in place and it can be deleted, as with an edited copy
+  (tagedit.php 1.01.00).
+- The original's page lists its anonymized copies, with the options, who made each one (a login, or
+  `rule:` and the rule's name) and the result.  The copies' files carry nothing that leads back to the
+  original; only PRIMAL's database records where each came from.
+- Deleting an unsent edited or anonymized copy now also removes its study and patient rows when
+  nothing else uses them.
+- Fixed: on EL9 an upgrade from before DBVER 5 stopped at database step 5 with "This command is not
+  supported in the prepared statement protocol yet".  MariaDB 10.5 can't prepare `ALTER DATABASE`, so
+  `db/005.sql` (1.00.01) now runs it as plain statements.  Servers already past DBVER 5 are not
+  affected.
+
+### Database
+
+DBVER 9 (`db/009.sql`, install.sql 1.08.00, PRIMAL_DBVER in functions.php 1.00.25):
+- adds `receive.anon_of`
+- adds `tag_edit.options` (action 3 is now Anonymize)
+- widens `tag_edit.requested_by` to 128 characters, for rule names.
+
 ## 5.02.00 (2026-12-11)
 
 - DICOM tags can be edited from the study page (new tagedit.php 1.00.00; an Edit tags button on

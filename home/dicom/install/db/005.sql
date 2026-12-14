@@ -1,5 +1,5 @@
--- Version 1.00.00
--- 2026-12-09
+-- Version 1.00.01
+-- 2026-12-14
 -- Database step 5: everything to UTF-8 (utf8mb4, collation utf8mb4_unicode_ci).  Until now the databases
 -- were latin1, so a patient name or description with a character Latin-1 doesn't have (Arabic, Greek,
 -- Japanese, ...) could not be stored, and the receive retried it forever.  prim_server 4.06.00 and the
@@ -20,31 +20,25 @@ BEGIN NOT ATOMIC
 	DECLARE bDone INT DEFAULT 0;
 	DECLARE strSchema VARCHAR(64);
 	DECLARE strTable VARCHAR(64);
-	DECLARE curDbs CURSOR FOR
-		SELECT schema_name FROM information_schema.schemata
-		WHERE schema_name IN ('primal', 'mirth_primal', 'primpsg') AND default_collation_name <> 'utf8mb4_unicode_ci';
 	DECLARE curTables CURSOR FOR
 		SELECT table_schema, table_name FROM information_schema.tables
 		WHERE table_schema IN ('primal', 'mirth_primal', 'primpsg') AND table_type = 'BASE TABLE'
 			AND (table_collation IS NULL OR table_collation <> 'utf8mb4_unicode_ci');
 	DECLARE CONTINUE HANDLER FOR NOT FOUND SET bDone = 1;
 
-	-- The databases' defaults, for tables made later.
-	OPEN curDbs;
-	dbs: LOOP
-		FETCH curDbs INTO strSchema;
-		IF bDone THEN
-			LEAVE dbs;
-		END IF;
-		SET @strSql = CONCAT('ALTER DATABASE `', strSchema, '` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci');
-		PREPARE stmt FROM @strSql;
-		EXECUTE stmt;
-		DEALLOCATE PREPARE stmt;
-	END LOOP;
-	CLOSE curDbs;
+	-- The databases' defaults, for tables made later.  Plain statements, not PREPARE: MariaDB 10.5 (EL9)
+	-- can't prepare ALTER DATABASE (error 1295).
+	IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'primal' AND default_collation_name <> 'utf8mb4_unicode_ci') THEN
+		ALTER DATABASE `primal` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+	END IF;
+	IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'mirth_primal' AND default_collation_name <> 'utf8mb4_unicode_ci') THEN
+		ALTER DATABASE `mirth_primal` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+	END IF;
+	IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'primpsg' AND default_collation_name <> 'utf8mb4_unicode_ci') THEN
+		ALTER DATABASE `primpsg` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+	END IF;
 
 	-- Every table, with its text columns.
-	SET bDone = 0;
 	OPEN curTables;
 	tables: LOOP
 		FETCH curTables INTO strSchema, strTable;

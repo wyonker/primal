@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.28
-	//2026-12-11
+	//Version 1.00.29
+	//2026-12-14
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -241,6 +241,9 @@ function fActionHint() {
 		} else {
 			hint = 'VR rule: it matches a file that has an element of the VR above anywhere in it.  The Operator and Condition aren\'t used.';
 		}
+	} else if (sel.value == '9') {
+		placeholder = 'e.g. dates=shift (optional)';
+		hint = 'Anonymize: if any file matches the tag condition (use the All operator for every study), the destination gets an anonymized copy of the study under a new PRIMAL ID instead of the study itself (DICOM PS3.15 basic profile: names, IDs, addresses, accession number, institution, physicians and comments removed, a random patient name and ID, new UIDs).  The original is kept.  <b>With Destination 0 the original is sent nowhere</b>; with a destination, only that one gets the copy and the others get the original.  Images that may have text burned into the pixels (ultrasound, screen captures, encapsulated documents) are not sent: the copy is held for someone to look at and send by hand.  Action Value, all optional: dates=blank|shift|keep (blank), patient=keep (keep sex, age, size, weight), descriptions=clean (kept, with the names and IDs found in the study taken out), private=keep (private tags; they may hold patient details).  Anonymize looks at the study after all the other rules.';
 	} else if (sel.value == '8') {
 		placeholder = 'Series description (optional)';
 		hint = 'SR-&gt;SC: the Action Value is the series description of the report images.  Leave it empty to use the report\'s own title (for a dose report, X-Ray Radiation Dose Report).';
@@ -627,7 +630,7 @@ if((!isset($_GET['rec'])) && (!isset($_GET['rule'])) && (!isset($_GET['dest'])))
 	foreach($arrRec as &$rec) {
 		//In the order prim_server runs them (Destination 0 rules before each destination's own), with buttons to
 		//move a rule up or down (btnMoveRule).
-		$strQuery = "SELECT conf_proc_id, proc_name, proc_dest, active FROM conf_proc WHERE conf_rec_id = " . $rec . " ORDER BY proc_order, conf_proc_id;";
+		$strQuery = "SELECT conf_proc_id, proc_name, proc_type, proc_action, proc_dest, active FROM conf_proc WHERE conf_rec_id = " . $rec . " ORDER BY proc_order, conf_proc_id;";
 		$result = mysqli_query($conn, $strQuery);
 		//The box grows with its rules (.rules in default.css): wide enough for a 16-character name, wider for
 		//longer ones, with very long names cut short (the whole name shows on hover).
@@ -654,6 +657,10 @@ if((!isset($_GET['rec'])) && (!isset($_GET['rule'])) && (!isset($_GET['dest'])))
 			}
 			if($row['active'] != 1) {
 				$arrNotes[] = 'not active';
+			}
+			if((string)$row['proc_action'] == '9' && $row['proc_type'] != 'hl7') {
+				//An Anonymize rule for every destination: the original is never sent when it matches.
+				$arrNotes[] = (int)$row['proc_dest'] == 0 ? '<span style="color:#c00" title="When it matches, every destination gets an anonymized copy and the original is sent nowhere.">anonymizes for all destinations</span>' : 'anonymizes';
 			}
 			if($arrNotes) {
 				echo '<div class="rulenote">(' . implode(', ', $arrNotes) . ')</div>';
@@ -1007,6 +1014,11 @@ if($_GET['action'] == 'Rec') {
 			echo ' selected';
 		}
 		echo '>SR-&gt;SC</option>';
+		echo '<option value="9"';
+		if($row["proc_action"] == 9) {
+			echo ' selected';
+		}
+		echo '>Anonymize</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Action Value:</td>';
 		echo '<td><input type="text" name="proc_action_value" id="proc_action_value" value="' . htmlspecialchars($row["proc_action_value"], ENT_QUOTES) . '" /></td></tr>';
@@ -1074,6 +1086,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="6">Jump</option>';
 		echo '<option value="7">Modify</option>';
 		echo '<option value="8">SR-&gt;SC</option>';
+		echo '<option value="9">Anonymize</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Action Value:</td>';
 		echo '<td><input type="text" name="proc_action_value" id="proc_action_value" /></td></tr>';
@@ -1439,6 +1452,18 @@ function fSaveRule($conn, $intRuleId, $arrPost) {
 			if($strActionValue != 'UN' && !(in_array($strTag, $arrText, true) && in_array($strActionValue, $arrText, true))) {
 				return $strTag . ' can only be changed to UN' . (in_array($strTag, $arrText, true) ? ', SH, LO, UC, ST, LT or UT' : '')
 					. '.  Other changes would mean converting the value.';
+			}
+		}
+	}
+	if($strAction == '9' && $strType != 'hl7') {
+		//Anonymize (prim_server fParseAnonOptions): only tag rules; the Action Value holds the options.
+		if($strType != 'tag') {
+			return 'Anonymize works only with tag rules.';
+		}
+		$strActionValue = strtolower(trim(preg_replace('/[,;\t ]+/', ' ', $strActionValue)));
+		foreach($strActionValue == '' ? array() : explode(' ', $strActionValue) as $strWord) {
+			if(!preg_match('/^(dates=(blank|keep|shift)|(private|patient)=(keep|remove)|descriptions=(clean|remove))$/', $strWord)) {
+				return '"' . $strWord . '" isn\'t an anonymize option.  The Action Value can have dates=blank|keep|shift, patient=keep, descriptions=clean and private=keep, or be empty.';
 			}
 		}
 	}

@@ -36,6 +36,8 @@ With a large chunck of stuff now being in the DB, let work needs to be done here
 #include <sstream>
 #include <filesystem>
 #include <chrono>
+#include <functional>
+#include <random>
 // DCMTK's dcmdata library: prim_server reads DICOM files directly (no dcmdump).
 #include "dcmtk/config/osconfig.h"
 #include "dcmtk/dcmdata/dctk.h"
@@ -88,8 +90,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.10.00";
-const std::string strVersionDate = "2026-12-11";
+const std::string strVersionNum = "4.11.00";
+const std::string strVersionDate = "2026-12-14";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -4885,11 +4887,11 @@ static std::string fScalar(MYSQL* mconnect, const std::string& strSql, bool* bFo
     return strValue;
 }
 
-//Whether a study on this server is an unsent edited copy: it has edit_of and no send rows.
+//Whether a study on this server is an unsent edited or anonymized copy: it has edit_of or anon_of and no send rows.
 static bool fIsEditDraft(MYSQL* mconnect, const std::string& strPUID) {
     const std::string strPUIDSql = fSqlStr(mconnect, strPUID, 32);
     return fScalar(mconnect, "SELECT COUNT(*) FROM receive WHERE puid = " + strPUIDSql + " AND servername = " + fSqlStr(mconnect, fServerName(), 64)
-                   + " AND edit_of IS NOT NULL AND edit_of <> '';") != "0"
+                   + " AND ((edit_of IS NOT NULL AND edit_of <> '') OR (anon_of IS NOT NULL AND anon_of <> ''));") != "0"
            && fScalar(mconnect, "SELECT COUNT(*) FROM send WHERE puid = " + strPUIDSql + ";") == "0";
 }
 
@@ -4898,13 +4900,20 @@ static bool fRemoveEditCopy(MYSQL* mconnect, const std::string& strPUID, std::st
     const std::string strPUIDSql = fSqlStr(mconnect, strPUID, 32);
     const std::string strServerSql = fSqlStr(mconnect, fServerName(), 64);
     const fs::path dir = fScalar(mconnect, "SELECT fullpath FROM receive WHERE puid = " + strPUIDSql + " AND servername = " + strServerSql + " LIMIT 1;");
+    const std::string strUPID = fScalar(mconnect, "SELECT IFNULL(upid, 0) FROM receive WHERE puid = " + strPUIDSql + " AND servername = " + strServerSql + " LIMIT 1;");
     const std::vector<std::string> vecSql = {
         "START TRANSACTION;",
         "DELETE FROM image WHERE puid = " + strPUIDSql + " AND servername = " + strServerSql + ";",
         "DELETE FROM series WHERE puid = " + strPUIDSql + ";",
+        //Study rows only this copy links to (an anonymized copy's own; an edited copy's has edit_puid).
+        "DELETE s FROM study s JOIN study_puid sp ON sp.studyID = s.ID WHERE sp.puid = " + strPUIDSql
+            + " AND NOT EXISTS (SELECT 1 FROM study_puid o WHERE o.studyID = s.ID AND o.puid <> " + strPUIDSql + ");",
         "DELETE FROM study_puid WHERE puid = " + strPUIDSql + ";",
         "DELETE FROM study WHERE edit_puid = " + strPUIDSql + ";",
         "DELETE FROM receive WHERE puid = " + strPUIDSql + " AND servername = " + strServerSql + ";",
+        //Its patient row, if nothing else uses it (an anonymized copy's made-up patient).
+        "DELETE FROM patient WHERE id = " + (strUPID.empty() ? std::string("0") : strUPID)
+            + " AND NOT EXISTS (SELECT 1 FROM receive WHERE upid = patient.id) AND NOT EXISTS (SELECT 1 FROM study WHERE upid = patient.id);",
         "COMMIT;" };
     for(const std::string& strSql : vecSql) {
         if(mysql_query(mconnect, strSql.c_str()) != 0) {
@@ -5026,7 +5035,11 @@ static bool fRecordEditCopy(MYSQL* mconnect, const std::string& strPUID, std::st
         mapSeries[vecRow[0]] = info;
         d = info;
     }
-    const std::string strOrg = d.strAccn.size() > 3 ? d.strAccn.substr(d.strAccn.size() - 3) : d.strAccn;
+    std::string strOrg = d.strAccn.size() > 3 ? d.strAccn.substr(d.strAccn.size() - 3) : d.strAccn;
+    if(strOrg.empty()) {
+        //No accession number (an anonymized copy): keep the organization of the study row it is linked to.
+        strOrg = fScalar(mconnect, "SELECT s.org FROM study_puid sp JOIN study s ON s.ID = sp.studyID WHERE sp.puid = " + strPUIDSql + " ORDER BY s.ID DESC LIMIT 1;");
+    }
     std::string strFamily = d.strPName, strGiven;
     std::size_t posCaret = d.strPName.find('^');
     if(posCaret != std::string::npos) {
@@ -5110,18 +5123,734 @@ static bool fRecordEditCopy(MYSQL* mconnect, const std::string& strPUID, std::st
     return true;
 }
 
+//---------------------------------------------------------------------------------------------------
+//Anonymizing.  An anonymized copy is a new study under a new PRIMAL ID (receive.anon_of = the original,
+//sender ANON) in the receiver's out_dir; the original is kept as it is.  Its files follow the DICOM PS3.15
+//Annex E basic profile:
+//  - every person name (PN), IDs, addresses, the accession number, institution, physicians and operators,
+//    device serial numbers, comments and other identifying text are removed or emptied (fAnonTagAction);
+//  - Patient's Name and ID become random values (ANON^xxxxxxxx, ANONxxxxxxxxxxxx), new for every copy;
+//  - every instance UID becomes a new random 2.25 UID, the same old UID giving the same new one throughout
+//    the copy, so references within the study still work; no mapping is kept;
+//  - dates and times are emptied; or kept; or the dates moved back by a random number of days, one number
+//    for the whole copy (times are then kept);
+//  - private elements, overlays and curves are removed (private elements can be kept);
+//  - sequences, structured report content included, are treated the same way, all the way down;
+//  - Patient Identity Removed (0012,0062) is YES, and the method is recorded (0012,0063), (0012,0064),
+//    (0028,0303).
+//The pixel data isn't changed.  Images that may have patient details burned into the pixels (US, SC and
+//other screen captures, encapsulated documents, or Burned In Annotation YES) are flagged: the rule action
+//then holds the copy (nothing is sent), and the button's result warns.
+//The files carry nothing that leads back to the original.  PRIMAL's own database records which study
+//each copy came from (receive.anon_of) and who made it (tag_edit action 3: a login, or "rule:" and the
+//rule's name).
+//---------------------------------------------------------------------------------------------------
+struct AnonOptions {
+    int intDates = 0;           //0 empty them, 1 keep them, 2 move the dates back by a random number of days.
+    bool bKeepPrivate = false;  //Keep private elements.
+    bool bKeepPatient = false;  //Keep the patient's sex, age, size and weight.
+    bool bCleanDesc = false;    //Keep the study, series, protocol and procedure descriptions, with names and IDs taken out.
+};
+
+//The options, from a rule's Action Value or the button: words separated by spaces, commas or semicolons,
+//any case: dates=blank|keep|shift, private=remove|keep, patient=remove|keep, descriptions=remove|clean.
+//Empty gives the defaults (blank, remove, remove, remove).  False with the reason for anything else.
+static bool fParseAnonOptions(const std::string& strText, AnonOptions& opt, std::string& strWhy) {
+    opt = AnonOptions();
+    std::string strAll = strText;
+    std::replace_if(strAll.begin(), strAll.end(), [](char c) { return c == ',' || c == ';' || c == '\t'; }, ' ');
+    std::istringstream is(strAll);
+    std::string strWord;
+    while(is >> strWord) {
+        std::transform(strWord.begin(), strWord.end(), strWord.begin(), [](unsigned char c) { return std::tolower(c); });
+        const std::size_t intEq = strWord.find('=');
+        const std::string strKey = strWord.substr(0, intEq);
+        const std::string strValue = (intEq == std::string::npos) ? std::string() : strWord.substr(intEq + 1);
+        auto keepRemove = [&](bool& b) {
+            if(strValue == "keep" || strValue == "remove") {
+                b = (strValue == "keep");
+                return true;
+            }
+            return false;
+        };
+        bool bOK = false;
+        if(strKey == "dates") {
+            bOK = (strValue == "blank" || strValue == "keep" || strValue == "shift");
+            opt.intDates = (strValue == "keep") ? 1 : (strValue == "shift") ? 2 : 0;
+        } else if(strKey == "private") {
+            bOK = keepRemove(opt.bKeepPrivate);
+        } else if(strKey == "patient") {
+            bOK = keepRemove(opt.bKeepPatient);
+        } else if(strKey == "descriptions") {
+            bOK = (strValue == "clean" || strValue == "remove");
+            opt.bCleanDesc = (strValue == "clean");
+        }
+        if(!bOK) {
+            strWhy = "'" + strWord + "' isn't an anonymize option.  Use dates=blank|keep|shift, private=remove|keep, patient=remove|keep, descriptions=remove|clean.";
+            return false;
+        }
+    }
+    return true;
+}
+
+//The options as one line, for tag_edit.options and the log.
+static std::string fAnonOptionsText(const AnonOptions& opt) {
+    return std::string("dates=") + (opt.intDates == 1 ? "keep" : opt.intDates == 2 ? "shift" : "blank") + " private=" + (opt.bKeepPrivate ? "keep" : "remove")
+           + " patient=" + (opt.bKeepPatient ? "keep" : "remove") + " descriptions=" + (opt.bCleanDesc ? "clean" : "remove");
+}
+
+//Random numbers from the system (getrandom on Linux), so the random values can't be worked out.
+static uint32_t fAnonRand() {
+    thread_local std::random_device rd;
+    return static_cast<uint32_t>(rd());
+}
+
+//n random capital letters and digits (no 0, 1, I or O).
+static std::string fAnonRandomText(int intChars) {
+    static const char* pChars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    std::string str;
+    for(int i = 0; i < intChars; i++) {
+        str += pChars[fAnonRand() % 32];
+    }
+    return str;
+}
+
+//A new UID: 2.25 and 128 random bits as a decimal number (ISO/IEC 9834-8, as DICOM PS3.5 B.2 allows).
+static std::string fAnonNewUID() {
+    uint32_t w[4] = { fAnonRand(), fAnonRand(), fAnonRand(), fAnonRand() };   //w[0] is the most significant.
+    std::string strDigits;
+    bool bZero = false;
+    while(!bZero) {
+        uint64_t intRem = 0;
+        bZero = true;
+        for(uint32_t& x : w) {
+            const uint64_t intCur = (intRem << 32) | x;
+            x = static_cast<uint32_t>(intCur / 10);
+            intRem = intCur % 10;
+            bZero = bZero && x == 0;
+        }
+        strDigits.insert(strDigits.begin(), static_cast<char>('0' + intRem));
+    }
+    return "2.25." + strDigits;
+}
+
+//Days since 1970-01-01 and back (H. Hinnant's civil calendar algorithms).
+static long fAnonDays(int y, unsigned m, unsigned d) {
+    y -= (m <= 2);
+    const long lngEra = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - lngEra * 400);
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return lngEra * 146097 + static_cast<long>(doe) - 719468;
+}
+static void fAnonCivil(long z, int& y, unsigned& m, unsigned& d) {
+    z += 719468;
+    const long lngEra = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - lngEra * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    y = static_cast<int>(yoe) + static_cast<int>(lngEra * 400) + (m <= 2);
+}
+
+//A DA value, or the date part of a DT value, moved back lngDays days; the rest (a DT's time) is kept.
+//"" if it isn't a whole date, so nothing of it is left.
+static std::string fAnonShiftDate(const std::string& strDate, long lngDays) {
+    if(strDate.size() < 8 || !std::all_of(strDate.begin(), strDate.begin() + 8, [](unsigned char c) { return std::isdigit(c); })) {
+        return "";
+    }
+    int y = std::stoi(strDate.substr(0, 4));
+    unsigned m = static_cast<unsigned>(std::stoi(strDate.substr(4, 2))), d = static_cast<unsigned>(std::stoi(strDate.substr(6, 2)));
+    if(m < 1 || m > 12 || d < 1 || d > 31) {
+        return "";
+    }
+    fAnonCivil(fAnonDays(y, m, d) - lngDays, y, m, d);
+    if(y < 1 || y > 9999) {
+        return "";
+    }
+    char szDate[16];
+    std::snprintf(szDate, sizeof(szDate), "%04d%02u%02u", y, m, d);
+    return std::string(szDate) + strDate.substr(8);
+}
+
+//One copy's anonymizing: its options and random values, and the UIDs given so far.
+struct AnonState {
+    AnonOptions opt;
+    std::string strName, strID;
+    long lngShift = 0;
+    std::map<std::string, std::string> mapUIDs;
+    std::set<std::string> setWords;     //descriptions=clean: the names and IDs to take out (upper case; fAnonCollect).
+    int intCleaned = 0;                 //Description values they were taken out of.
+};
+
+//descriptions=clean: words that are never taken out of a description, even if they are part of a name
+//(a patient called Head or Left), because they are what descriptions are made of.
+static bool fAnonCommonWord(const std::string& strWord) {
+    static const std::set<std::string> setCommon = {
+        "CT", "MR", "MRI", "US", "XR", "CR", "DX", "NM", "PT", "PET", "MG", "RF", "XA", "OT", "SC", "SR", "ES", "IO", "PX", "OP", "OCT", "DR",
+        "HEAD", "NECK", "BRAIN", "FACE", "SKULL", "ORBIT", "ORBITS", "SINUS", "SINUSES", "CHEST", "LUNG", "LUNGS", "HEART", "CARDIAC", "BREAST",
+        "ABDOMEN", "PELVIS", "SPINE", "BACK", "HIP", "HIPS", "KNEE", "KNEES", "ANKLE", "FOOT", "FEET", "HAND", "HANDS", "WRIST", "ARM", "LEG",
+        "SHOULDER", "ELBOW", "BONE", "BONES", "BODY", "LIVER", "KIDNEY", "RENAL", "BLADDER", "NECK", "TEMPORAL", "CERVICAL", "LUMBAR", "THORACIC",
+        "LEFT", "RIGHT", "BILATERAL", "BOTH", "LONG", "SHORT", "AXIAL", "CORONAL", "SAGITTAL", "THIN", "THICK", "SOFT", "TISSUE", "LUNG",
+        "WITH", "WITHOUT", "AND", "OR", "FOR", "OF", "THE", "TO", "IN", "ON", "AT", "BY", "NO", "CONTRAST", "IV", "ORAL", "ROUTINE", "STAT",
+        "VIEW", "VIEWS", "SERIES", "STUDY", "SCOUT", "LOCALIZER", "TOPOGRAM", "REPORT", "DOSE", "SCREENING", "DIAGNOSTIC", "MAMMO", "ANGIO",
+        "MD", "DO", "MS", "MRS", "MISS", "JR", "SR", "II", "III", "IV", "PHD", "RN", "RT" };
+    return setCommon.count(strWord) > 0;
+}
+
+static std::string fAnonEachValue(const std::string& strValue, const std::function<std::string(const std::string&)>& fn);   //Below.
+
+//descriptions=clean: gather, from one file (before it is anonymized), what is to be taken out of its study's
+//descriptions: each part of every person name (the patient's, other patient names, physicians, operators,
+//observers, anywhere in the file), the patient ID and other IDs, the accession number, and the birth date
+//(as YYYYMMDD, YYYY-MM-DD, MM/DD/YYYY and MM-DD-YYYY).  One-letter parts (initials) and fAnonCommonWord
+//words are left out.
+static void fAnonCollect(DcmItem* pItem, std::set<std::string>& setWords) {
+    auto add = [&](std::string strWord) {
+        trim(strWord);
+        std::transform(strWord.begin(), strWord.end(), strWord.begin(), [](unsigned char c) { return std::toupper(c); });
+        if(strWord.size() >= 2 && !fAnonCommonWord(strWord)) {
+            setWords.insert(strWord);
+        }
+    };
+    for(unsigned long i = 0; i < pItem->card(); i++) {
+        DcmElement* pElem = pItem->getElement(i);
+        if(pElem == nullptr) {
+            continue;
+        }
+        const DcmTagKey key = pElem->getTag();
+        const DcmEVR evr = pElem->ident();
+        if(evr == EVR_SQ) {
+            DcmSequenceOfItems* pSeq = static_cast<DcmSequenceOfItems*>(pElem);
+            for(unsigned long j = 0; j < pSeq->card(); j++) {
+                fAnonCollect(pSeq->getItem(j), setWords);
+            }
+            continue;
+        }
+        const bool bName = (evr == EVR_PN);
+        const bool bID = (key == DCM_PatientID || key == DcmTagKey(0x0010, 0x1000) || key == DCM_AccessionNumber || key == DcmTagKey(0x0040, 0x1001)
+                          || key == DcmTagKey(0x0020, 0x0010) || key == DcmTagKey(0x0040, 0x2016) || key == DcmTagKey(0x0040, 0x2017));
+        const bool bBirth = (key == DCM_PatientBirthDate);
+        if(!bName && !bID && !bBirth) {
+            continue;
+        }
+        OFString ofsValue;
+        if(pElem->getOFStringArray(ofsValue).bad() || ofsValue.empty()) {
+            continue;
+        }
+        const std::string strValue = ofsValue.c_str();
+        if(bName) {
+            //Each part: split at the PN separators and spaces.
+            std::string strPart;
+            for(char c : strValue + "^") {
+                if(c == '^' || c == '=' || c == '\\' || c == ' ' || c == ',' || c == '.') {
+                    add(strPart);
+                    strPart.clear();
+                } else {
+                    strPart += c;
+                }
+            }
+        } else if(bID) {
+            fAnonEachValue(strValue, [&](const std::string& strOne) { add(strOne); return strOne; });
+        } else if(strValue.size() >= 8) {
+            const std::string y = strValue.substr(0, 4), m = strValue.substr(4, 2), d = strValue.substr(6, 2);
+            add(strValue.substr(0, 8));
+            add(y + "-" + m + "-" + d);
+            add(m + "/" + d + "/" + y);
+            add(m + "-" + d + "-" + y);
+        }
+    }
+}
+
+//descriptions=clean: a description with every setWords word taken out (whole words only, any case), and
+//what is left tidied: spaces run together, and separators left on their own (a ^ or comma between two
+//names) dropped.
+static std::string fAnonCleanText(const std::string& strText, const std::set<std::string>& setWords) {
+    std::string strUpper = strText;
+    std::transform(strUpper.begin(), strUpper.end(), strUpper.begin(), [](unsigned char c) { return std::toupper(c); });
+    std::vector<bool> vecDrop(strText.size(), false);
+    auto isWordChar = [](unsigned char c) { return std::isalnum(c) || c >= 0x80; };
+    for(const std::string& strWord : setWords) {
+        std::size_t intPos = 0;
+        while((intPos = strUpper.find(strWord, intPos)) != std::string::npos) {
+            const std::size_t intEnd = intPos + strWord.size();
+            if((intPos == 0 || !isWordChar(strUpper[intPos - 1])) && (intEnd == strUpper.size() || !isWordChar(strUpper[intEnd]))) {
+                std::fill(vecDrop.begin() + intPos, vecDrop.begin() + intEnd, true);
+            }
+            intPos++;
+        }
+    }
+    std::string strKept;
+    for(std::size_t i = 0; i < strText.size(); i++) {
+        strKept += vecDrop[i] ? ' ' : strText[i];
+    }
+    //Rejoin the space-separated pieces, leaving out pieces that are only separators.
+    std::istringstream is(strKept);
+    std::string strPiece, strOut;
+    while(is >> strPiece) {
+        if(strPiece.find_first_not_of("^,;:/\\-_.()") == std::string::npos) {
+            continue;
+        }
+        strOut += (strOut.empty() ? "" : " ") + strPiece;
+    }
+    //And separators left at either end ("CT HEAD," from "CT HEAD, DOE").
+    const std::string strSeps = "^,;:/\\-_.( ";
+    strOut.erase(0, std::min(strOut.size(), strOut.find_first_not_of(strSeps)));
+    while(!strOut.empty() && strSeps.find(strOut.back()) != std::string::npos) {
+        strOut.pop_back();
+    }
+    return strOut;
+}
+
+//What the basic profile does to an element by its tag: 'X' remove it, 'Z' empty it, 'C' clean it
+//(descriptions=clean), 0 none of those (it is then treated by its VR in fAnonItem).
+static char fAnonTagAction(const DcmTagKey& key, const AnonOptions& opt) {
+    typedef std::pair<Uint16, Uint16> Tag;
+    static const std::set<Tag> setRemove = {
+        //General study, equipment, physicians, operators, institution.
+        {0x0008, 0x0080}, {0x0008, 0x0081}, {0x0008, 0x0082}, {0x0008, 0x0092}, {0x0008, 0x0094}, {0x0008, 0x0096}, {0x0008, 0x009D},
+        {0x0008, 0x0201}, {0x0008, 0x1010}, {0x0008, 0x1030}, {0x0008, 0x103E}, {0x0008, 0x1040}, {0x0008, 0x1048}, {0x0008, 0x1049},
+        {0x0008, 0x1050}, {0x0008, 0x1052}, {0x0008, 0x1060}, {0x0008, 0x1062}, {0x0008, 0x1070}, {0x0008, 0x1072}, {0x0008, 0x1080},
+        {0x0008, 0x1084}, {0x0008, 0x1110}, {0x0008, 0x1111}, {0x0008, 0x1120}, {0x0008, 0x2111}, {0x0008, 0x4000},
+        //Patient.
+        {0x0010, 0x0021}, {0x0010, 0x0024}, {0x0010, 0x0032}, {0x0010, 0x0050}, {0x0010, 0x0101}, {0x0010, 0x0102}, {0x0010, 0x1000},
+        {0x0010, 0x1001}, {0x0010, 0x1002}, {0x0010, 0x1005}, {0x0010, 0x1010}, {0x0010, 0x1020}, {0x0010, 0x1030}, {0x0010, 0x1040},
+        {0x0010, 0x1050}, {0x0010, 0x1060}, {0x0010, 0x1080}, {0x0010, 0x1081}, {0x0010, 0x1090}, {0x0010, 0x1100}, {0x0010, 0x2000},
+        {0x0010, 0x2110}, {0x0010, 0x2150}, {0x0010, 0x2152}, {0x0010, 0x2154}, {0x0010, 0x2155}, {0x0010, 0x2160}, {0x0010, 0x2180},
+        {0x0010, 0x21A0}, {0x0010, 0x21B0}, {0x0010, 0x21C0}, {0x0010, 0x21D0}, {0x0010, 0x21F0}, {0x0010, 0x2203}, {0x0010, 0x2297},
+        {0x0010, 0x2299}, {0x0010, 0x4000},
+        //Acquisition: device IDs, protocol, comments.
+        {0x0018, 0x1000}, {0x0018, 0x1004}, {0x0018, 0x1005}, {0x0018, 0x1007}, {0x0018, 0x1008}, {0x0018, 0x100A}, {0x0018, 0x1030},
+        {0x0018, 0x1400}, {0x0018, 0x4000}, {0x0018, 0x700A}, {0x0018, 0x9424}, {0x0018, 0xA003},
+        {0x0020, 0x3401}, {0x0020, 0x3404}, {0x0020, 0x3406}, {0x0020, 0x4000}, {0x0020, 0x9158},
+        //Order and visit.
+        {0x0032, 0x0012}, {0x0032, 0x1020}, {0x0032, 0x1021}, {0x0032, 0x1030}, {0x0032, 0x1032}, {0x0032, 0x1033}, {0x0032, 0x1060},
+        {0x0032, 0x1070}, {0x0032, 0x4000},
+        {0x0038, 0x0010}, {0x0038, 0x0011}, {0x0038, 0x0014}, {0x0038, 0x0060}, {0x0038, 0x0061}, {0x0038, 0x0062}, {0x0038, 0x0300},
+        {0x0038, 0x0400}, {0x0038, 0x0500}, {0x0038, 0x1234}, {0x0038, 0x4000},
+        //Procedure steps, requests, observers.
+        {0x0040, 0x0001}, {0x0040, 0x0006}, {0x0040, 0x0007}, {0x0040, 0x000B}, {0x0040, 0x0010}, {0x0040, 0x0011}, {0x0040, 0x0241},
+        {0x0040, 0x0242}, {0x0040, 0x0243}, {0x0040, 0x0253}, {0x0040, 0x0254}, {0x0040, 0x0275}, {0x0040, 0x0280}, {0x0040, 0x0555},
+        {0x0040, 0x1001}, {0x0040, 0x1004}, {0x0040, 0x1005}, {0x0040, 0x1010}, {0x0040, 0x1011}, {0x0040, 0x1101}, {0x0040, 0x1102},
+        {0x0040, 0x1103}, {0x0040, 0x1104}, {0x0040, 0x1400}, {0x0040, 0x2001}, {0x0040, 0x2008}, {0x0040, 0x2009}, {0x0040, 0x2010},
+        {0x0040, 0x2016}, {0x0040, 0x2017}, {0x0040, 0x2400}, {0x0040, 0x3001}, {0x0040, 0xA027}, {0x0040, 0xA073}, {0x0040, 0xA078},
+        {0x0040, 0xA07A}, {0x0040, 0xA07C}, {0x0040, 0xA088},
+        {0x0070, 0x0086}, {0x0088, 0x0130}, {0x0088, 0x0200}, {0x0088, 0x0904}, {0x0088, 0x0906}, {0x0088, 0x0910}, {0x0088, 0x0912},
+        {0x0400, 0x0561}, {0x4000, 0x0010}, {0x4000, 0x4000},
+        {0x4008, 0x0042}, {0x4008, 0x0102}, {0x4008, 0x010A}, {0x4008, 0x010B}, {0x4008, 0x010C}, {0x4008, 0x0111}, {0x4008, 0x0114},
+        {0x4008, 0x0115}, {0x4008, 0x0118}, {0x4008, 0x0119}, {0x4008, 0x011A}, {0x4008, 0x0202}, {0x4008, 0x0300},
+        {0xFFFA, 0xFFFA} };
+    static const std::set<Tag> setEmpty = {
+        {0x0008, 0x0050}, {0x0008, 0x0090}, {0x0010, 0x0030}, {0x0010, 0x0040}, {0x0020, 0x0010}, {0x0040, 0xA160} };
+    static const std::set<Tag> setPatient = { {0x0010, 0x0040}, {0x0010, 0x1010}, {0x0010, 0x1020}, {0x0010, 0x1030} };
+    static const std::set<Tag> setDesc = {
+        {0x0008, 0x1030}, {0x0008, 0x103E}, {0x0018, 0x1030}, {0x0032, 0x1060}, {0x0040, 0x0007}, {0x0040, 0x0254} };
+    const Tag tag(key.getGroup(), key.getElement());
+    if(opt.bKeepPatient && setPatient.count(tag)) {
+        return 0;
+    }
+    if(opt.bCleanDesc && setDesc.count(tag)) {
+        return 'C';     //Kept, with names and IDs taken out (fAnonCleanText).
+    }
+    if(setRemove.count(tag)) {
+        return 'X';
+    }
+    return setEmpty.count(tag) ? 'Z' : 0;
+}
+
+//UIDs that name a kind of thing (SOP classes, transfer syntaxes, coding schemes), not an instance: kept.
+static bool fAnonKeepUID(const DcmTagKey& key) {
+    static const std::set<std::pair<Uint16, Uint16>> setKeep = {
+        {0x0002, 0x0002}, {0x0002, 0x0010}, {0x0002, 0x0012}, {0x0004, 0x1510}, {0x0004, 0x1512}, {0x0008, 0x0016}, {0x0008, 0x001A},
+        {0x0008, 0x001B}, {0x0008, 0x0062}, {0x0008, 0x010C}, {0x0008, 0x1150}, {0x0400, 0x0010}, {0x0400, 0x0015} };
+    return setKeep.count({key.getGroup(), key.getElement()}) > 0;
+}
+
+//A value's parts (split at \), each changed by fn, joined again.
+static std::string fAnonEachValue(const std::string& strValue, const std::function<std::string(const std::string&)>& fn) {
+    std::string strOut;
+    std::size_t intStart = 0;
+    while(true) {
+        const std::size_t intPos = strValue.find('\\', intStart);
+        std::string strOne = strValue.substr(intStart, intPos == std::string::npos ? std::string::npos : intPos - intStart);
+        while(!strOne.empty() && (strOne.back() == ' ' || strOne.back() == '\0')) {
+            strOne.pop_back();
+        }
+        strOut += (intStart == 0 ? "" : "\\") + fn(strOne);
+        if(intPos == std::string::npos) {
+            break;
+        }
+        intStart = intPos + 1;
+    }
+    return strOut;
+}
+
+//Anonymize one data set or sequence item, and every item of its sequences.
+static void fAnonItem(DcmItem* pItem, AnonState& st) {
+    for(unsigned long i = pItem->card(); i-- > 0;) {
+        DcmElement* pElem = pItem->getElement(i);
+        if(pElem == nullptr) {
+            continue;
+        }
+        const DcmTagKey key = pElem->getTag();
+        const Uint16 intGroup = key.getGroup();
+        const DcmEVR evr = pElem->ident();
+        char chAction = 0;
+        if(intGroup & 1) {
+            chAction = st.opt.bKeepPrivate ? 0 : 'X';           //Private.
+        } else if((intGroup & 0xFF00) == 0x5000 || (intGroup & 0xFF00) == 0x6000) {
+            chAction = 'X';                                     //Curves and overlays.
+        } else {
+            chAction = fAnonTagAction(key, st.opt);
+        }
+        if(chAction == 'X') {
+            delete pItem->remove(i);
+            continue;
+        }
+        if(chAction == 'Z') {
+            pElem->clear();
+            continue;
+        }
+        if(chAction == 'C') {
+            OFString ofsValue;
+            if(pElem->getOFStringArray(ofsValue).good() && !ofsValue.empty()) {
+                const std::string strNew = fAnonEachValue(ofsValue.c_str(), [&](const std::string& strOne) { return fAnonCleanText(strOne, st.setWords); });
+                if(strNew != ofsValue.c_str()) {
+                    pElem->putString(strNew.c_str());
+                    st.intCleaned++;
+                }
+            }
+            continue;
+        }
+        if(key == DCM_PatientName) {
+            pElem->putString(st.strName.c_str());
+        } else if(key == DCM_PatientID) {
+            pElem->putString(st.strID.c_str());
+        } else if(evr == EVR_SQ) {
+            DcmSequenceOfItems* pSeq = static_cast<DcmSequenceOfItems*>(pElem);
+            for(unsigned long j = 0; j < pSeq->card(); j++) {
+                fAnonItem(pSeq->getItem(j), st);
+            }
+        } else if(evr == EVR_PN) {
+            pElem->clear();
+        } else if(evr == EVR_UI) {
+            if(fAnonKeepUID(key)) {
+                continue;
+            }
+            OFString ofsValue;
+            if(pElem->getOFStringArray(ofsValue).bad() || ofsValue.empty()) {
+                continue;
+            }
+            const std::string strNew = fAnonEachValue(ofsValue.c_str(), [&](const std::string& strUID) -> std::string {
+                if(strUID.empty() || strUID.rfind("1.2.840.10008.", 0) == 0) {
+                    return strUID;      //A DICOM-defined UID (a class, a well-known frame of reference).
+                }
+                auto it = st.mapUIDs.find(strUID);
+                if(it == st.mapUIDs.end()) {
+                    it = st.mapUIDs.emplace(strUID, fAnonNewUID()).first;
+                }
+                return it->second;
+            });
+            pElem->putString(strNew.c_str());
+        } else if(evr == EVR_DA || evr == EVR_DT || evr == EVR_TM) {
+            if(st.opt.intDates == 0) {
+                pElem->clear();
+            } else if(st.opt.intDates == 2 && evr != EVR_TM) {
+                OFString ofsValue;
+                if(pElem->getOFStringArray(ofsValue).bad() || ofsValue.empty()) {
+                    continue;
+                }
+                const std::string strNew = fAnonEachValue(ofsValue.c_str(), [&](const std::string& strDate) { return fAnonShiftDate(strDate, st.lngShift); });
+                pElem->putString(strNew.c_str());
+            }
+        }
+    }
+}
+
+//Say in the data set that, and how, it was anonymized.
+static void fAnonMark(DcmDataset* pDataset, const AnonOptions& opt) {
+    pDataset->putAndInsertString(DcmTagKey(0x0012, 0x0062), "YES");      //Patient Identity Removed.
+    std::string strMethod = "PRIMAL " + strVersionNum + " basic profile";
+    strMethod += std::string("\\dates ") + (opt.intDates == 1 ? "kept" : opt.intDates == 2 ? "shifted" : "removed");
+    strMethod += std::string("\\private ") + (opt.bKeepPrivate ? "kept" : "removed");
+    if(opt.bKeepPatient) {
+        strMethod += "\\patient characteristics kept";
+    }
+    if(opt.bCleanDesc) {
+        strMethod += "\\descriptions cleaned";
+    }
+    pDataset->putAndInsertString(DcmTagKey(0x0012, 0x0063), strMethod.c_str());   //De-identification Method.
+    const DcmTagKey keyCodes(0x0012, 0x0064);                                      //De-identification Method Code Sequence.
+    delete pDataset->remove(keyCodes);
+    std::vector<std::pair<const char*, const char*>> vecCodes = { {"113100", "Basic Application Confidentiality Profile"} };
+    if(opt.intDates == 1) {
+        vecCodes.push_back({"113106", "Retain Longitudinal Temporal Information Full Dates Option"});
+    } else if(opt.intDates == 2) {
+        vecCodes.push_back({"113107", "Retain Longitudinal Temporal Information Modified Dates Option"});
+    }
+    if(opt.bKeepPatient) {
+        vecCodes.push_back({"113108", "Retain Patient Characteristics Option"});
+    }
+    if(opt.bCleanDesc) {
+        vecCodes.push_back({"113105", "Clean Descriptors Option"});
+    }
+    for(const auto& code : vecCodes) {
+        DcmItem* pCode = nullptr;
+        if(pDataset->findOrCreateSequenceItem(DcmTag(keyCodes), pCode, -2).good() && pCode) {
+            pCode->putAndInsertString(DCM_CodeValue, code.first);
+            pCode->putAndInsertString(DCM_CodingSchemeDesignator, "DCM");
+            pCode->putAndInsertString(DCM_CodeMeaning, code.second);
+        }
+    }
+    pDataset->putAndInsertString(DcmTagKey(0x0028, 0x0303), opt.intDates == 1 ? "UNMODIFIED" : opt.intDates == 2 ? "MODIFIED" : "REMOVED");
+}
+
+//Why an image may have patient details burned into its pixels, or "".
+static std::string fAnonBurnedIn(DcmDataset* pDataset) {
+    std::string strModality, strClass, strBurned, strConversion, strType;
+    fGetDcmValue(pDataset, DCM_Modality, strModality);
+    fGetDcmValue(pDataset, DCM_SOPClassUID, strClass);
+    fGetDcmValue(pDataset, DcmTagKey(0x0028, 0x0301), strBurned);
+    fGetDcmValue(pDataset, DCM_ConversionType, strConversion);
+    fGetDcmValue(pDataset, DCM_ImageType, strType);
+    trim(strModality);
+    trim(strClass);
+    trim(strBurned);
+    trim(strConversion);
+    if(strBurned == "YES") {
+        return "Burned In Annotation is YES";
+    }
+    if(strModality == "US") {
+        return "ultrasound";
+    }
+    if(strModality == "SC" || strClass == "1.2.840.10008.5.1.4.1.1.7" || strClass.rfind("1.2.840.10008.5.1.4.1.1.7.", 0) == 0 || !strConversion.empty()) {
+        return "secondary capture";
+    }
+    if(strType.find("SCREEN") != std::string::npos) {
+        return "screen capture";
+    }
+    if(strModality == "DOC" || strClass.rfind("1.2.840.10008.5.1.4.1.1.104.", 0) == 0) {
+        return "encapsulated document";
+    }
+    return "";
+}
+
+//Make an anonymized copy of a study from the .dcm files in srcDir (the study's folder, or a destination's
+//copy of it) under a new PRIMAL ID in the receiver's out_dir, and record it.  Returns the new ID, or ""
+//with the reason.  intImages: how many images it has; strFlag: why some may have details burned into
+//their pixels ("" if none).
+static std::string fMakeAnonCopy(MYSQL* mconnect, const std::string& strOld, const fs::path& srcDir, const AnonOptions& opt, int& intImages,
+                                 std::string& strFlag, std::string& strWhy) {
+    intImages = 0;
+    strFlag.clear();
+    const std::string strServerSql = fSqlStr(mconnect, fServerName(), 64);
+    const std::string strOldSql = fSqlStr(mconnect, strOld, 32);
+    bool bFound = false;
+    const std::string strRecId = fScalar(mconnect, "SELECT rec_id FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " LIMIT 1;", &bFound);
+    if(!bFound) {
+        strWhy = "there is no receive of " + strOld + " on this server.";
+        return "";
+    }
+    if(fScalar(mconnect, "SELECT COUNT(*) FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql
+               + " AND fkey IS NOT NULL AND fkey <> '' AND fkey <> '0';") != "0") {
+        strWhy = "the study's images are stored encrypted, so they can't be anonymized.";
+        return "";
+    }
+    std::error_code ec;
+    std::vector<fs::path> vecFiles;
+    if(!srcDir.empty() && fs::is_directory(srcDir, ec)) {
+        vecFiles = fListDcmFiles(srcDir);
+    }
+    if(vecFiles.empty()) {
+        strWhy = "there are no DICOM files in " + (srcDir.empty() ? std::string("the study's folder") : srcDir.string()) + ".";
+        return "";
+    }
+    RecDirs dirs;
+    if(!fGetRecDirs(mconnect, strRecId, strOld, "ANON ", dirs) || dirs.strOutDir.empty()) {
+        strWhy = "receiver " + strRecId + " has no out_dir.";
+        return "";
+    }
+    std::string strNew;
+    for(int intTry = 0; intTry < 50; intTry++) {
+        strNew = fNewPUID(strRecId);
+        if(fScalar(mconnect, "SELECT COUNT(*) FROM receive WHERE puid = " + fSqlStr(mconnect, strNew, 32) + ";") == "0"
+           && !fs::exists(fs::path(dirs.strOutDir) / strNew, ec) && !fs::exists(fs::path(dirs.strOutDir) / (strNew + ".copying"), ec)) {
+            break;
+        }
+        strNew.clear();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if(strNew.empty()) {
+        strWhy = "no free PRIMAL ID could be made.";
+        return "";
+    }
+    const fs::path newDir = fs::path(dirs.strOutDir) / strNew;
+    const fs::path tmpDir = fs::path(dirs.strOutDir) / (strNew + ".copying");
+
+    AnonState st;
+    st.opt = opt;
+    st.strName = "ANON^" + fAnonRandomText(8);
+    st.strID = "ANON" + fAnonRandomText(12);
+    st.lngShift = 30 + static_cast<long>(fAnonRand() % 3621);     //30 days to about 10 years.
+    struct NewImage {
+        std::string strFile, strSOP, strSeries, strStudy, strXfer, strModality, strSeriesDesc;
+    };
+    std::vector<NewImage> vecNew;
+    std::map<std::string, int> mapFlags;
+    try {
+        //descriptions=clean: the names and IDs of the whole study, gathered first, so a description is
+        //cleaned of a name that appears only in another file.
+        if(opt.bCleanDesc) {
+            for(const fs::path& filePath : vecFiles) {
+                DcmFileFormat fileFormat;
+                if(!fLoadDcmFile(filePath, fileFormat, strWhy)) {
+                    throw std::runtime_error(filePath.filename().string() + ": " + strWhy);
+                }
+                fAnonCollect(fileFormat.getDataset(), st.setWords);
+            }
+        }
+        fs::create_directories(tmpDir);
+        for(const fs::path& filePath : vecFiles) {
+            const std::string strName = filePath.filename().string();
+            DcmFileFormat fileFormat;
+            if(!fLoadDcmFile(filePath, fileFormat, strWhy)) {
+                throw std::runtime_error(strName + ": " + strWhy);
+            }
+            DcmDataset* pDataset = fileFormat.getDataset();
+            OFCondition cond = pDataset->loadAllDataIntoMemory();
+            if(cond.bad()) {
+                throw std::runtime_error(strName + ": cannot read the whole file: " + cond.text());
+            }
+            const std::string strBurned = fAnonBurnedIn(pDataset);
+            if(!strBurned.empty()) {
+                mapFlags[strBurned]++;
+            }
+            fAnonItem(pDataset, st);
+            fAnonMark(pDataset, opt);
+            NewImage img;
+            fGetDcmValue(pDataset, DCM_SOPInstanceUID, img.strSOP);
+            fGetDcmValue(pDataset, DCM_SeriesInstanceUID, img.strSeries);
+            fGetDcmValue(pDataset, DCM_StudyInstanceUID, img.strStudy);
+            fGetDcmValue(pDataset, DCM_Modality, img.strModality);
+            fGetDcmValue(pDataset, DCM_SeriesDescription, img.strSeriesDesc);
+            if(img.strSOP.empty() || img.strStudy.empty()) {
+                throw std::runtime_error(strName + " has no SOP Instance UID or Study Instance UID.");
+            }
+            img.strXfer = DcmXfer(pDataset->getOriginalXfer()).getXferID();
+            //The meta header: the new SOP Instance UID, and nothing about who sent it.
+            DcmMetaInfo* pMeta = fileFormat.getMetaInfo();
+            if(pMeta) {
+                for(const DcmTagKey& key : { DcmTagKey(0x0002, 0x0016), DcmTagKey(0x0002, 0x0017), DcmTagKey(0x0002, 0x0018),
+                                             DcmTagKey(0x0002, 0x0100), DcmTagKey(0x0002, 0x0102) }) {
+                    delete pMeta->remove(key);
+                }
+                pMeta->putAndInsertString(DCM_MediaStorageSOPInstanceUID, img.strSOP.c_str());
+            }
+            //The file name: storescp's modality prefix with the new SOP Instance UID (the old one was in it).
+            std::string strPrefix = strName.substr(0, strName.find('.'));
+            if(strPrefix.empty() || strPrefix.size() > 8 || !std::all_of(strPrefix.begin(), strPrefix.end(), [](unsigned char c) { return std::isalpha(c); })) {
+                strPrefix = "IM";
+            }
+            img.strFile = strPrefix + "." + img.strSOP + ".dcm";
+            cond = fileFormat.saveFile(OFFilename((tmpDir / img.strFile).c_str()), EXS_Unknown);
+            if(cond.bad()) {
+                throw std::runtime_error(strName + ": cannot save the anonymized file: " + cond.text());
+            }
+            vecNew.push_back(img);
+        }
+        fs::rename(tmpDir, newDir);
+    } catch(const std::exception& e) {
+        fs::remove_all(tmpDir, ec);
+        strWhy = e.what();
+        return "";
+    }
+
+    //Record it: the receive (anon_of), its series and images, linked for now to the original's study row
+    //(for its package.conf values and organization); fRecordEditCopy then gives it its own rows.
+    const std::string strNewSql = fSqlStr(mconnect, strNew, 32);
+    const std::string strNewDirSql = fSqlStr(mconnect, newDir.string(), 256);
+    std::vector<std::string> vecSql = {
+        "START TRANSACTION;",
+        "INSERT INTO receive (puid, group_puid, anon_of, fullpath, servername, SIUID, rec_id, tstartrec, tendrec, rec_images, rerror, senderAET, callingAET, complete)"
+            " SELECT " + strNewSql + ", " + strNewSql + ", puid, " + strNewDirSql + ", servername, " + fSqlStr(mconnect, vecNew[0].strStudy, 68)
+            + ", rec_id, NOW(), NOW(), " + std::to_string(vecNew.size()) + ", 0, 'ANON', callingAET, 1"
+            " FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " LIMIT 1;",
+        "INSERT IGNORE INTO study_puid (studyID, puid) SELECT studyID, " + strNewSql + " FROM study_puid WHERE puid = " + strOldSql + " ORDER BY studyID DESC LIMIT 1;" };
+    std::map<std::string, std::pair<const NewImage*, int>> mapSeries;
+    for(const NewImage& img : vecNew) {
+        auto& series = mapSeries[img.strSeries];
+        if(!series.first) {
+            series.first = &img;
+        }
+        series.second++;
+        vecSql.push_back("INSERT INTO image SET SOPIUID = " + fSqlStr(mconnect, img.strSOP, 68) + ", SERIUID = " + fSqlStr(mconnect, img.strSeries, 68)
+                         + ", puid = " + strNewSql + ", servername = " + strServerSql + ", ifilename = " + fSqlStr(mconnect, img.strFile, 128)
+                         + ", idate = NOW(), ilocation = " + strNewDirSql + ", TransferSyntaxUID = " + fSqlStr(mconnect, img.strXfer, 64)
+                         + " ON DUPLICATE KEY UPDATE ifilename = VALUES(ifilename);");
+    }
+    for(const auto& series : mapSeries) {
+        const NewImage& img = *series.second.first;
+        vecSql.push_back("INSERT INTO series SET SIUID = " + fSqlStr(mconnect, img.strStudy, 68) + ", SERIUID = " + fSqlStr(mconnect, img.strSeries, 68)
+                         + ", puid = " + strNewSql + ", SeriesDesc = " + fSqlStr(mconnect, img.strSeriesDesc, 256) + ", SeriesNumImg = "
+                         + std::to_string(series.second.second) + ", Modality = " + fSqlStr(mconnect, img.strModality, 16) + ";");
+    }
+    vecSql.push_back("COMMIT;");
+    for(const std::string& strSql : vecSql) {
+        if(mysql_query(mconnect, strSql.c_str()) != 0) {
+            strWhy = "recording the copy failed: " + std::string(mysql_error(mconnect)) + " (" + strSql.substr(0, 60) + "...)";
+            mysql_query(mconnect, "ROLLBACK;");
+            fs::remove_all(newDir, ec);
+            return "";
+        }
+    }
+    std::string strRecordWhy;
+    if(!fRecordEditCopy(mconnect, strNew, strRecordWhy)) {
+        fWriteLog(strNew + " ANON  The study list may not show the copy right: " + strRecordWhy, "/var/log/primal/primal.log");
+    }
+    intImages = static_cast<int>(vecNew.size());
+    int intFlagged = 0;
+    std::string strWhyFlagged;
+    for(const auto& flag : mapFlags) {
+        intFlagged += flag.second;
+        strWhyFlagged += (strWhyFlagged.empty() ? "" : ", ") + flag.first;
+    }
+    if(intFlagged > 0) {
+        strFlag = std::to_string(intFlagged) + " of " + std::to_string(intImages) + " image(s) may have patient details burned into the pixels ("
+                  + strWhyFlagged + ")";
+    }
+    fWriteLog(strOld + " ANON  Anonymized copy " + strNew + " made (" + fAnonOptionsText(opt) + "): " + std::to_string(intImages) + " image(s)."
+              + (opt.bCleanDesc ? "  Names or IDs taken out of " + std::to_string(st.intCleaned) + " description value(s)." : std::string())
+              + (strFlag.empty() ? "" : "  " + strFlag + "."), "/var/log/primal/primal.log");
+    fWriteLog(strNew + " ANON  Anonymized copy of " + strOld + ".", "/var/log/primal/primal.log");
+    return strNew;
+}
+
+//Record a rule's anonymized copy (or its failure) as a done tag_edit request, so the study's page shows it.
+static void fAnonRecordRule(MYSQL* mconnect, const std::string& strOld, const std::string& strNew, const AnonOptions& opt, const std::string& strRule,
+                            bool bOK, const std::string& strMessage) {
+    const std::string strSql = "INSERT INTO tag_edit SET puid = " + fSqlStr(mconnect, strOld, 32) + ", servername = " + fSqlStr(mconnect, fServerName(), 64)
+        + ", action = 3, options = " + fSqlStr(mconnect, fAnonOptionsText(opt), 64) + ", trequest = NOW(), requested_by = "
+        + fSqlStr(mconnect, fTrunc("rule:" + strRule, 128), 512) + ", tdone = NOW(), status = " + (bOK ? "2" : "3") + ", draft_puid = "
+        + (strNew.empty() ? std::string("NULL") : fSqlStr(mconnect, strNew, 32)) + ", message = " + fSqlStr(mconnect, fTrunc(strMessage, 256), 1024) + ";";
+    if(mysql_query(mconnect, strSql.c_str()) != 0) {
+        fWriteLog(strOld + " ANON  Cannot record the anonymizing: " + std::string(mysql_error(mconnect)), "/var/log/primal/primal.log");
+    }
+}
+
 static void fTagEditRequests(MYSQL* mconnect) {
     const std::string strServer = fServerName();
     const std::string strServerSql = fSqlStr(mconnect, strServer, 64);
     std::vector<std::vector<std::string>> vecRequests;
-    if(mysql_query(mconnect, ("SELECT id, puid, action FROM tag_edit WHERE status = 0 AND servername = " + strServerSql + " ORDER BY id;").c_str()) != 0) {
+    if(mysql_query(mconnect, ("SELECT id, puid, action, IFNULL(options, '') FROM tag_edit WHERE status = 0 AND servername = " + strServerSql + " ORDER BY id;").c_str()) != 0) {
         //Before primal_db upgrade has added the table: say so once.
         fLogOnce("tag_edit:sql", "EDIT  Tag edit requests can't be read: " + std::string(mysql_error(mconnect)));
         return;
     }
     if(MYSQL_RES* result = mysql_store_result(mconnect)) {
         while(MYSQL_ROW row = mysql_fetch_row(result)) {
-            vecRequests.push_back({ fRowStr(row, 0), fRowStr(row, 1), fRowStr(row, 2) });
+            vecRequests.push_back({ fRowStr(row, 0), fRowStr(row, 1), fRowStr(row, 2), fRowStr(row, 3) });
         }
         mysql_free_result(result);
     }
@@ -5148,7 +5877,7 @@ static void fTagEditRequests(MYSQL* mconnect) {
         if(request[2] == "2") {
             std::string strWhy;
             if(!fIsEditDraft(mconnect, strSrc)) {
-                fail("only an edited copy that hasn't been sent can be deleted.");
+                fail("only an edited or anonymized copy that hasn't been sent can be deleted.");
             } else if(fScalar(mconnect, "SELECT COUNT(*) FROM tag_edit WHERE status < 2 AND id <> " + strID + " AND (puid = " + strSrcSql
                               + " OR draft_puid = " + strSrcSql + ");") != "0") {
                 fail("another request for this copy is waiting.");
@@ -5158,6 +5887,35 @@ static void fTagEditRequests(MYSQL* mconnect) {
                 fWriteLog(strSrc + " EDIT  Edited copy deleted (request " + strID + ").", "/var/log/primal/primal.log");
                 done(strSrc, "Deleted.");
             }
+            continue;
+        }
+
+        //Anonymize (the button): an anonymized copy, not sent.
+        if(request[2] == "3") {
+            AnonOptions opt;
+            std::string strWhy, strFlag;
+            int intImages = 0;
+            if(!fParseAnonOptions(request[3], opt, strWhy)) {
+                fail(strWhy);
+                continue;
+            }
+            if(fScalar(mconnect, "SELECT COUNT(*) FROM receive WHERE puid = " + strSrcSql + " AND servername = " + strServerSql + " AND complete = 0;") != "0"
+               || fScalar(mconnect, "SELECT COUNT(*) FROM process WHERE puid = " + strSrcSql + " AND servername = " + strServerSql + " AND complete = 0;") != "0") {
+                fail("the study is still being received or processed; try again when it is done.");
+                continue;
+            }
+            const fs::path srcDir = fScalar(mconnect, "SELECT ilocation FROM image WHERE puid = " + strSrcSql + " AND servername = " + strServerSql
+                                            + " AND ilocation IS NOT NULL AND ilocation <> '' LIMIT 1;");
+            const std::string strNew = fMakeAnonCopy(mconnect, strSrc, srcDir, opt, intImages, strFlag, strWhy);
+            if(strNew.empty()) {
+                fail(strWhy);
+                continue;
+            }
+            mysql_query(mconnect, ("UPDATE tag_edit SET options = " + fSqlStr(mconnect, fAnonOptionsText(opt), 64) + " WHERE id = " + strID + ";").c_str());
+            fWriteLog(strNew + " ANON  Request " + strID + " by " + fScalar(mconnect, "SELECT requested_by FROM tag_edit WHERE id = " + strID + ";") + ".",
+                      "/var/log/primal/primal.log");
+            done(strNew, std::to_string(intImages) + " image(s) anonymized; the copy hasn't been sent."
+                         + (strFlag.empty() ? std::string() : "  WARNING: " + strFlag + "; look at them before sending."));
             continue;
         }
 
@@ -5549,7 +6307,7 @@ static std::string fHl7First(const Hl7Message& msg, const std::string& strRef) {
 //Run an HL7 receiver's rules on one message.  False if a rule failed (logged).
 static bool fApplyHl7Rules(MYSQL* mconnect, const std::string& strPUID, const std::string& strRecId, const Hl7Message& msg) {
     static const std::map<std::string, std::string> mapActions = {
-        {"1", "Pass"}, {"2", "Drop"}, {"4", "Error"}, {"5", "Send"}, {"6", "Jump"}, {"7", "Modify"}, {"8", "SR->SC"}};
+        {"1", "Pass"}, {"2", "Drop"}, {"4", "Error"}, {"5", "Send"}, {"6", "Jump"}, {"7", "Modify"}, {"8", "SR->SC"}, {"9", "Anonymize"}};
     bool bAllOK = true;
     for(const ProcRule& rule : fLoadRules(mconnect, strRecId, strPUID)) {
         if(rule.strType != "hl7" || !rule.bUsable) {
@@ -5736,12 +6494,19 @@ static void fHL7Intake(MYSQL* mconnect) {
 //  3. For each destination that has its own rules (proc_dest = its conf_send_id): if one of them
 //     would change a file, copy <PUID> to <PUID>.<dest> and run that destination's rules on the
 //     copy.  Destination rules therefore always see the study after every all-destination change.
+//  4. Look at the Anonymize rules (action 9): each one that matches is put in vecAnon, in rule order.
 //vecDests is filled with the receiver's active destinations, for the send rows, and dirs with its
 //directories, so fProcess can move the study to out_dir.  Returns false if the study couldn't be
 //processed or any rule failed (it is then marked perror, left in proc_dir and not sent).
-bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<SendDest>& vecDests, RecDirs& dirs) {
+struct AnonMatch {
+    int intDest = 0;            //0: every destination.
+    std::string strRule;
+    AnonOptions opt;
+};
+bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<SendDest>& vecDests, RecDirs& dirs, std::vector<AnonMatch>& vecAnon) {
     std::string strLogMessage;
     vecDests.clear();
+    vecAnon.clear();
 
     std::string strRecID = fRecIdFromPUID(strPUID);
     if(strRecID.empty()) {
@@ -5796,9 +6561,30 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
     bool bAllOK = true;
     std::vector<const ProcRule*> vecShared;
     std::map<int, std::vector<const ProcRule*>> mapDestRules;
+    std::vector<std::pair<const ProcRule*, AnonOptions>> vecAnonRules;
     for(const ProcRule& rule : vecRules) {
+        //Anonymize rules don't run with the others: they are looked at once all the rules have run (step 4).
+        const bool bAnon = (rule.strAction == "9" && rule.strType != "hl7");
+        AnonOptions opt;
+        if(bAnon) {
+            std::string strWhy;
+            if(rule.strType != "tag") {
+                fWriteLog(strPUID + " PROC " + rule.strName + " is a " + rule.strType + " rule; Anonymize works only with tag rules.  Fix the rule.", "/var/log/primal/primal.log");
+                bAllOK = false;
+                continue;
+            }
+            if(!fParseAnonOptions(rule.strActionValue, opt, strWhy)) {
+                fWriteLog(strPUID + " PROC " + rule.strName + " has the Action Value '" + rule.strActionValue + "': " + strWhy, "/var/log/primal/primal.log");
+                bAllOK = false;
+                continue;
+            }
+        }
         if(rule.intDest == 0) {
-            vecShared.push_back(&rule);
+            if(bAnon) {
+                vecAnonRules.emplace_back(&rule, opt);
+            } else {
+                vecShared.push_back(&rule);
+            }
             continue;
         }
         auto itDest = std::find_if(vecAllDests.begin(), vecAllDests.end(), [&](const SendDest& d) { return d.intId == rule.intDest; });
@@ -5814,6 +6600,8 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
         } else if(!itDest->bActive) {
             strLogMessage = strPUID + " PROC " + rule.strName + " is for destination " + std::to_string(rule.intDest) + " (" + itDest->strName + "), which is not active.  Skipping rule.";
             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+        } else if(bAnon) {
+            vecAnonRules.emplace_back(&rule, opt);
         } else {
             mapDestRules[rule.intDest].push_back(&rule);
         }
@@ -5863,6 +6651,52 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
     }
     if(!fDropMarkedFiles(strPUID, studyPath, marks)) {
         bAllOK = false;
+    }
+
+    //Step 4: Anonymize rules, on the study as the destination gets it (its own copy, if it has one), after
+    //every other rule.  A rule matches if any file that is sent matches its tag condition (as for any tag
+    //rule, a file without the tag doesn't match).  fProcess makes the anonymized copies.
+    for(const auto& anonRule : vecAnonRules) {
+        if(!bAllOK) {
+            break;
+        }
+        const ProcRule& rule = *anonRule.first;
+        fs::path dirPath = studyPath;
+        if(rule.intDest != 0 && fs::is_directory(fs::path(strProcDir) / (strPUID + "." + std::to_string(rule.intDest)))) {
+            dirPath = fs::path(strProcDir) / (strPUID + "." + std::to_string(rule.intDest));
+        }
+        std::string strMatched;
+        bool bMatch = false;
+        for(const fs::path& filePath : fListDcmFiles(dirPath)) {
+            DcmFileFormat fileFormat;
+            std::string strError, strValue;
+            if(!fLoadDcmFile(filePath, fileFormat, strError)) {
+                fWriteLog(strPUID + " PROC " + rule.strName + " file " + filePath.filename().string() + " " + strError, "/var/log/primal/primal.log");
+                bAllOK = false;
+                break;
+            }
+            if(!fGetDcmValue(fileFormat.getDataset(), rule.tagKey, strValue)) {
+                continue;
+            }
+            try {
+                if(fRuleCondMatch(rule.strOp, rule.pRegexCond.get(), rule.strCond, strValue)) {
+                    bMatch = true;
+                    strMatched = filePath.filename().string();
+                    break;
+                }
+            } catch(const PrimRegexError& e) {
+                fWriteLog(strPUID + " PROC " + rule.strName + " condition regex '" + rule.strCond + "' failed while matching: " + e.what() + ".", "/var/log/primal/primal.log");
+                bAllOK = false;
+                break;
+            }
+        }
+        const std::string strFor = rule.intDest == 0 ? std::string("every destination") : "destination " + std::to_string(rule.intDest);
+        if(bMatch) {
+            fWriteLog(strPUID + " PROC " + rule.strName + " matches " + strMatched + ": " + strFor + " gets an anonymized copy instead of the study.", "/var/log/primal/primal.log");
+            vecAnon.push_back({ rule.intDest, rule.strName, anonRule.second });
+        } else if(bAllOK) {
+            fWriteLog(strPUID + " PROC " + rule.strName + " (Anonymize, " + strFor + ") matches no file.", "/var/log/primal/primal.log");
+        }
     }
     if(!bAllOK) {
         fWriteLog(strPUID + " PROC One or more rules failed; see the messages above.", "/var/log/primal/primal.log");
@@ -5918,9 +6752,10 @@ void fProcess() {
 
                 bool bOK = false;
                 std::vector<SendDest> vecDests;
+                std::vector<AnonMatch> vecAnon;
                 RecDirs dirs;
                 try {
-                    bOK = fProcessStudy(mconnect, strPUID, vecDests, dirs);
+                    bOK = fProcessStudy(mconnect, strPUID, vecDests, dirs, vecAnon);
                     //Processed: move the study and any per-destination copies to out_dir, where
                     //fSend picks them up.  If that fails the study stays in proc_dir, unsent.
                     if(bOK) {
@@ -5961,8 +6796,81 @@ void fProcess() {
                         fWriteLog(strPUID + " SEND  WARNING: receiver " + fRecIdFromPUID(strPUID) + " has no active send destinations configured; moving the study to sent_dir unsent.", "/var/log/primal/primal.log");
                         fMoveStudyToSent(mconnect, strPUID, strPservername);
                     }
+
+                    //Anonymize rules: each destination they cover (the first matching rule for it) gets an
+                    //anonymized copy of what it would have been sent, and the original isn't sent there.  One
+                    //copy per folder and rule.  A copy with images that may have details burned into the
+                    //pixels is held (sent nowhere) for someone to look at.  If a copy can't be made, those
+                    //destinations get nothing and the study is marked in error.
+                    std::map<int, const AnonMatch*> mapAnonFor;
+                    if(lngScriptSends > 0 && !vecAnon.empty()) {
+                        fWriteLog(strPUID + " PROC ERROR: an Anonymize rule matched, but a script rule already queued its own sends, which can't be replaced by an anonymized copy.  Nothing anonymized; study marked in error.",
+                                  "/var/log/primal/primal.log");
+                        fProcQuery(mconnect, "UPDATE process SET perror=1 WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
+                    } else {
+                        for(const AnonMatch& match : vecAnon) {
+                            for(const SendDest& dest : vecDests) {
+                                if((match.intDest == 0 || match.intDest == dest.intId) && !mapAnonFor.count(dest.intId)) {
+                                    mapAnonFor[dest.intId] = &match;
+                                }
+                            }
+                        }
+                    }
+                    std::map<std::pair<std::string, const AnonMatch*>, std::vector<const SendDest*>> mapAnonGroups;
+                    for(const SendDest& dest : vecDests) {
+                        auto it = mapAnonFor.find(dest.intId);
+                        if(it == mapAnonFor.end()) {
+                            continue;
+                        }
+                        fs::path srcPath = fs::path(dirs.strOutDir) / (strPUID + "." + std::to_string(dest.intId));
+                        if(!fs::is_directory(srcPath)) {
+                            srcPath = fs::path(dirs.strOutDir) / strPUID;
+                        }
+                        if(fs::is_directory(srcPath) && fListDcmFiles(srcPath).empty()) {
+                            fWriteLog(strPUID + " PROC WARNING: Drop rules took out every file for destination " + std::to_string(dest.intId) + " (" + dest.strName + "); nothing to anonymize or send.", "/var/log/primal/primal.log");
+                            continue;
+                        }
+                        mapAnonGroups[{ srcPath.string(), it->second }].push_back(&dest);
+                    }
+                    for(const auto& group : mapAnonGroups) {
+                        const AnonMatch& match = *group.first.second;
+                        std::string strDestNames;
+                        for(const SendDest* pDest : group.second) {
+                            strDestNames += (strDestNames.empty() ? "" : ", ") + std::to_string(pDest->intId) + " (" + pDest->strName + ")";
+                        }
+                        std::string strFlag, strWhy;
+                        int intImages = 0;
+                        const std::string strNew = fMakeAnonCopy(mconnect, strPUID, group.first.first, match.opt, intImages, strFlag, strWhy);
+                        if(strNew.empty()) {
+                            fWriteLog(strPUID + " PROC ERROR: " + match.strRule + " could not make the anonymized copy: " + strWhy + "  Nothing sent to destination(s) "
+                                      + strDestNames + "; study marked in error.", "/var/log/primal/primal.log");
+                            fProcQuery(mconnect, "UPDATE process SET perror=1 WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
+                            fAnonRecordRule(mconnect, strPUID, "", match.opt, match.strRule, false, "Not anonymized: " + strWhy + "  Nothing was sent to " + strDestNames + ".");
+                            continue;
+                        }
+                        if(!strFlag.empty()) {
+                            fWriteLog(strNew + " PROC HELD: " + strFlag + ".  Not sent to destination(s) " + strDestNames + "; look at the images and send it from its page.",
+                                      "/var/log/primal/primal.log");
+                            fAnonRecordRule(mconnect, strPUID, strNew, match.opt, match.strRule, true, "Held, not sent: " + strFlag + ".  Look at the images and send it by hand (meant for "
+                                            + strDestNames + ").");
+                            continue;
+                        }
+                        const fs::path newPath = fs::path(dirs.strOutDir) / strNew;
+                        for(const SendDest* pDest : group.second) {
+                            fProcQuery(mconnect, "INSERT INTO send SET puid=\"" + strNew + "\", servername=\"" + strPservername + "\", tdestnum=" + std::to_string(pDest->intId)
+                                                 + ", tdest=\"" + fSqlEscape(mconnect, fTrunc(pDest->strName, 64)) + "\", slocation=\"" + fSqlEscape(mconnect, newPath.string())
+                                                 + "\", tstartsend=NOW(), complete=0;");
+                            fWriteLog(strNew + " PROC Queued for sending to destination " + std::to_string(pDest->intId) + " (" + pDest->strName + ") from " + newPath.string()
+                                      + " (anonymized copy of " + strPUID + ").", "/var/log/primal/primal.log");
+                        }
+                        fAnonRecordRule(mconnect, strPUID, strNew, match.opt, match.strRule, true, std::to_string(intImages) + " image(s) anonymized; sent to " + strDestNames + ".");
+                    }
+
                     long lngQueued = 0;
                     for(const SendDest& dest : (lngScriptSends > 0 ? std::vector<SendDest>() : vecDests)) {
+                        if(mapAnonFor.count(dest.intId)) {
+                            continue;   //It gets the anonymized copy (or nothing, above).
+                        }
                         //slocation: the folder this destination gets, i.e. its own copy if processing made one.
                         fs::path sendPath = fs::path(dirs.strOutDir) / (strPUID + "." + std::to_string(dest.intId));
                         if(!fs::is_directory(sendPath)) {
@@ -5979,7 +6887,10 @@ void fProcess() {
                         fWriteLog(strPUID + " PROC Queued for sending to destination " + std::to_string(dest.intId) + " (" + dest.strName + ") from " + sendPath.string() + ".", "/var/log/primal/primal.log");
                         lngQueued++;
                     }
-                    if(lngScriptSends == 0 && !vecDests.empty() && lngQueued == 0) {
+                    if(lngScriptSends == 0 && !vecDests.empty() && lngQueued == 0 && mapAnonFor.size() == vecDests.size()) {
+                        fWriteLog(strPUID + " PROC Every destination gets an anonymized copy; the original is kept and not sent.  Moving it to sent_dir.", "/var/log/primal/primal.log");
+                        fMoveStudyToSent(mconnect, strPUID, strPservername);
+                    } else if(lngScriptSends == 0 && !vecDests.empty() && lngQueued == 0) {
                         fWriteLog(strPUID + " SEND  WARNING: every file was dropped by rules; nothing to send.  Moving the study to sent_dir.", "/var/log/primal/primal.log");
                         fMoveStudyToSent(mconnect, strPUID, strPservername);
                     }
