@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 2.01.00
-	//2026-12-08
+	//Version 2.02.00
+	//2026-12-14
 	//Start, stop and restart prim_server (the prim_server.service systemd service) on this server, and show
 	//the storescp receivers that are running against the ones that should be.
 session_start();
@@ -155,22 +155,39 @@ function fRunningStorescp() {
 	if(preg_match('/^btime (\d+)$/m', (string)@file_get_contents('/proc/stat'), $arrMatch)) {
 		$intBoot = (int)$arrMatch[1];
 	}
-	foreach((array)@scandir('/proc') as $strPID) {
-		if(!ctype_digit((string)$strPID)) {
-			continue;
+	//Each storescp's arguments and stat line, from prim_service_web (with SELinux enforcing the web server
+	//can't see prim_server's processes itself), or else from /proc directly.
+	$arrRaw = array();
+	$arrOut = array();
+	$intRet = 1;
+	exec(PRIMAL_BIN . '/prim_service_web storescp 2>/dev/null', $arrOut, $intRet);
+	if($intRet == 0) {
+		foreach($arrOut as $strLine) {
+			$arrParts = explode("\t", $strLine);
+			if(count($arrParts) >= 3 && ctype_digit($arrParts[0])) {
+				$arrRaw[(int)$arrParts[0]] = array(array_slice($arrParts, 2), $arrParts[1]);
+			}
 		}
-		$strCmd = @file_get_contents('/proc/' . $strPID . '/cmdline');
-		if($strCmd === false || $strCmd === '') {
-			continue;
+	} else {
+		foreach((array)@scandir('/proc') as $strPID) {
+			if(!ctype_digit((string)$strPID)) {
+				continue;
+			}
+			$strCmd = @file_get_contents('/proc/' . $strPID . '/cmdline');
+			if($strCmd === false || $strCmd === '') {
+				continue;
+			}
+			$arrRaw[(int)$strPID] = array(explode("\0", rtrim($strCmd, "\0")), (string)@file_get_contents('/proc/' . $strPID . '/stat'));
 		}
-		$arrArgs = explode("\0", rtrim($strCmd, "\0"));
+	}
+	foreach($arrRaw as $strPID => $arrEntry) {
+		list($arrArgs, $strStat) = $arrEntry;
 		if(basename($arrArgs[0]) != 'storescp') {
 			continue;
 		}
 		$arrProc = array('pid' => (int)$strPID, 'ppid' => 0, 'start' => 0, 'bin' => $arrArgs[0],
 			'aet' => '', 'dir' => '', 'recid' => '', 'port' => '', 'children' => 0);
 		//stat: "pid (comm) state ppid ...": field 4 is the parent, field 22 the start time in clock ticks after boot.
-		$strStat = (string)@file_get_contents('/proc/' . $strPID . '/stat');
 		$intPos = strrpos($strStat, ')');
 		if($intPos !== false) {
 			$arrStat = explode(' ', trim(substr($strStat, $intPos + 1)));

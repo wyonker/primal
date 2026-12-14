@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 29
-#2026-12-09
+#Version 30
+#2026-12-14
 # Author:  Will Yonker
 # License GPLv3
 
@@ -75,25 +75,6 @@ echo "Checking the permissions of the scripts this one runs"
 			fi
 		fi
 	done
-
-echo "Checking SELinux status"
-	ISENABLED=`/usr/sbin/getenforce 2>&1`
-	if [ "$ISENABLED" != "Disabled" ]
-	then
-		echo "SELinux is enabled.  Disabling..."
-		setenforce 0
-	else
-		echo "SELinux is disabled.  Good."
-	fi
-	ISENABLED=`cat /etc/selinux/config|grep "^SELINUX="|cut -d "=" -f2|tr '[:upper:]' '[:lower:]'`
-	if [ "$ISENABLED" != "disabled" ]
-	then
-		echo "SELinux is not disabled in the configuration file.  Disabling..."
-		cd /etc/selinux; sed -i 's/=enforcing/=disabled/g' config; cd $CURDIR
-	else
-		echo "SELinux is not configured.  Good."
-	fi
-	sleep 1
 
 #The packages are built for, and on, RHEL 9 or 10 and the releases built from them (AlmaLinux, Rocky).
 OSVER=`rpm --eval '%{?rhel}' 2>/dev/null`

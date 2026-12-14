@@ -1,0 +1,527 @@
+<?php
+	//License GPLv3
+	//Version 1.00.00
+	//2026-12-14
+	//Server overview, for security level 254: prim_server's state (with Start, Stop and Restart), its queues,
+	//the system's load, memory and busiest processes (from top), disk space (df), the size of PRIMAL's
+	//folders (du), and the size of each table in the primal database.  Folders and tables are always shown
+	//in the same order, so two visits (or two servers) can be compared at a glance.
+session_start();
+require_once('config.php');
+require_once('functions.php');
+Display_Header();
+
+if(!isset($_SESSION['active']) || $_SESSION['active'] != '1') {
+	header("Location: login.php");
+	exit();
+}
+define('OV_LEVEL', 254);
+if((int)($_SESSION['login_sec_level'] ?? 0) < OV_LEVEL) {
+	echo '<HTML><HEAD><TITLE>PRIMAL Web Interface</TITLE><link rel="stylesheet" href="default.css"></HEAD><BODY>';
+	echo '<p>The server overview needs security level ' . OV_LEVEL . '.  <a href="index.php">Back to the study list</a></p></BODY></HTML>';
+	exit();
+}
+
+//Times on this page in the server's own time zone (/etc/localtime), not PHP's default (often UTC).
+$strLocalTime = @readlink('/etc/localtime');
+if($strLocalTime !== false && ($intPos = strpos($strLocalTime, 'zoneinfo/')) !== false) {
+	@date_default_timezone_set(substr($strLocalTime, $intPos + 9));
+}
+
+//Start, stop and restart: the same per-session token and sudo commands as setup_restart.php.
+if(empty($_SESSION['svc_token'])) {
+	$_SESSION['svc_token'] = bin2hex(random_bytes(16));
+}
+$bAuto = (isset($_GET['auto']) && $_GET['auto'] == '1');
+$strSelf = 'overview.php' . ($bAuto ? '?auto=1' : '');
+if($_SERVER['REQUEST_METHOD'] == 'POST') {
+	$strAction = isset($_POST['action']) ? $_POST['action'] : '';
+	if(!isset($_POST['token']) || !hash_equals($_SESSION['svc_token'], $_POST['token'])) {
+		$_SESSION['svc_message'] = 'The request expired.  Please try again.';
+	} elseif(!in_array($strAction, array('start', 'stop', 'restart'), true)) {
+		$_SESSION['svc_message'] = 'Unknown action.';
+	} else {
+		$strError = fPrimServerControl($strAction);
+		if($strError == '') {
+			$_SESSION['svc_message'] = ucfirst($strAction) . ' requested at ' . date('H:i:s') . '.';
+			$_SESSION['svc_requested'] = time();
+		} else {
+			$_SESSION['svc_message'] = 'Could not ' . $strAction . ' prim_server: ' . $strError;
+		}
+	}
+	header("Location: " . $strSelf);
+	exit();
+}
+
+function fOvH($strValue) {
+	return htmlspecialchars((string)$strValue, ENT_QUOTES);
+}
+
+//Rows of a query, or null when it fails (a table that isn't there, a database the login can't read).
+function fOvRows($strQuery) {
+	global $conn;
+	try {
+		$result = $conn->query($strQuery);
+	} catch(Throwable $e) {
+		return null;
+	}
+	if(!($result instanceof mysqli_result)) {
+		return null;
+	}
+	return $result->fetch_all(MYSQLI_ASSOC);
+}
+function fOvValue($strQuery) {
+	$arrRows = fOvRows($strQuery);
+	return ($arrRows === null || count($arrRows) == 0) ? null : reset($arrRows[0]);
+}
+
+//Bytes as B, KB, MB, GB or TB (1024s), with the exact number on hover.
+function fOvBytes($fltBytes, $bCell = true, $strTitle = '', $strStyle = '') {
+	if($fltBytes === null) {
+		return $bCell ? '<td align="right">-</td>' : '-';
+	}
+	$arrUnits = array('B', 'KB', 'MB', 'GB', 'TB', 'PB');
+	$fltValue = (float)$fltBytes;
+	$intUnit = 0;
+	while($fltValue >= 1024 && $intUnit < count($arrUnits) - 1) {
+		$fltValue /= 1024;
+		$intUnit++;
+	}
+	$strText = ($intUnit == 0 ? (string)(int)$fltValue : number_format($fltValue, $fltValue < 10 ? 2 : 1)) . ' ' . $arrUnits[$intUnit];
+	return $bCell ? '<td align="right"' . ($strStyle != '' ? ' style="' . $strStyle . '"' : '') . ' title="' . fOvH(($strTitle != '' ? $strTitle . ': ' : '') . number_format((float)$fltBytes) . ' bytes') . '">' . $strText . '</td>' : $strText;
+}
+
+//A used/total bar, red from 90%, orange from 75%.
+function fOvBar($fltUsed, $fltTotal) {
+	$intPct = ($fltTotal > 0) ? (int)round(100 * $fltUsed / $fltTotal) : 0;
+	$strColor = ($intPct >= 90) ? '#c00' : (($intPct >= 75) ? '#e67b02' : '#2a8a2a');
+	return '<td><div style="width:160px; border:1px solid #888; background:#fff; display:inline-block; vertical-align:middle">'
+		. '<div style="width:' . min(100, $intPct) . '%; height:10px; background:' . $strColor . '"></div></div> '
+		. '<span style="color:' . ($intPct >= 90 ? '#c00' : 'inherit') . '">' . $intPct . '%</span></td>';
+}
+
+function fOvDuration($intSeconds) {
+	$intDays = intdiv($intSeconds, 86400);
+	$intSeconds %= 86400;
+	return ($intDays > 0 ? $intDays . ' day' . ($intDays == 1 ? '' : 's') . ', ' : '')
+		. intdiv($intSeconds, 3600) . ' h ' . intdiv($intSeconds % 3600, 60) . ' min';
+}
+
+//The cpu line of /proc/stat: [busy, total] jiffies.
+function fOvCpuTimes() {
+	$strStat = @file_get_contents('/proc/stat');
+	if($strStat === false || !preg_match('/^cpu\s+(.*)$/m', $strStat, $arrMatch)) {
+		return null;
+	}
+	$arrValues = array_map('intval', preg_split('/\s+/', trim($arrMatch[1])));
+	$intTotal = array_sum($arrValues);
+	$intIdle = ($arrValues[3] ?? 0) + ($arrValues[4] ?? 0);   //idle and iowait
+	return array($intTotal - $intIdle, $intTotal);
+}
+
+function fOvMemInfo() {
+	$arrMem = array();
+	foreach(@file('/proc/meminfo') ?: array() as $strLine) {
+		if(preg_match('/^(\w+):\s+(\d+)\s*kB/', $strLine, $arrMatch)) {
+			$arrMem[$arrMatch[1]] = 1024 * (float)$arrMatch[2];
+		}
+	}
+	return $arrMem;
+}
+
+//top's RES column in KiB: plain KiB, or with a unit (m, g, t) when it is large.
+function fOvKiB($strRes) {
+	$arrMult = array('m' => 1024, 'g' => 1024 * 1024, 't' => 1024 * 1024 * 1024);
+	$strUnit = strtolower(substr((string)$strRes, -1));
+	return isset($arrMult[$strUnit]) ? (float)substr($strRes, 0, -1) * $arrMult[$strUnit] : (float)$strRes;
+}
+
+//top (through prim_service_web, which sees every process even with SELinux enforcing), run twice half
+//a second apart (-n 2 -d 0.5), so the second report's %CPU is for that half second
+//rather than since each process started.  Returns [the second report's summary lines, its $intRows busiest
+//processes]: by %CPU, then by memory (RES), since most processes are idle in any half second.
+function fOvTop($intRows) {
+	$arrOut = array();
+	$intRet = 0;
+	exec(PRIMAL_BIN . '/prim_service_web top 2>&1', $arrOut, $intRet);
+	$intStart = -1;
+	foreach($arrOut as $intLC => $strLine) {
+		if(strncmp($strLine, 'top - ', 6) == 0) {
+			$intStart = $intLC;
+		}
+	}
+	if($intRet != 0 || $intStart < 0) {
+		return array(array(), array());
+	}
+	$arrSummary = array();
+	$arrProcs = array();
+	$bRows = false;
+	for($intLC = $intStart; $intLC < count($arrOut); $intLC++) {
+		$strLine = trim($arrOut[$intLC]);
+		if(!$bRows) {
+			if(strncmp($strLine, 'PID ', 4) == 0) {
+				$bRows = true;
+			} elseif($strLine != '') {
+				$arrSummary[] = $strLine;
+			}
+		} elseif($strLine != '') {
+			//PID USER PR NI VIRT RES SHR S %CPU %MEM TIME+ COMMAND
+			$arrFields = preg_split('/\s+/', $strLine, 12);
+			if(count($arrFields) == 12) {
+				$arrProcs[] = $arrFields;
+			}
+		}
+	}
+	usort($arrProcs, function($a, $b) {
+		return ((float)$b[8] <=> (float)$a[8]) ?: (fOvKiB($b[5]) <=> fOvKiB($a[5]));
+	});
+	return array($arrSummary, array_slice($arrProcs, 0, $intRows));
+}
+
+//du -s for each folder, one at a time (du counts a folder given twice, or inside another one given, only
+//once).  Returns folder => [bytes or null, note].  A folder too big to finish in $intTimeout seconds
+//shows as timed out rather than holding up the page for ever.
+function fOvDu($arrDirs, $intTimeout) {
+	$arrSizes = array();
+	foreach($arrDirs as $strDir) {
+		if(!is_dir($strDir)) {
+			$arrSizes[$strDir] = array(null, 'missing');
+			continue;
+		}
+		$arrOut = array();
+		$intRet = 0;
+		exec('/usr/bin/timeout ' . (int)$intTimeout . ' /usr/bin/nice -n 19 /usr/bin/du -s -B1 -- ' . escapeshellarg($strDir) . ' 2>/dev/null', $arrOut, $intRet);
+		$strLast = end($arrOut);
+		if($intRet == 124) {
+			$arrSizes[$strDir] = array(null, 'timed out');
+		} elseif($strLast !== false && preg_match('/^(\d+)\s/', $strLast, $arrMatch)) {
+			//du exits 1 when some files couldn't be read; the size is then of what it could read.
+			$arrSizes[$strDir] = array((float)$arrMatch[1], $intRet == 0 ? '' : 'some unreadable');
+		} else {
+			$arrSizes[$strDir] = array(null, 'unreadable');
+		}
+	}
+	return $arrSizes;
+}
+
+$strServer = fPrimalServerName();
+$strServerQ = $conn->real_escape_string($strServer);
+
+//Service state, read before anything slow, and the refresh: 3 seconds while it is changing, 30 with auto.
+$arrStatus = fPrimServerStatus();
+$strState = $arrStatus['ActiveState'];
+$bInstalled = ($arrStatus['LoadState'] != 'not-found');
+$bChanging = in_array($strState, array('activating', 'deactivating', 'reloading'), true)
+	|| (isset($_SESSION['svc_requested']) && time() - $_SESSION['svc_requested'] < 15);
+
+$fltPageStart = microtime(true);
+$arrCpu1 = fOvCpuTimes();
+list($arrTopSummary, $arrTopProcs) = fOvTop(15);
+$arrCpu2 = fOvCpuTimes();
+
+echo <<<EOT
+<HTML>
+<!DOCTYPE !DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
+            "http://www.w3.org/TR/html4/loose.dtd">
+<HEAD>
+    <TITLE>PRIMAL Web Interface</TITLE>
+    <link rel="stylesheet" href="default.css">
+    <style>
+      table.ov { border-collapse: collapse; }
+      table.ov td.grp { background: #ddd; font-weight: bold; }
+      table.ov td.dim { color: #888; }
+      .ovnote { font-size: 12px; color: #555; }
+    </style>
+
+EOT;
+if($bChanging) {
+	echo '    <meta http-equiv="refresh" content="3;url=' . fOvH($strSelf) . '">' . "\n";
+} elseif($bAuto) {
+	echo '    <meta http-equiv="refresh" content="30;url=overview.php?auto=1">' . "\n";
+}
+echo "</HEAD>\n<BODY>\n";
+Display_Header2();
+
+echo '<H2>Server Overview</H2>';
+echo '<p>' . fOvH($strServer) . ' at ' . date('Y-m-d H:i:s') . ' &nbsp; <a class="button" href="' . fOvH($strSelf) . '">Refresh</a> ';
+echo $bAuto ? '<a class="button" href="overview.php">Stop refreshing</a>' : '<a class="button" href="overview.php?auto=1">Refresh every 30 seconds</a>';
+echo '</p>';
+
+//----- prim_server
+echo '<H3>PRIMAL Service</H3>';
+if(isset($_SESSION['svc_message'])) {
+	echo '<p><b>' . nl2br(fOvH($_SESSION['svc_message'])) . '</b></p>';
+	if(!$bChanging) {
+		unset($_SESSION['svc_message']);
+	}
+}
+if(!$bInstalled) {
+	echo '<p>prim_server.service is not installed on this server.</p>';
+} else {
+	$arrStateText = array('active' => 'Running', 'inactive' => 'Stopped', 'failed' => 'Failed',
+		'activating' => 'Starting', 'deactivating' => 'Stopping', 'reloading' => 'Reloading');
+	$strStateText = $arrStateText[$strState] ?? $strState;
+	$strColor = ($strState == 'active') ? 'green' : (($strState == 'failed' || $strState == 'inactive') ? 'red' : 'orange');
+	echo '<table border="1" cellpadding="4" class="ov">';
+	echo '<tr><th align="left">prim_server</th><td><b style="color:' . $strColor . '">' . fOvH($strStateText) . '</b>';
+	if($arrStatus['SubState'] != '' && $arrStatus['SubState'] != $strState) {
+		echo ' (' . fOvH($arrStatus['SubState']) . ')';
+	}
+	echo '</td></tr>';
+	if($strState == 'active') {
+		echo '<tr><th align="left">Since</th><td>' . fOvH($arrStatus['ActiveEnterTimestamp']) . '</td></tr>';
+		echo '<tr><th align="left">Process ID</th><td>' . fOvH($arrStatus['MainPID']) . '</td></tr>';
+	} elseif($arrStatus['InactiveEnterTimestamp'] != '') {
+		echo '<tr><th align="left">Stopped at</th><td>' . fOvH($arrStatus['InactiveEnterTimestamp']) . '</td></tr>';
+	}
+	if($strState == 'failed' && $arrStatus['Result'] != '') {
+		echo '<tr><th align="left">Reason</th><td>' . fOvH($arrStatus['Result']) . '</td></tr>';
+	}
+	$strLastRec = fOvValue("SELECT MAX(tstartrec) FROM receive WHERE servername = '$strServerQ';");
+	$strLastSent = fOvValue("SELECT MAX(tendsend) FROM send WHERE servername = '$strServerQ' AND complete = 1 AND serror = 0;");
+	echo '<tr><th align="left">Last received</th><td>' . fOvH($strLastRec ?? 'never') . '</td></tr>';
+	echo '<tr><th align="left">Last sent</th><td>' . fOvH($strLastSent ?? 'never') . '</td></tr>';
+	echo '</table><br>';
+
+	echo '<form method="post" action="' . fOvH($strSelf) . '">';
+	echo '<input type="hidden" name="token" value="' . fOvH($_SESSION['svc_token']) . '">';
+	if($strState != 'active' && $strState != 'activating') {
+		echo '<button type="submit" name="action" value="start">Start</button> ';
+	} else {
+		echo '<button type="submit" name="action" value="restart" onclick="return confirm(\'Restart prim_server?  Receiving pauses for a few seconds.\');">Restart</button> ';
+		echo '<button type="submit" name="action" value="stop" onclick="return confirm(\'Stop prim_server?  This server stops receiving, processing and sending until it is started again.\');">Stop</button>';
+	}
+	echo ' &nbsp;<a href="setup_restart.php">Receivers and the log</a></form>';
+}
+
+//----- Queues: always the same rows, in the same order.
+echo '<H3>Queues</H3>';
+$strDay = "NOW() - INTERVAL 1 DAY";
+$strFailedSends = "FROM send WHERE servername = '$strServerQ' AND complete = 2 AND NOT EXISTS (SELECT 1 FROM send s2"
+	. " WHERE s2.puid = send.puid AND s2.servername = send.servername AND s2.tdestnum = send.tdestnum AND s2.complete = 1 AND s2.id > send.id)";
+$bHl7 = (fOvValue("SELECT 1 FROM conf_rec WHERE rec_type = '3' LIMIT 1;") !== null);
+$arrQueues = array(
+	array('Receiving now', "SELECT COUNT(*) FROM receive WHERE servername = '$strServerQ' AND complete = 0;", false),
+	array('Waiting for or in processing', "SELECT COUNT(*) FROM process WHERE servername = '$strServerQ' AND complete = 0;", false),
+	array('Sends waiting', "SELECT COUNT(*) FROM send WHERE servername = '$strServerQ' AND complete = 0 AND serror = 0;", false),
+	array('Sends being retried', "SELECT COUNT(*) FROM send WHERE servername = '$strServerQ' AND complete = 0 AND serror = 1;", true),
+	array('Sends failed (need a resend)', "SELECT COUNT(*) $strFailedSends;", true),
+	array('Receive errors, last 24 hours', "SELECT COUNT(*) FROM receive WHERE servername = '$strServerQ' AND rerror = 1 AND tstartrec >= $strDay;", true),
+	array('Processing errors, last 24 hours', "SELECT COUNT(*) FROM process WHERE servername = '$strServerQ' AND perror = 1 AND tstartproc >= $strDay;", true),
+	array('Tag edits and anonymizing waiting', "SELECT COUNT(*) FROM tag_edit WHERE servername = '$strServerQ' AND status IN (0, 1);", false),
+	array('Tag edits and anonymizing failed, last 24 hours', "SELECT COUNT(*) FROM tag_edit WHERE servername = '$strServerQ' AND status = 3 AND tdone >= $strDay;", true),
+	array('Reprocessing waiting', "SELECT COUNT(*) FROM reprocess WHERE servername = '$strServerQ' AND status IN (0, 1);", false));
+if($bHl7) {
+	$arrQueues[] = array('HL7 messages waiting', "SELECT COUNT(*) FROM mirth_primal.hl7_msg WHERE status IN (0, 1);", false);
+	$arrQueues[] = array('HL7 messages failed, last 24 hours', "SELECT COUNT(*) FROM mirth_primal.hl7_msg WHERE status = 3 AND tarrive >= $strDay;", true);
+}
+echo '<table border="1" cellpadding="4" class="ov"><tr><th align="left">Queue</th><th>Count</th></tr>';
+foreach($arrQueues as $arrQueue) {
+	$varCount = fOvValue($arrQueue[1]);
+	$strCell = ($varCount === null) ? '?' : number_format((float)$varCount);
+	$bBad = ($arrQueue[2] && (int)$varCount > 0);
+	echo '<tr><td>' . fOvH($arrQueue[0]) . '</td><td align="right"' . ($bBad ? ' style="color:#c00; font-weight:bold"' : '') . '>' . $strCell . '</td></tr>';
+}
+echo '</table>';
+//The studies behind the red counts, newest first, each linked to its page.
+$arrProblems = fOvRows("SELECT puid, 'Send failed' AS what, CONCAT('to ', tdest) AS detail, tendsend AS t $strFailedSends"
+	. " UNION ALL SELECT puid, 'Send retrying', CONCAT('to ', tdest, ', try ', sretry), tendsend FROM send WHERE servername = '$strServerQ' AND complete = 0 AND serror = 1"
+	. " UNION ALL SELECT puid, 'Receive error', IFNULL(senderAET, ''), tstartrec FROM receive WHERE servername = '$strServerQ' AND rerror = 1 AND tstartrec >= $strDay"
+	. " UNION ALL SELECT puid, 'Processing error', '', tstartproc FROM process WHERE servername = '$strServerQ' AND perror = 1 AND tstartproc >= $strDay"
+	. " UNION ALL SELECT puid, 'Tag edit failed', IFNULL(message, ''), tdone FROM tag_edit WHERE servername = '$strServerQ' AND status = 3 AND tdone >= $strDay"
+	. " ORDER BY t DESC LIMIT 20;");
+if(!empty($arrProblems)) {
+	echo '<p class="ovnote">The newest ' . count($arrProblems) . ' of them:</p><table border="1" cellpadding="4" class="ov"><tr><th>When</th><th>What</th><th>PRIMAL ID</th><th>Detail</th></tr>';
+	foreach($arrProblems as $arrRow) {
+		echo '<tr><td>' . fOvH($arrRow['t']) . '</td><td>' . fOvH($arrRow['what']) . '</td><td><a href="resend.php?p=' . urlencode($arrRow['puid']) . '">'
+			. fOvH($arrRow['puid']) . '</a></td><td>' . fOvH(strlen((string)$arrRow['detail']) > 90 ? substr((string)$arrRow['detail'], 0, 87) . '...' : (string)$arrRow['detail']) . '</td></tr>';
+	}
+	echo '</table>';
+}
+
+//----- System
+echo '<H3>System</H3>';
+$arrUptime = explode(' ', (string)@file_get_contents('/proc/uptime'));
+$arrLoad = explode(' ', (string)@file_get_contents('/proc/loadavg'));
+$intCPUs = max(1, (int)preg_match_all('/^processor\s*:/m', (string)@file_get_contents('/proc/cpuinfo')));
+$arrMem = fOvMemInfo();
+echo '<table border="1" cellpadding="4" class="ov">';
+echo '<tr><th align="left">Up</th><td colspan="2">' . (isset($arrUptime[0]) && $arrUptime[0] !== '' ? fOvDuration((int)$arrUptime[0]) : '?') . '</td></tr>';
+echo '<tr><th align="left">Load (1, 5, 15 minutes)</th><td colspan="2">' . fOvH(($arrLoad[0] ?? '?') . ', ' . ($arrLoad[1] ?? '?') . ', ' . ($arrLoad[2] ?? '?'))
+	. ' &nbsp;on ' . $intCPUs . ' CPU' . ($intCPUs == 1 ? '' : 's') . '</td></tr>';
+if($arrCpu1 !== null && $arrCpu2 !== null && $arrCpu2[1] > $arrCpu1[1]) {
+	$fltBusy = ($arrCpu2[0] - $arrCpu1[0]) / ($arrCpu2[1] - $arrCpu1[1]);
+	echo '<tr><th align="left">CPU busy (just now)</th>' . fOvBar($fltBusy, 1) . '<td></td></tr>';
+}
+if(isset($arrMem['MemTotal'])) {
+	$fltUsed = $arrMem['MemTotal'] - ($arrMem['MemAvailable'] ?? $arrMem['MemFree'] ?? 0);
+	echo '<tr><th align="left">Memory in use</th>' . fOvBar($fltUsed, $arrMem['MemTotal'])
+		. '<td>' . fOvBytes($fltUsed, false) . ' of ' . fOvBytes($arrMem['MemTotal'], false) . '</td></tr>';
+}
+if(!empty($arrMem['SwapTotal'])) {
+	$fltUsed = $arrMem['SwapTotal'] - ($arrMem['SwapFree'] ?? 0);
+	echo '<tr><th align="left">Swap in use</th>' . fOvBar($fltUsed, $arrMem['SwapTotal'])
+		. '<td>' . fOvBytes($fltUsed, false) . ' of ' . fOvBytes($arrMem['SwapTotal'], false) . '</td></tr>';
+}
+foreach($arrTopSummary as $strLine) {
+	if(strncmp($strLine, 'Tasks:', 6) == 0) {
+		echo '<tr><th align="left">Processes</th><td colspan="2">' . fOvH(trim(substr($strLine, 6))) . '</td></tr>';
+	}
+}
+echo '</table>';
+if(count($arrTopProcs) > 0) {
+	echo '<p class="ovnote">The busiest processes over half a second (from top), by CPU and then by memory:</p>';
+	echo '<table border="1" cellpadding="4" class="ov"><tr><th>PID</th><th>User</th><th>%CPU</th><th>%Mem</th><th>Memory</th><th>State</th><th>CPU time</th><th>Command</th></tr>';
+	foreach($arrTopProcs as $arrProc) {
+		$fltRes = 1024 * fOvKiB($arrProc[5]);
+		echo '<tr><td align="right">' . fOvH($arrProc[0]) . '</td><td>' . fOvH($arrProc[1]) . '</td><td align="right">' . fOvH($arrProc[8])
+			. '</td><td align="right">' . fOvH($arrProc[9]) . '</td>' . fOvBytes($fltRes) . '<td align="center">' . fOvH($arrProc[7])
+			. '</td><td align="right">' . fOvH($arrProc[10]) . '</td><td>' . fOvH($arrProc[11]) . '</td></tr>';
+	}
+	echo '</table>';
+} else {
+	echo '<p class="ovnote">The process list (top) isn\'t available to the web server.</p>';
+}
+
+//----- Disk space by filesystem (df).
+echo '<H3>Disk Space</H3>';
+$arrOut = array();
+$intRet = 0;
+exec('/usr/bin/df -P -T -B1 -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs -x nsfs -x configfs 2>/dev/null', $arrOut, $intRet);
+echo '<table border="1" cellpadding="4" class="ov"><tr><th>Mounted on</th><th>Device</th><th>Type</th><th>Size</th><th>Used</th><th>Free</th><th>Use</th></tr>';
+foreach(array_slice($arrOut, 1) as $strLine) {
+	$arrFields = preg_split('/\s+/', trim($strLine), 7);
+	if(count($arrFields) == 7) {
+		echo '<tr><td>' . fOvH($arrFields[6]) . '</td><td>' . fOvH($arrFields[0]) . '</td><td>' . fOvH($arrFields[1]) . '</td>'
+			. fOvBytes($arrFields[2]) . fOvBytes($arrFields[3]) . fOvBytes($arrFields[4]) . fOvBar((float)$arrFields[3], (float)$arrFields[2]) . '</tr>';
+	}
+}
+echo '</table>';
+
+//----- PRIMAL's folders (du): one row for each DICOM receiver, in receiver order, and the same six columns.
+echo '<H3>PRIMAL Folders</H3>';
+$arrFolderCols = array('rec_dir' => 'Inbound', 'proc_dir' => 'Processing', 'out_dir' => 'Outbound', 'sent_dir' => 'Sent', 'hold_dir' => 'Hold', 'error_dir' => 'Error');
+$arrReceivers = fOvRows("SELECT conf_rec_id, conf_name, active, " . implode(', ', array_keys($arrFolderCols))
+	. " FROM conf_rec WHERE rec_type <> '3' ORDER BY conf_rec_id;") ?? array();
+$arrDirs = array();
+foreach($arrReceivers as $arrRec) {
+	foreach(array_keys($arrFolderCols) as $strCol) {
+		$strDir = rtrim((string)$arrRec[$strCol], '/');
+		if($strDir !== '' && !in_array($strDir, $arrDirs, true)) {
+			$arrDirs[] = $strDir;
+		}
+	}
+}
+$arrDirs[] = '/var/log/primal';
+$fltDuStart = microtime(true);
+$arrSizes = fOvDu($arrDirs, 30);
+$fltDuTime = microtime(true) - $fltDuStart;
+echo '<table border="1" cellpadding="4" class="ov"><tr><th>Receiver</th>';
+foreach($arrFolderCols as $strName) {
+	echo '<th>' . $strName . '</th>';
+}
+echo '<th>Total</th></tr>';
+$arrShown = array();          //Folder => the receiver whose row counted it.
+$arrColTotals = array_fill_keys(array_keys($arrFolderCols), 0.0);
+$fltGrand = 0.0;
+$arrNotes = array();
+foreach($arrReceivers as $arrRec) {
+	$strName = $arrRec['conf_rec_id'] . ' ' . $arrRec['conf_name'] . ($arrRec['active'] ? '' : ' (inactive)');
+	echo '<tr><td>' . fOvH($strName) . '</td>';
+	$fltRow = 0.0;
+	foreach(array_keys($arrFolderCols) as $strCol) {
+		$strDir = rtrim((string)$arrRec[$strCol], '/');
+		if($strDir === '') {
+			echo '<td class="dim">-</td>';
+		} elseif(isset($arrShown[$strDir])) {
+			//Shared with an earlier receiver: counted there only.
+			echo '<td class="dim" title="' . fOvH($strDir) . '">as ' . fOvH($arrShown[$strDir]) . '</td>';
+		} else {
+			$arrShown[$strDir] = $arrRec['conf_rec_id'];
+			list($fltSize, $strNote) = $arrSizes[$strDir];
+			if($fltSize === null) {
+				echo '<td class="dim" title="' . fOvH($strDir) . '">' . fOvH($strNote) . '</td>';
+			} else {
+				echo fOvBytes($fltSize, true, $strDir, $strNote != '' ? 'color:#e67b02' : '');
+				$fltRow += $fltSize;
+				$arrColTotals[$strCol] += $fltSize;
+			}
+			if($strNote != '' && $fltSize !== null) {
+				$arrNotes[] = $strDir . ': ' . $strNote;
+			}
+		}
+	}
+	$fltGrand += $fltRow;
+	echo '<td align="right"><b>' . fOvBytes($fltRow, false) . '</b></td></tr>';
+}
+echo '<tr><td><b>Total</b></td>';
+foreach($arrColTotals as $fltTotal) {
+	echo '<td align="right"><b>' . fOvBytes($fltTotal, false) . '</b></td>';
+}
+echo '<td align="right"><b>' . fOvBytes($fltGrand, false) . '</b></td></tr>';
+list($fltLogs, $strLogNote) = $arrSizes['/var/log/primal'];
+echo '<tr><td>Logs (/var/log/primal)</td><td colspan="6"></td>' . ($fltLogs === null ? '<td class="dim">' . fOvH($strLogNote) . '</td>' : fOvBytes($fltLogs)) . '</tr>';
+echo '</table>';
+echo '<p class="ovnote">Measured with du in ' . number_format($fltDuTime, 1) . ' seconds.  Hover over a size for its folder.  '
+	. 'A folder that more than one receiver uses is counted in the first one\'s row only.  A folder that takes more than 30 seconds shows as timed out.';
+if(count($arrNotes) > 0) {
+	echo '<br><span style="color:#e67b02">The web server couldn\'t read everything in: ' . fOvH(implode('; ', $arrNotes)) . '.  Those sizes are too small.</span>';
+}
+echo '</p>';
+
+//----- The primal database's tables, always in this order: grouped, and within a group by role.
+echo '<H3>Database Tables (primal)</H3>';
+$arrTableGroups = array(
+	'Studies' => array('patient', 'study', 'study_puid', 'series', 'image'),
+	'Work' => array('receive', 'process', 'send', 'reprocess', 'tag_edit', 'tag_edit_change', 'hl7msg'),
+	'Setup' => array('conf_rec', 'conf_proc', 'conf_send', 'config', 'server', 'procedure_matching'),
+	'Users' => array('user', 'user_columns', 'page_columns', 'ticket'),
+	'Other' => array('monitor', 'locker', 'QR', 'Prefetch'));
+$arrInfo = array();
+foreach(fOvRows("SELECT TABLE_NAME, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, DATA_FREE FROM information_schema.TABLES"
+	. " WHERE TABLE_SCHEMA = 'primal' AND TABLE_TYPE = 'BASE TABLE';") ?? array() as $arrRow) {
+	$arrInfo[strtolower($arrRow['TABLE_NAME'])] = $arrRow;
+}
+//Tables in the database that aren't on the list (left over from older versions) go at the end, by name.
+$arrListed = array_map('strtolower', array_merge(...array_values($arrTableGroups)));
+$arrExtra = array();
+foreach($arrInfo as $strKey => $arrRow) {
+	if(!in_array($strKey, $arrListed, true)) {
+		$arrExtra[] = $arrRow['TABLE_NAME'];
+	}
+}
+sort($arrExtra);
+if(count($arrExtra) > 0) {
+	$arrTableGroups['Not in this version'] = $arrExtra;
+}
+echo '<table border="1" cellpadding="4" class="ov"><tr><th>Table</th><th>Rows (about)</th><th>Data</th><th>Indexes</th><th>Total</th><th>Free in file</th></tr>';
+$arrSum = array(0.0, 0.0, 0.0, 0.0);
+foreach($arrTableGroups as $strGroup => $arrTables) {
+	echo '<tr><td class="grp" colspan="6">' . fOvH($strGroup) . '</td></tr>';
+	foreach($arrTables as $strTable) {
+		$arrRow = $arrInfo[strtolower($strTable)] ?? null;
+		echo '<tr><td>' . fOvH($strTable) . '</td>';
+		if($arrRow === null) {
+			echo '<td class="dim" colspan="5">not in the database</td></tr>';
+			continue;
+		}
+		$fltData = (float)$arrRow['DATA_LENGTH'];
+		$fltIndex = (float)$arrRow['INDEX_LENGTH'];
+		echo '<td align="right">' . number_format((float)$arrRow['TABLE_ROWS']) . '</td>' . fOvBytes($fltData) . fOvBytes($fltIndex)
+			. fOvBytes($fltData + $fltIndex) . fOvBytes((float)$arrRow['DATA_FREE']) . '</tr>';
+		$arrSum[0] += (float)$arrRow['TABLE_ROWS'];
+		$arrSum[1] += $fltData;
+		$arrSum[2] += $fltIndex;
+		$arrSum[3] += (float)$arrRow['DATA_FREE'];
+	}
+}
+echo '<tr><td><b>Total</b></td><td align="right"><b>' . number_format($arrSum[0]) . '</b></td><td align="right"><b>' . fOvBytes($arrSum[1], false)
+	. '</b></td><td align="right"><b>' . fOvBytes($arrSum[2], false) . '</b></td><td align="right"><b>' . fOvBytes($arrSum[1] + $arrSum[2], false)
+	. '</b></td><td align="right"><b>' . fOvBytes($arrSum[3], false) . '</b></td></tr></table>';
+echo '<p class="ovnote">Row counts are the database\'s own estimate, so they can be off by a few percent on large tables.  '
+	. '"Free in file" is space the database has set aside but isn\'t using.</p>';
+echo '<p class="ovnote">This page took ' . number_format(microtime(true) - $fltPageStart, 1) . ' seconds.</p>';
+
+Display_Footer();
+echo '</BODY></HTML>';
+?>

@@ -1,5 +1,5 @@
-# Version 1.00.07
-# 2026-12-09
+# Version 1.00.08
+# 2026-12-14
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
 
@@ -41,6 +41,9 @@ Requires:       gzip
 # The SR->SC rule action draws the report pages with Ghostscript.
 Requires:       ghostscript
 Requires(pre):  shadow-utils
+# primal_selinux (in %post) sets the SELinux labels the web pages need.
+Requires(post): policycoreutils
+Requires(post): policycoreutils-python-utils
 Recommends:     mariadb-server
 %{?systemd_requires}
 
@@ -87,6 +90,7 @@ install -D -m 0644 home/dicom/install/install.sql %{buildroot}%{primal_root}/sha
 install -d -m 0755 %{buildroot}%{primal_root}/share/db
 install -m 0644 home/dicom/install/db/*.sql %{buildroot}%{primal_root}/share/db/
 install -D -m 0755 home/dicom/install/primal_db.bash %{buildroot}%{primal_root}/bin/primal_db
+install -D -m 0755 packaging/rpm/primal_selinux %{buildroot}%{primal_root}/bin/primal_selinux
 install -D -m 0644 packaging/rpm/README.rpm %{buildroot}%{primal_root}/share/README.rpm
 install -D -m 0644 packaging/rpm/prim_server.service %{buildroot}%{_unitdir}/prim_server.service
 install -D -m 0640 etc/primal/primal.db %{buildroot}%{_sysconfdir}/primal/primal.db
@@ -105,6 +109,7 @@ install -m 0644 var/www/html/primal/*.php var/www/html/primal/*.css %{buildroot}
 # The pages, except config.php (the database login, kept on upgrade).
 (cd %{buildroot} && ls var/www/html/primal/*.php var/www/html/primal/*.css | grep -v "/config.php$" | sed "s|^|/|") > web.files
 install -D -m 0440 packaging/rpm/primal.sudoers %{buildroot}%{_sysconfdir}/sudoers.d/primal
+install -D -m 0755 packaging/rpm/prim_service_web %{buildroot}%{primal_root}/bin/prim_service_web
 # Browsers recheck default.css after an upgrade instead of keeping their cached copy.
 install -D -m 0644 packaging/rpm/primal-httpd.conf %{buildroot}%{_sysconfdir}/httpd/conf.d/primal.conf
 
@@ -115,9 +120,15 @@ exit 0
 
 %post server
 %systemd_post prim_server.service
+%{primal_root}/bin/primal_selinux || :
 
 %preun server
 %systemd_preun prim_server.service
+# Removing (not upgrading): take out the SELinux rules primal_selinux added.
+if [ $1 -eq 0 ]
+then
+    %{primal_root}/bin/primal_selinux --remove || :
+fi
 
 %postun server
 %systemd_postun_with_restart prim_server.service
@@ -128,6 +139,8 @@ if getent passwd apache >/dev/null && ! id -nG apache | grep -qw primal
 then
     usermod -a -G primal apache
 fi
+# The label that lets prim_service_web reach systemd and sudo with SELinux enforcing.
+%{primal_root}/bin/primal_selinux || :
 # php-fpm runs the pages as apache: restart it so it picks up the primal group.
 systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
 
@@ -139,6 +152,7 @@ systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
 %{primal_root}/share/install.sql
 %{primal_root}/share/db
 %{primal_root}/bin/primal_db
+%{primal_root}/bin/primal_selinux
 %doc %{primal_root}/share/README.rpm
 %{_unitdir}/prim_server.service
 %dir %{_sysconfdir}/primal
@@ -162,6 +176,7 @@ systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
 %attr(0640,root,apache) %config(noreplace) /var/www/html/primal/config.php
 %attr(0755,apache,apache) %dir /var/www/html/primal/tmp
 %attr(0440,root,root) %config(noreplace) %{_sysconfdir}/sudoers.d/primal
+%{primal_root}/bin/prim_service_web
 %config(noreplace) %{_sysconfdir}/httpd/conf.d/primal.conf
 
 %changelog

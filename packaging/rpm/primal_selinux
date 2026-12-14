@@ -1,0 +1,102 @@
+#!/bin/bash
+# Version 1.00.00
+# 2026-12-14
+# License GPLv3
+# SELinux labels for PRIMAL, so its web pages work with SELinux enforcing.  prim_server itself runs
+# unconfined (unconfined_service_t) and needs none of this; the web server (httpd_t) does:
+#   - the data folders: readable by the web pages (httpd_sys_content_t), for the image preview, the
+#     header dump, tag editing and the folder sizes on the overview page;
+#   - /var/log/primal: the web server's log type (httpd_log_t), so the service page can show the log
+#     and logrotate still rotates it;
+#   - /opt/primal/bin/prim_service_web: httpd_unconfined_script_exec_t (see that file).
+# The rules are recorded even while SELinux is disabled, so turning it on later (with a relabel) gives
+# the right labels.  The RPMs run it when installed; run it again (as root) after giving a receiver
+# folders outside the data folder, naming those folders:
+#     /opt/primal/bin/primal_selinux /data/primal2
+# primal_selinux --remove takes the rules out again (when the RPMs are removed).
+# Packaged by primal-server as /opt/primal/bin/primal_selinux.
+
+PATH=/usr/bin:/usr/sbin
+REMOVE=no
+if [ "$1" = "--remove" ]
+then
+	REMOVE=yes
+	shift
+fi
+
+if ! command -v semanage >/dev/null 2>&1
+then
+	echo "primal_selinux: semanage isn't installed (policycoreutils-python-utils); SELinux labels not set."
+	exit 0
+fi
+
+# The data folder: PRIMALDATA= in /etc/primal/primal.db, or /var/opt/primal.
+DATA=$(sed -n 's/^[ \t]*PRIMALDATA[ \t]*=[ \t]*\(\/[^ \t\r]*\).*$/\1/p' /etc/primal/primal.db 2>/dev/null | tail -1)
+DATA=${DATA:-/var/opt/primal}
+DATA=${DATA%/}
+
+# Folder (or file) and its type.
+RULES="$DATA:httpd_sys_content_t /var/opt/primal:httpd_sys_content_t /var/log/primal:httpd_log_t"
+for EXTRA in "$@"
+do
+	EXTRA=${EXTRA%/}
+	case "$EXTRA" in
+		/?*) RULES="$RULES $EXTRA:httpd_sys_content_t" ;;
+		*) echo "primal_selinux: skipping $EXTRA (not a full path)." ;;
+	esac
+done
+
+fSetRule() {
+	# $1 the path pattern, $2 the type.  Returns 0 when the rule is in place, 1 when it couldn't be set,
+	# 2 when the policy maps the folder onto another one (EL10: /var/opt = /opt, so /var/opt/primal is
+	# labeled like /opt/primal, usr_t) and the label it gets there is one the web server can read anyway.
+	local ERR
+	if [ "$REMOVE" = "yes" ]
+	then
+		semanage fcontext -d "$1" >/dev/null 2>&1
+		return 0
+	fi
+	ERR=$(semanage fcontext -a -t "$2" "$1" 2>&1) && return 0
+	case "$ERR" in
+		*"equivalency rule"*)
+			case "$(matchpathcon -n "${1%%(*}" 2>/dev/null)" in
+				*:usr_t:*|*:"$2":*) return 2 ;;
+			esac
+			echo "primal_selinux: ${1%%(*} is labeled like another folder (an equivalency rule) with a type the web pages can't read: $(matchpathcon -n "${1%%(*}" 2>/dev/null)."
+			return 1
+			;;
+	esac
+	semanage fcontext -m -t "$2" "$1" >/dev/null 2>&1 && return 0
+	echo "primal_selinux: couldn't set $1 to $2: $ERR"
+	return 1
+}
+
+DONE=" "
+for RULE in $RULES
+do
+	DIR=${RULE%:*}
+	TYPE=${RULE##*:}
+	case "$DONE" in *" $DIR "*) continue ;; esac
+	DONE="$DONE$DIR "
+	fSetRule "$DIR(/.*)?" "$TYPE"
+	[ $? -eq 0 ] || continue
+	# Relabel only a folder whose top isn't labeled yet: a big sent folder isn't walked on every upgrade.
+	if [ "$REMOVE" = "no" ] && [ -e "$DIR" ] && selinuxenabled 2>/dev/null
+	then
+		if ! ls -Zd "$DIR" 2>/dev/null | grep -q ":$TYPE:"
+		then
+			restorecon -R "$DIR"
+		fi
+	fi
+done
+
+WEB=/opt/primal/bin/prim_service_web
+if [ "$REMOVE" = "yes" ] || [ -e "$WEB" ]
+then
+	fSetRule "$WEB" httpd_unconfined_script_exec_t
+	if [ "$REMOVE" = "no" ] && selinuxenabled 2>/dev/null
+	then
+		restorecon "$WEB"
+	fi
+fi
+exit 0

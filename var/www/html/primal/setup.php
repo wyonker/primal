@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.00.29
+	//Version 1.00.30
 	//2026-12-14
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -594,6 +594,9 @@ echo "<H2>System Setup</H2>";
 echo '<H3><a href="setup_user.php">Setup User</a></H3>';
 echo '<H3><a href="setup_db.php">Setup Database</a></H3>';
 echo '<H3><a href="setup_restart.php">PRIMAL Service (start, stop, restart)</a></H3>';
+if((int)($_SESSION['login_sec_level'] ?? 0) >= 254) {
+	echo '<H3><a href="overview.php">Server Overview (status, queues, load, disk and table sizes)</a></H3>';
+}
 if($_GET['action'] != 'defaults') {
 	echo '<H3><a href="setup.php?action=defaults">Modify Default Settings</a></H3>';
 } else {

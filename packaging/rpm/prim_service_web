@@ -1,0 +1,48 @@
+#!/bin/bash
+# Version 1.00.00
+# 2026-12-14
+# License GPLv3
+# What the PRIMAL web pages need from outside the web server's reach: prim_server's state, starting,
+# stopping and restarting it, and the system's processes (top, and the storescp receivers).
+#
+# With SELinux enforcing, the web server (httpd_t) may not talk to systemd, run sudo, or see other
+# services' processes.  This one program is labeled httpd_unconfined_script_exec_t (by primal_selinux),
+# so it runs outside those limits; it only does the fixed things below.  Starting, stopping and
+# restarting still go through sudo, which allows apache exactly those commands (/etc/sudoers.d/primal).
+# Packaged by primal-web as /opt/primal/bin/prim_service_web.
+PATH=/usr/bin:/usr/sbin
+export PATH
+
+case "$1" in
+	status)
+		exec /usr/bin/systemctl show prim_server.service --no-pager \
+			-p ActiveState,SubState,MainPID,ActiveEnterTimestamp,InactiveEnterTimestamp,Result,LoadState
+		;;
+	start|restart)
+		# Fails harmlessly when the service hasn't failed.
+		sudo -n /usr/bin/systemctl reset-failed prim_server.service >/dev/null 2>&1
+		exec sudo -n /usr/bin/systemctl --no-block "$1" prim_server.service
+		;;
+	stop)
+		exec sudo -n /usr/bin/systemctl --no-block stop prim_server.service
+		;;
+	top)
+		# Twice, half a second apart, so the second report's %CPU is for that half second.
+		exec /usr/bin/top -b -n 2 -d 0.5 -w 512
+		;;
+	storescp)
+		# Each storescp process: its PID, its /proc stat line and its arguments, tab separated.
+		for DIR in /proc/[0-9]*
+		do
+			[ "$(cat "$DIR/comm" 2>/dev/null)" = "storescp" ] || continue
+			STAT=$(cat "$DIR/stat" 2>/dev/null) || continue
+			ARGS=$(tr '\0' '\t' < "$DIR/cmdline" 2>/dev/null)
+			printf '%s\t%s\t%s\n' "${DIR#/proc/}" "$STAT" "${ARGS%$'\t'}"
+		done
+		exit 0
+		;;
+	*)
+		echo "Usage: $0 status|start|stop|restart|top|storescp" >&2
+		exit 2
+		;;
+esac

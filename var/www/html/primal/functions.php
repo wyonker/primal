@@ -1,6 +1,6 @@
 <?php
 	// License GPLv3
-	//Version 1.00.25
+	//Version 1.00.27
 	//2026-12-14
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
@@ -87,6 +87,10 @@ function Display_Header2() {
 	$resultHl7 = $conn->query("SELECT 1 FROM conf_rec WHERE rec_type = '3' LIMIT 1;");
 	if($resultHl7 instanceof mysqli_result && $resultHl7->num_rows > 0 && $_SERVER['PHP_SELF'] != "/primal/hl7.php") {
 		echo '<br><a href="/primal/hl7.php">HL7 Messages</a>';
+	}
+	//Server Overview (overview.php), for security level 254.
+	if((int)($_SESSION['login_sec_level'] ?? 0) >= 254 && $_SERVER['PHP_SELF'] != "/primal/overview.php") {
+		echo '<br><a href="/primal/overview.php">Server Overview</a>';
 	}
 	if($_SERVER['PHP_SELF'] != "/primal/index.php")	{
 		echo '<br><a href="/primal/options.php">Options</a>';
@@ -408,16 +412,17 @@ function Check_DB_Version() {
 	}
 }
 
-//prim_server runs as the systemd service prim_server.service.  Status is read without privileges;
-//start, stop and restart go through sudo, which allows apache exactly these commands
-//(in /etc/sudoers.d/primal, installed by install.bash).  --no-block returns at once, so the page doesn't
-//wait while prim_server finishes its current work; the page then refreshes until it has settled.
+//prim_server runs as the systemd service prim_server.service.  The pages reach it through
+//PRIMAL_BIN/prim_service_web (primal-web), the one program the web server may run outside SELinux's
+//limits (primal_selinux labels it): status reads systemd; start, stop and restart go through sudo, which
+//allows apache exactly those commands (/etc/sudoers.d/primal).  --no-block returns at once, so the page
+//doesn't wait while prim_server finishes its current work; the page then refreshes until it has settled.
 function fPrimServerStatus() {
 	$arrStatus = array('ActiveState' => 'unknown', 'SubState' => '', 'MainPID' => '0',
 		'ActiveEnterTimestamp' => '', 'InactiveEnterTimestamp' => '', 'Result' => '', 'LoadState' => '');
 	$arrOut = array();
 	$intRet = 0;
-	exec('/usr/bin/systemctl show prim_server.service --no-pager -p ActiveState,SubState,MainPID,ActiveEnterTimestamp,InactiveEnterTimestamp,Result,LoadState 2>&1', $arrOut, $intRet);
+	exec(PRIMAL_BIN . '/prim_service_web status 2>&1', $arrOut, $intRet);
 	foreach($arrOut as $strLine) {
 		$intPos = strpos($strLine, '=');
 		if($intPos !== false && array_key_exists(substr($strLine, 0, $intPos), $arrStatus)) {
@@ -429,27 +434,20 @@ function fPrimServerStatus() {
 
 //$strAction is start, stop or restart.  Returns '' on success, otherwise the error to show.
 function fPrimServerControl($strAction) {
-	$arrCommands = array(
-		'start'   => array('/usr/bin/systemctl reset-failed prim_server.service',
-		                   '/usr/bin/systemctl --no-block start prim_server.service'),
-		'stop'    => array('/usr/bin/systemctl --no-block stop prim_server.service'),
-		'restart' => array('/usr/bin/systemctl reset-failed prim_server.service',
-		                   '/usr/bin/systemctl --no-block restart prim_server.service'));
-	if(!array_key_exists($strAction, $arrCommands)) {
+	if(!in_array($strAction, array('start', 'stop', 'restart'), true)) {
 		return 'Unknown action.';
 	}
-	foreach($arrCommands[$strAction] as $intLC => $strCMD) {
-		$arrOut = array();
-		$intRet = 0;
-		exec('sudo -n ' . $strCMD . ' 2>&1', $arrOut, $intRet);
-		//reset-failed fails harmlessly when the service hasn't failed; only the last command counts.
-		if($intRet != 0 && $intLC == count($arrCommands[$strAction]) - 1) {
-			$strError = trim(implode("\n", $arrOut));
-			if(strpos($strError, 'password') !== false || strpos($strError, 'not allowed') !== false) {
-				$strError .= "\nThe web server isn't allowed to control prim_server.  Re-run install.bash, or check /etc/sudoers.d/primal.";
-			}
-			return $strError;
+	$arrOut = array();
+	$intRet = 0;
+	exec(PRIMAL_BIN . '/prim_service_web ' . $strAction . ' 2>&1', $arrOut, $intRet);
+	if($intRet != 0) {
+		$strError = trim(implode("\n", $arrOut));
+		if(strpos($strError, 'password') !== false || strpos($strError, 'not allowed') !== false) {
+			$strError .= "\nThe web server isn't allowed to control prim_server.  Re-run install.bash, or check /etc/sudoers.d/primal.";
+		} elseif(strpos($strError, 'PAM') !== false || strpos($strError, 'Permission denied') !== false) {
+			$strError .= "\nSELinux may be blocking it: as root, run /opt/primal/bin/primal_selinux.";
 		}
+		return $strError;
 	}
 	//Goes to the system journal (journalctl -t primal-web).
 	openlog('primal-web', LOG_PID, LOG_USER);

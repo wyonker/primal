@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.00.06, 2026-12-08
+Version 1.00.07, 2026-12-14
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -101,6 +101,19 @@ Updates
        primal_db restore <folder>   put the databases back as they were in that backup
   Backups are in /var/opt/primal/db_backup, readable by root only (they hold patient information),
   and are never removed automatically.
+
+SELinux
+  PRIMAL runs with SELinux enforcing; install.bash no longer turns it off.  prim_server runs unconfined.
+  The web server is confined, so the packages run /opt/primal/bin/primal_selinux, which labels:
+       /var/opt/primal (or PRIMALDATA)   readable by the web pages (httpd_sys_content_t)
+       /var/log/primal                  the web server's log type (httpd_log_t)
+       /opt/primal/bin/prim_service_web   httpd_unconfined_script_exec_t: the one program the pages
+                                        run for prim_server's state, Start/Stop/Restart and top
+  A receiver whose folders are outside the data folder needs them labeled too, or its image preview,
+  header dump and tag editing fail.  As root:
+       /opt/primal/bin/primal_selinux /data/primal2
+  Turning SELinux on later (from disabled) needs a relabel: set SELINUX=enforcing (or permissive) in
+  /etc/selinux/config, touch /.autorelabel and reboot.  The rules above are already in place.
 
 Removing
   dnf remove primal-web primal-server primal-dcmtk leaves the database, /etc/primal/primal.db changes,

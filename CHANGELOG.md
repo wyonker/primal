@@ -43,6 +43,42 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.04.00 (2026-12-14)
+
+- New Server Overview page (overview.php 1.00.00, security level 254), linked from the menu
+  (functions.php 1.00.27) and from setup.php (1.00.30).  It shows:
+  - prim_server's state, when it last received and sent, and Start, Stop and Restart buttons (the
+    same ones as setup_restart.php).
+  - Queue counts: receiving, processing, sends waiting, retrying and failed, errors in the last 24
+    hours, tag edits and reprocessing waiting, and HL7 messages when there is an HL7 receiver.  Counts
+    that mean trouble are red, and the newest 20 such studies are listed with links.
+  - Uptime, load, CPU, memory and swap, and the 15 busiest processes over half a second (from top).
+  - Free space on each filesystem (df).
+  - The size of each DICOM receiver's six folders and of /var/log/primal, measured with du when the
+    page loads (30 seconds at most for each folder).
+  - The size and estimated row count of each table in the primal database, always in the same
+    grouped order.  Tables a newer or older version left behind are listed last.
+  - A Refresh button, or refreshing every 30 seconds.
+- PRIMAL now runs with SELinux enforcing.  install.bash (30) no longer turns SELinux off.  prim_server
+  runs unconfined and needed nothing.  The web pages are confined (httpd_t), so:
+  - The new `primal_selinux` (in primal-server) labels the data folder (/var/opt/primal, or
+    PRIMALDATA) `httpd_sys_content_t` and /var/log/primal `httpd_log_t`.  These cover the image
+    preview, the header dump, tag editing, the folder sizes and the service page's log.  On EL10 the
+    policy already labels /var/opt like /opt (`usr_t`, readable by the web server), so the data folder
+    keeps that label there.  A relabel walks a folder only when its top isn't labeled yet.  Run it
+    again with a folder's name for a receiver whose folders are elsewhere.
+  - The new `prim_service_web` (in primal-web, labeled `httpd_unconfined_script_exec_t`) is the one
+    program the pages run for prim_server's state, Start/Stop/Restart (still through the same sudo
+    rule), `top`, and the list of running receivers.  functions.php (1.00.27), setup_restart.php
+    (2.02.00) and overview.php use it.
+  - primal.spec (1.00.08) runs primal_selinux after install and removes its rules when the packages
+    are removed.  The rules are recorded even while SELinux is disabled, so turning it on later (with
+    a relabel) just works.  build_rpms.bash (1.00.06) and README.rpm (1.00.07, new SELinux section)
+    are updated.
+  - Tested enforcing on EL9 and EL10 with no denials: receive, process, send, anonymize, the rule
+    test, every page that reads files or runs programs, and Restart.  Not tested: HL7 from the Open
+    Integration Engine container.
+
 ## 5.03.00 (2026-12-14)
 
 - Studies can be anonymized, by a rule or by a button.  Anonymizing always makes a copy under a new
