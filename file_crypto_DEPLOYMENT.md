@@ -1,14 +1,56 @@
 # file_crypto — Deployment & Key-Management Controls
 
+Version 1.02.00, 2026-12-15
+
 Operational controls for `file_crypto.cpp` that live **outside** the binary.
-The code enforces the host-side half (TLS-verified fetch, RAM-only key, SMBIOS
-UUID binding, fail-closed on any error). Everything below is your
+The code enforces the host-side half (TLS fetch, certificate-checked with a CA,
+RAM-only key, fail-closed on any error). Everything below is your
 responsibility to configure and document in the HIPAA risk analysis.
 
 Context: PRIMAL is an air-gapped (no internet) DICOM archive handling PHI
 (~10 MB studies). Servers are VMware VMs in **separate vCenters** per site.
 VMware-level settings are owned by a different team, so the controls here are
 chosen to NOT depend on that team where possible.
+
+---
+
+## 0. In PRIMAL itself (5.05.00)
+
+What PRIMAL now does for you; the sections below are the background and the
+controls that stay yours.
+
+- **Making the key.** `install.bash` checks for one. With none (no `MK` row and
+  no key server), it asks to make one (64 hex characters from /dev/urandom, into
+  `primal.config` row `MK`); unattended, `PRIMAL_CREATE_KEY=yes`. Escrow it as
+  in §2 straight away.
+- **Hidden.** Setup Database (`setup_db.php`) never shows, adds, changes or
+  deletes `MK` or the `key_*` rows.
+- **Moving it to a key server and back.** Setup, Encryption Key
+  (`setup_key.php`, security level 254). You type the key server's address, an
+  optional CA file on this server, and an admin login there (used once: the
+  request row's copy of the password is wiped as soon as prim_server takes it).
+  prim_server stores the key in `primal_keys.mk_<servername>` on the key server
+  and makes `pk_<servername>`@`<this server's address>`, which can only SELECT
+  that table, `REQUIRE SSL`. Only after the key reads back the same through that
+  login does it save the `key_*` settings here and delete its own `MK` row.
+  Moving it back copies it home, switches back, and (with the admin login)
+  drops that table and login. With a CA file the key server's certificate and
+  address are checked; without one the connection is still encrypted, but not
+  verified.
+- **Archive destinations.** A send to an Archive destination (send type 4),
+  from a rule or a manual resend, encrypts each file and copies the `.enc` files
+  to `<send_arc_dir>/<study folder>`. Its "Encrypt on store?" set to **No**
+  copies the files as they are instead (never set counts as Yes, and new
+  destinations start at Yes). A DICOM send decrypts any encrypted files first.
+- **Restoring from the archive.** Once retention has removed a study, a resend
+  decrypts its archive copy (or copies it, if it isn't encrypted) back into the
+  receiver's sent folder and sends that. Viewing or editing it asks first
+  ("Decrypt it?"). Retention removes the restored copy again after the
+  receiver's keep time; the archive copy is never changed.
+- **Root CLI.** `/opt/primal/bin/primal_crypt` (§11), in primal-server, reads
+  the key from wherever it is, as prim_server does.
+- **Not done yet:** an audit of key reads on the key server (§3) is still yours
+  to set up.
 
 ---
 
@@ -114,40 +156,30 @@ the session is not encrypted — it will not transmit or use the MK over clearte
 
 ---
 
-## 5. Host identity binding (clone/copy protection)
+## 5. Clone/copy protection (no host binding)
 
-Set `MasterKeyDbConfig.expectedHostUuid` to the PRIMAL VM's SMBIOS UUID. Read
-the current value on the PRIMAL host:
+file_crypto 1.00 could refuse to run unless the VM's SMBIOS UUID matched a
+stored value. 1.02.00 removed it: the check ran on the host it was protecting,
+so whoever has a copy of the VM also has the database or file holding the
+expected UUID and can change it, and it stopped a legitimately restored VM
+backup from reading the key.
 
-```bash
-cat /sys/class/dmi/id/product_uuid     # or: dmidecode -s system-uuid
-```
+What does protect against a copied VM:
 
-Behavior:
-
-- **vMotion** preserves the UUID → the service keeps running across routine DRS
-  moves. (No VMware-team action needed — this is the reason we bind to UUID
-  rather than trying to detect migration, which is not reliably visible to the
-  guest.)
-- **Clone / export / template deploy** gets a *new* UUID → the service fails
-  closed and refuses to fetch or use the MK.
-
-Notes:
-
-- `/sys/class/dmi/id/product_uuid` is root-readable only, so the PRIMAL service
-  must run as root (or be granted read access to it). If it cannot be read while
-  `expectedHostUuid` is set, the service fails closed.
-- Optional hardening: also register the UUID on dc2primal02 and release the MK
-  only for the registered UUID, so the key host independently enforces the bind.
-- If you re-platform the PRIMAL VM legitimately (new UUID), update
-  `expectedHostUuid` as a deliberate, documented step.
+- **The key isn't on the VM.** With the key on a key server (§0), a copy of the
+  PRIMAL VM holds only ciphertext and a login that works from the PRIMAL
+  server's own address only.
+- **The key server decides.** The login is `pk_<servername>`@`<PRIMAL host
+  address>`, `REQUIRE SSL`, with a firewall rule allowing only that address
+  (§3). A copy booted elsewhere is refused. Revoke that login to cut off a
+  stolen copy that kept the same address.
 
 ---
 
 ## 6. Fail-closed contract (for the integrating code)
 
 `loadMasterKey()`, `encryptFile()`, `decryptFile()`, and the
-`MasterKeySession` constructor **throw** on any failure (wrong host, no TLS, MK
+`MasterKeySession` constructor **throw** on any failure (bad certificate, no TLS, MK
 missing, auth failure, tamper). The DICOM receiver **must**:
 
 - Treat a thrown exception as a hard stop for that file — **never** write the
@@ -198,7 +230,7 @@ this is not yet implemented.
   this; the controls above raise the bar and specifically defeat the realistic
   "exfiltrate a copy of the VM and decrypt it elsewhere" path.
 - Defense rests on compromising **both** sites/vCenters, TLS in transit, strict
-  least privilege on dc2primal02, and the fail-closed host binding. Document
+  least privilege and source-address limits on the key server. Document
   each control and its owner.
 
 ---
@@ -224,51 +256,46 @@ cmp sample.dcm out.dcm && echo "round-trip OK"
 
 ## 11. Root CLI (manual decrypt / encrypt)
 
-For operators who need to decrypt (or encrypt) an archived study by hand, build
-`file_crypto` in `FILE_CRYPTO_CLI` mode. It pulls the master key from the DB
-itself, so **the operator never handles key material**.
-
-```bash
-# Build the DB-backed CLI:
-g++ -std=c++20 -DPRIMAL_WITH_MYSQL -DFILE_CRYPTO_CLI file_crypto.cpp \
-    $(mysql_config --cflags) -o file_crypto $(mysql_config --libs) -lssl -lcrypto
-
-# Install root-only (it reads DB credentials):
-sudo install -m 0750 -o root -g root file_crypto /usr/local/bin/file_crypto
-```
+For decrypting (or encrypting) an archived study by hand, primal-server installs
+`/opt/primal/bin/primal_crypt` (file_crypto.cpp built with `FILE_CRYPTO_CLI`),
+`0750 root:root`. It reads the master key itself, so **the operator never
+handles key material**.
 
 Usage:
 
 ```bash
-# Decrypt an archived file (outpath defaults to stripping the .enc suffix):
-sudo file_crypto decrypt /path/to/study/IMG0001.dcm.enc
-sudo file_crypto decrypt /path/to/study/IMG0001.dcm.enc /tmp/IMG0001.dcm
+# One file (the output defaults to the name without .enc, next to it):
+sudo /opt/primal/bin/primal_crypt decrypt /archive/<PUID>/IMG0001.dcm.enc
+sudo /opt/primal/bin/primal_crypt decrypt /archive/<PUID>/IMG0001.dcm.enc /tmp/IMG0001.dcm
 
-# Encrypt a file (writes <path>.enc):
-sudo file_crypto encrypt /path/to/IMG0001.dcm
+# A whole study folder: every encrypted file in it, into another folder (made if need be):
+sudo /opt/primal/bin/primal_crypt decrypt /archive/<PUID> /tmp/<PUID>
+
+# Encrypt a file, or every plain file in a folder (writes <file>.enc next to each):
+sudo /opt/primal/bin/primal_crypt encrypt /path/to/IMG0001.dcm
 ```
 
 Details:
 
-- **DB config source.** The CLI reads the MK-host connection from
-  `/etc/primal/primal.db` (the same `DBHOST`/`DBNAME`/`DBUSER`/`DBPASS`/`DBPORT`
-  file `prim_server` uses), then fetches the `conf_name = 'MK'` row from the
-  `config` table. Point that file at the dedicated MK host (e.g. dc2primal02)
-  for the separate-host design. Override the path for a one-off with the
-  `PRIMAL_DB` environment variable:
-  ```bash
-  sudo PRIMAL_DB=/etc/primal/primal-archive.db file_crypto decrypt study.dcm.enc
-  ```
-- **TLS.** As in the service, TLS is auto-required for any non-local MK host and
-  the session is verified after connect; it fails closed if not encrypted
-  (see §4). A `localhost`/`127.0.0.1` host connects over the local socket
-  without TLS.
+- **Where the key is.** It reads PRIMAL's database connection from
+  `/etc/primal/primal.db` (override with `PRIMAL_DB`). If that database's
+  `config` table has `key_host` (the key was moved on Setup, Encryption Key),
+  it reads the key from that key server with the saved read-only login and CA
+  (`key_*` rows); otherwise from the `MK` row there. It prints which.
+- **TLS.** As in the service, TLS is required for any key server that isn't
+  this machine and checked after connecting; with a CA the certificate and
+  address are verified too (see §4).
 - **Fail-closed.** Exits non-zero with a message if the master key can't be
-  fetched, the host/TLS checks fail, the file isn't a valid `file_crypto`
-  container, or authentication fails (wrong key / tampering). It never writes a
-  partial or wrong-key output.
-- **Restrict access.** The binary reads DB credentials and decrypts PHI, so keep
-  it `0750 root:root` (or a dedicated ops group) and audit its use.
+  fetched, TLS fails, the file isn't a valid `file_crypto` container, or
+  authentication fails (wrong key / tampering). It never writes a partial or
+  wrong-key output.
+- **Restrict access.** It reads DB credentials and decrypts PHI: keep it
+  `0750 root:root` and audit its use.
+- **Building it by hand** (the RPM does this):
+  ```bash
+  g++ -std=c++20 -DPRIMAL_WITH_MYSQL -DFILE_CRYPTO_CLI file_crypto.cpp \
+      $(mariadb_config --cflags) -o primal_crypt $(mariadb_config --libs) -lssl -lcrypto
+  ```
 
 > The same `file_crypto` container format is produced by the archive send path
 > in `prim_server` and decrypted automatically before forwarding (the send path

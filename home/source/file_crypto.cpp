@@ -1,4 +1,6 @@
 // file_crypto.cpp
+// Version 1.02.00
+// 2026-12-15
 //
 // Envelope file encryption / decryption for PRIMAL.
 //
@@ -42,11 +44,10 @@
 //   the default EVP interfaces.
 //
 //   This module enforces what the host itself can enforce: the master key is
-//   fetched over a TLS-verified session, held in RAM only (never written to
-//   disk), and gated on this VM's SMBIOS UUID so a cloned/exported VM fails
-//   closed. The controls that live OUTSIDE the binary -- the dc2primal02
-//   account/REQUIRE SSL, source-IP allow-listing, audit logging, UUID
-//   registration, MK generation and escrow -- are documented in the companion
+//   fetched over a TLS session (certificate-checked when a CA is given) and
+//   held in RAM only (never written to disk). The controls that live OUTSIDE
+//   the binary -- the key server's account/REQUIRE SSL, source-IP
+//   allow-listing, audit logging, MK escrow -- are documented in the companion
 //   file: file_crypto_DEPLOYMENT.md. Read it before deploying.
 // ============================================================================
 //
@@ -381,42 +382,12 @@ struct MysqlResDeleter { void operator()(MYSQL_RES* r) const { if (r) mysql_free
 using MysqlPtr    = std::unique_ptr<MYSQL, MysqlDeleter>;
 using MysqlResPtr = std::unique_ptr<MYSQL_RES, MysqlResDeleter>;
 
-std::string toLowerTrim(std::string s) {
-    s = trim(s);
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    return s;
-}
-
 } // namespace
-
-void verifyHostIdentity(const MasterKeyDbConfig& db) {
-    if (db.expectedHostUuid.empty())
-        return;  // binding disabled (see MasterKeyDbConfig docs / deployment file)
-
-    std::ifstream f(db.uuidPath);
-    if (!f)
-        throw std::runtime_error(
-            "host identity check: cannot read " + db.uuidPath +
-            " (needs read access; service likely must run as root). Failing "
-            "closed because expectedHostUuid is set.");
-    std::string actual;
-    std::getline(f, actual);
-
-    if (toLowerTrim(actual) != toLowerTrim(db.expectedHostUuid))
-        throw std::runtime_error(
-            "host identity mismatch: this VM's SMBIOS UUID does not match the "
-            "expected value. Refusing to run (a vMotion preserves the UUID; a "
-            "clone/export does not). Encryption/decryption aborted.");
-}
 
 std::vector<unsigned char> loadMasterKey(const MasterKeyDbConfig& db) {
     if (db.user.empty())
         throw std::runtime_error("MasterKeyDbConfig.user is empty; supply a "
                                  "dedicated least-privilege account");
-
-    // Fail closed if this is not the host we are bound to.
-    verifyHostIdentity(db);
 
     // NOTE: for a long-running / multithreaded receiver, call
     // mysql_library_init() once at process start and mysql_library_end() at
@@ -439,12 +410,33 @@ std::vector<unsigned char> loadMasterKey(const MasterKeyDbConfig& db) {
     // Regardless, we verify after connecting that the session is actually
     // encrypted (mysql_get_ssl_cipher) and fail closed, which together with
     // server-side `REQUIRE SSL` is authoritative.
+    // Give up on an unreachable key server after connectTimeout seconds rather than
+    // the library's default, so a send or restore isn't held up for minutes.
+    if (db.connectTimeout > 0) {
+        unsigned int timeout = db.connectTimeout;
+        mysql_options(conn.get(), MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    }
+    // A CA file to check the key server's certificate against (the "CA file" on
+    // the Encryption Key page, setup_key.php).
+    // With one, the certificate (and the host name or address in it) is checked,
+    // so a server that isn't the key server is refused.
+    if (!db.sslCa.empty()) {
+        mysql_options(conn.get(), MYSQL_OPT_SSL_CA, db.sslCa.c_str());
+#if defined(MARIADB_BASE_VERSION) || defined(MARIADB_PACKAGE_VERSION)
+        char verify = 1;
+        mysql_options(conn.get(), MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify);
+#else
+        unsigned int verify_mode = SSL_MODE_VERIFY_IDENTITY;
+        mysql_options(conn.get(), MYSQL_OPT_SSL_MODE, &verify_mode);
+#endif
+    }
+
     if (db.requireTls) {
 #if defined(MARIADB_BASE_VERSION) || defined(MARIADB_PACKAGE_VERSION)
         char enforce = 1;  // my_bool; read as a single byte by the driver
         mysql_options(conn.get(), MYSQL_OPT_SSL_ENFORCE, &enforce);
 #else
-        unsigned int ssl_mode = SSL_MODE_REQUIRED;
+        unsigned int ssl_mode = db.sslCa.empty() ? SSL_MODE_REQUIRED : SSL_MODE_VERIFY_IDENTITY;
         mysql_options(conn.get(), MYSQL_OPT_SSL_MODE, &ssl_mode);
 #endif
     }
@@ -527,8 +519,8 @@ std::string decryptFile(const std::string& encFileName, const MasterKeyDbConfig&
 
 // ---- MasterKeySession: fetch once at startup, hold in RAM only -------------
 MasterKeySession::MasterKeySession(MasterKeyDbConfig db) {
-    // Verifies identity + TLS and fetches the MK; throws (fails closed) if the
-    // host is wrong, the session is not encrypted, or the key is unavailable.
+    // Fetches the MK over TLS; throws (fails closed) if the session is not
+    // encrypted, the certificate doesn't check out, or the key is unavailable.
     mk_ = loadMasterKey(db);
 }
 
@@ -582,35 +574,49 @@ int main(int argc, char** argv) {
 #endif  // FILE_CRYPTO_DEMO
 
 // ============================================================================
-// Operational CLI (for root): decrypt/encrypt a file by path, using the master
-// key from the DB -- the operator never handles key material.
-//   Build: g++ -std=c++20 -DPRIMAL_WITH_MYSQL -DFILE_CRYPTO_CLI file_crypto.cpp \
-//              $(mysql_config --cflags) -o file_crypto $(mysql_config --libs) -lssl -lcrypto
-//   Install: /usr/local/bin/file_crypto   (root-only; it reads DB credentials)
+// Operational CLI (for root): decrypt/encrypt a file, or every file in a study
+// folder, using the master key from wherever PRIMAL keeps it -- the operator
+// never handles key material.  Packaged by primal-server as
+// /opt/primal/bin/primal_crypt (0750 root:root).
+//   Build (one line): g++ -std=c++20 -DPRIMAL_WITH_MYSQL -DFILE_CRYPTO_CLI file_crypto.cpp
+//              $(mariadb_config --cflags) -o primal_crypt $(mariadb_config --libs) -lssl -lcrypto
 //   Use:
-//     file_crypto decrypt <path.enc> [outpath]   # outpath defaults to stripping .enc
-//     file_crypto encrypt <path>     [--]        # writes <path>.enc
-//   The DB connection (and thus the 'MK' row) is read from /etc/primal/primal.db,
-//   the same config prim_server uses. Override the path with $PRIMAL_DB.
+//     primal_crypt decrypt <file.enc | folder> [out file | out folder]
+//     primal_crypt encrypt <file | folder>          # writes <file>.enc next to each file
+//   A folder: every encrypted file in it (by its header) is decrypted, into the
+//   out folder if one is given (made if need be), else next to it; or every
+//   plain file is encrypted.
+//   Where the key is: /etc/primal/primal.db (override with $PRIMAL_DB) names
+//   PRIMAL's database.  If its config table has key_host (the key was moved to
+//   a key server on the Encryption Key page, setup_key.php), the key is read
+//   from that key server with the saved read-only login; otherwise from the
+//   config row MK there.  Exactly as prim_server does.
 // ============================================================================
 #ifdef FILE_CRYPTO_CLI
 #ifndef PRIMAL_WITH_MYSQL
 #error "FILE_CRYPTO_CLI requires PRIMAL_WITH_MYSQL (the DB-backed master key layer)."
 #endif
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 
 namespace {
 
-// Parse /etc/primal/primal.db (key=value lines) into a MasterKeyDbConfig, the
-// same file and keys prim_server's ReadDBConfFile uses.
+bool isLocalHost(const std::string& host) {
+    return host.empty() || host == "localhost" || host == "127.0.0.1" || host == "::1";
+}
+
+// Parse /etc/primal/primal.db (key=value lines) into a MasterKeyDbConfig for
+// PRIMAL's own database, the same file and keys prim_server uses.
 MasterKeyDbConfig loadCliDbConfig(const std::string& path) {
     std::ifstream in(path);
     if (!in)
         throw std::runtime_error("cannot open DB config: " + path +
                                  " (run as root?)");
     MasterKeyDbConfig db;
+    db.host = "localhost";
     std::string line;
     while (std::getline(in, line)) {
         std::size_t pos = line.find('=');
@@ -623,41 +629,107 @@ MasterKeyDbConfig loadCliDbConfig(const std::string& path) {
         else if (key == "DBPASS") db.password = val;
         else if (key == "DBPORT") db.port     = static_cast<unsigned>(std::strtoul(val.c_str(), nullptr, 10));
     }
-    // Enforce TLS for any non-local MK host (see loadMasterKey).
-    db.requireTls = !(db.host == "localhost" || db.host == "127.0.0.1");
+    // Enforce TLS for any non-local database (see loadMasterKey).
+    db.requireTls = !isLocalHost(db.host);
+    return db;
+}
+
+// Where the key is: PRIMAL's database itself, or the key server its config
+// table (key_host, key_port, key_user, key_pass, key_table, key_ca) points to.
+MasterKeyDbConfig resolveKeyConfig(const MasterKeyDbConfig& local) {
+    MYSQL* conn = mysql_init(nullptr);
+    if (!conn)
+        throw std::runtime_error("mysql_init failed (out of memory)");
+    unsigned int timeout = 10;
+    mysql_options(conn, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(conn, MYSQL_READ_DEFAULT_GROUP, "client");
+    if (!mysql_real_connect(conn, local.host.c_str(), local.user.c_str(),
+                            local.password.c_str(), local.schema.c_str(),
+                            local.port, nullptr, 0)) {
+        std::string why = mysql_error(conn);
+        mysql_close(conn);
+        throw std::runtime_error("cannot connect to PRIMAL's database: " + why);
+    }
+    std::map<std::string, std::string> conf;
+    if (mysql_query(conn, "SELECT conf_name, conf_value FROM config WHERE conf_name LIKE 'key\\_%'") == 0) {
+        if (MYSQL_RES* res = mysql_store_result(conn)) {
+            while (MYSQL_ROW row = mysql_fetch_row(res))
+                if (row[0] && row[1]) conf[row[0]] = row[1];
+            mysql_free_result(res);
+        }
+    }
+    mysql_close(conn);
+    if (conf["key_host"].empty())
+        return local;  // the key is in PRIMAL's own database (config row MK)
+    MasterKeyDbConfig db;
+    db.host        = conf["key_host"];
+    db.port        = conf["key_port"].empty() ? 3306 : static_cast<unsigned>(std::strtoul(conf["key_port"].c_str(), nullptr, 10));
+    db.user        = conf["key_user"];
+    db.password    = conf["key_pass"];
+    db.schema      = "primal_keys";
+    db.table       = conf["key_table"];
+    db.nameColumn  = "name";
+    db.valueColumn = "key_value";
+    db.keyName     = "MK";
+    db.requireTls  = !isLocalHost(db.host);
+    db.sslCa       = conf["key_ca"];
     return db;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
+    namespace fs = std::filesystem;
     try {
         if (argc < 3) {
             std::cerr << "usage:\n"
-                      << "  " << argv[0] << " decrypt <path.enc> [outpath]\n"
-                      << "  " << argv[0] << " encrypt <path>\n"
-                      << "Master key is read from the DB in /etc/primal/primal.db "
-                         "(override with $PRIMAL_DB).\n";
+                      << "  " << argv[0] << " decrypt <file.enc | folder> [out file | out folder]\n"
+                      << "  " << argv[0] << " encrypt <file | folder>\n"
+                      << "The master key is read from wherever PRIMAL keeps it (its database in\n"
+                         "/etc/primal/primal.db, or the key server it was moved to); override the\n"
+                         "file with $PRIMAL_DB.\n";
             return 2;
         }
         const std::string cmd  = argv[1];
         const std::string path = argv[2];
         const std::string out  = (argc >= 4) ? argv[3] : "";
-
-        const char* dbEnv = std::getenv("PRIMAL_DB");
-        MasterKeyDbConfig db = loadCliDbConfig(dbEnv ? dbEnv : "/etc/primal/primal.db");
-        MasterKeySession session(db);  // fetches MK (fails closed on any problem)
-
-        if (cmd == "decrypt") {
-            std::string result = session.decryptFile(path, out);
-            std::cout << "Decrypted -> " << result << "\n";
-        } else if (cmd == "encrypt") {
-            std::string result = session.encryptFile(path);
-            std::cout << "Encrypted -> " << result << "\n";
-        } else {
+        if (cmd != "decrypt" && cmd != "encrypt") {
             std::cerr << "unknown command '" << cmd << "' (expected decrypt|encrypt)\n";
             return 2;
         }
+
+        const char* dbEnv = std::getenv("PRIMAL_DB");
+        MasterKeyDbConfig db = resolveKeyConfig(loadCliDbConfig(dbEnv ? dbEnv : "/etc/primal/primal.db"));
+        MasterKeySession session(db);  // fetches MK (fails closed on any problem)
+        std::cout << "Key read from " << (db.table == "config" ? "PRIMAL's database" : db.host + " (key server)") << ".\n";
+
+        if (!fs::is_directory(path)) {
+            std::string result = (cmd == "decrypt") ? session.decryptFile(path, out) : session.encryptFile(path);
+            std::cout << (cmd == "decrypt" ? "Decrypted -> " : "Encrypted -> ") << result << "\n";
+            return 0;
+        }
+        // A folder: each file in it (not its subfolders), in name order.
+        std::vector<fs::path> files;
+        for (const auto& entry : fs::directory_iterator(path))
+            if (entry.is_regular_file()) files.push_back(entry.path());
+        std::sort(files.begin(), files.end());
+        if (cmd == "decrypt" && !out.empty())
+            fs::create_directories(out);
+        int done = 0;
+        for (const fs::path& file : files) {
+            const bool encrypted = isFileCryptoContainer(file.string());
+            if (cmd == "decrypt" && encrypted) {
+                std::string target;
+                if (!out.empty())
+                    target = (fs::path(out) / (file.extension() == ".enc" ? file.stem() : file.filename())).string();
+                std::cout << "Decrypted -> " << session.decryptFile(file.string(), target) << "\n";
+                done++;
+            } else if (cmd == "encrypt" && !encrypted && file.extension() != ".enc") {
+                std::cout << "Encrypted -> " << session.encryptFile(file.string()) << "\n";
+                done++;
+            }
+        }
+        std::cout << done << " file(s) " << (cmd == "decrypt" ? "decrypted" : "encrypted") << ".\n";
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;

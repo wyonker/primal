@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.28
-	//2026-12-14
+	//Version 1.00.30
+	//2026-12-15
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 9);
+define('PRIMAL_DBVER', 10);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.
@@ -463,6 +463,85 @@ function fPrimServerControl($strAction) {
 
 //How prim_server reads a tag rule's condition and action rule by its operator (fRuleCondMatch, fRuleNewValue),
 //as paragraphs for the rule notes pop-up on setup.php and setup_test.php.
+//----- Archived studies.  A study sent to an Archive destination (send type 4) has a copy there, encrypted
+//unless that destination's "Encrypt on store?" is No.  Once retention removes its files from this server,
+//prim_server can bring that copy back (decrypting it if it is encrypted) into the receiver's sent folder
+//(archive_restore): a resend does it by itself; viewing or editing asks first.
+
+//Whether the study has an archive copy (a finished send to an Archive destination).
+function fStudyArchived($strPUID) {
+	global $conn;
+	try {
+		$result = $conn->query("SELECT 1 FROM send s JOIN conf_send c ON c.conf_send_id = s.tdestnum WHERE s.puid = '"
+			. $conn->real_escape_string($strPUID) . "' AND s.complete = 1 AND c.send_type = '4' LIMIT 1;");
+	} catch(Throwable $e) {
+		return false;
+	}
+	return ($result instanceof mysqli_result && $result->num_rows > 0);
+}
+//Whether its archive copy is encrypted: true unless every Archive destination it was sent to has
+//"Encrypt on store?" No (send_encrypt 2).
+function fStudyArchiveEncrypted($strPUID) {
+	global $conn;
+	try {
+		$result = $conn->query("SELECT 1 FROM send s JOIN conf_send c ON c.conf_send_id = s.tdestnum WHERE s.puid = '"
+			. $conn->real_escape_string($strPUID) . "' AND s.complete = 1 AND c.send_type = '4' AND c.send_encrypt <> 2 LIMIT 1;");
+	} catch(Throwable $e) {
+		return true;
+	}
+	return !($result instanceof mysqli_result) || $result->num_rows > 0;
+}
+//The study's latest restore request (id, status, message, trequest, tdone), or null.  status 0 waiting,
+//1 decrypting, 2 done, 3 failed.
+function fStudyRestore($strPUID) {
+	global $conn;
+	try {
+		$result = $conn->query("SELECT id, status, message, trequest, tdone FROM archive_restore WHERE puid = '"
+			. $conn->real_escape_string($strPUID) . "' ORDER BY id DESC LIMIT 1;");
+	} catch(Throwable $e) {
+		return null;
+	}
+	return ($result instanceof mysqli_result) ? $result->fetch_assoc() : null;
+}
+//Queue a restore of the study for the server that holds it ($strReason view or edit).  Returns '' or why not.
+function fQueueRestore($strPUID, $strServer, $strReason) {
+	global $conn;
+	$arrLast = fStudyRestore($strPUID);
+	if($arrLast !== null && (int)$arrLast['status'] < 2) {
+		return '';   //Already waiting.
+	}
+	try {
+		$bOK = $conn->query("INSERT INTO archive_restore SET puid = '" . $conn->real_escape_string($strPUID) . "', servername = '"
+			. $conn->real_escape_string($strServer != '' ? $strServer : fPrimalServerName()) . "', reason = '"
+			. $conn->real_escape_string(substr($strReason, 0, 8)) . "', trequest = NOW(), requested_by = '"
+			. $conn->real_escape_string(substr((string)($_SESSION['loginid'] ?? ''), 0, 36)) . "', status = 0;");
+	} catch(Throwable $e) {
+		return $e->getMessage();
+	}
+	return $bOK ? '' : $conn->error;
+}
+//The question and button for an archived study whose files aren't here: "decrypt it?", or how the
+//decrypting is going.  $strAction is the page to post to; the form posts restore=1.
+function fRestorePrompt($strPUID, $strAction, $strWhat) {
+	$arrLast = fStudyRestore($strPUID);
+	$bEnc = fStudyArchiveEncrypted($strPUID);
+	$strVerb = $bEnc ? 'Decrypt' : 'Restore';
+	$strOut = '';
+	if($arrLast !== null && (int)$arrLast['status'] < 2) {
+		return '<p><b>' . ($bEnc ? 'Decrypting' : 'Restoring') . ' the archived copy of this study' . ((int)$arrLast['status'] == 0 ? ' (waiting for prim_server)' : '')
+			. '...</b>  This page updates when it is done.</p>';
+	}
+	if($arrLast !== null && (int)$arrLast['status'] == 3) {
+		$strOut .= '<p style="color:#c00">The last try to ' . strtolower($strVerb) . ' it failed: ' . htmlspecialchars((string)$arrLast['message'], ENT_QUOTES) . '</p>';
+	}
+	$strOut .= '<form method="post" action="' . htmlspecialchars($strAction, ENT_QUOTES) . '">'
+		. '<p>This study\'s files are no longer on the server, but ' . ($bEnc ? 'an encrypted copy' : 'a copy') . ' is in the archive.  '
+		. $strVerb . ' it to ' . htmlspecialchars($strWhat, ENT_QUOTES) . '? '
+		. '<button type="submit" name="restore" value="1" onclick="return confirm(\'' . $strVerb . ' the archived copy of this study back onto the server?  '
+		. 'It stays there until the receiver\\\'s retention removes it again.\');">' . $strVerb . '</button></p></form>';
+	return $strOut;
+}
+
 function Rule_Notes_HTML() {
 	return '<p><b>Rule Condition</b>, by Operator Type:</p><ul>'
 		. '<li><b>regex</b>: a Perl-compatible regex (PCRE2), matched against the tag value. Case-sensitive; start with (?i) to ignore case. Example: ^DOE matches DOE^JOHN.</li>'

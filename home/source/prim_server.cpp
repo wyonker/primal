@@ -90,8 +90,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.11.00";
-const std::string strVersionDate = "2026-12-14";
+const std::string strVersionNum = "4.12.02";
+const std::string strVersionDate = "2026-12-15";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -1099,6 +1099,8 @@ void fIndexReceivers(MYSQL* mconnect);
 void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath);
 static void fReprocessRequests(MYSQL* mconnect);
 static void fTagEditRequests(MYSQL* mconnect);
+static void fRestoreRequests(MYSQL* mconnect);
+static void fKeyRequests(MYSQL* mconnect);
 static void fHL7Intake(MYSQL* mconnect);
 
 void fEndReceive() {
@@ -1130,6 +1132,8 @@ void fEndReceive() {
         fIndexReceivers(mconnect);
         fReprocessRequests(mconnect);
         fTagEditRequests(mconnect);
+        fRestoreRequests(mconnect);
+        fKeyRequests(mconnect);
         fHL7Intake(mconnect);
 
         strQuery = "SELECT id, puid, fullpath, servername, rec_id, tstartrec FROM receive WHERE complete = 0 AND servername = '" + strThisServerName + "';";
@@ -6913,6 +6917,549 @@ void fProcess() {
 
 //The folder fSend sends from for one destination: <out_dir>/<PUID>.<dest> if processing made a
 //copy for that destination, otherwise <out_dir>/<PUID>.  Returns "" (and logs why) if neither exists.
+//----- The master key: where it is.
+//It is either in this server's own database (config row MK), or on a key server it was moved to from the
+//Encryption Key page (setup_key.php).  For a key server, config holds key_host, key_port, key_user,
+//key_pass, key_table and key_ca, and the key server holds the key in primal_keys.<key_table> (name 'MK',
+//key_value), readable only by key_user from this server, over TLS.
+static bool fIsLocalDbHost(const std::string& strHost) {
+    return strHost.empty() || strHost == "localhost" || strHost == "127.0.0.1" || strHost == "::1";
+}
+static MasterKeyDbConfig fLocalKeyConfig() {
+    MasterKeyDbConfig cfg;
+    cfg.host       = mainDB.DBHOST;
+    cfg.port       = mainDB.intDBPORT;
+    cfg.user       = mainDB.DBUSER;
+    cfg.password   = mainDB.DBPASS;
+    cfg.schema     = mainDB.DBNAME;
+    cfg.requireTls = !fIsLocalDbHost(mainDB.DBHOST);
+    return cfg;
+}
+static std::map<std::string, std::string> fKeyConfRows(MYSQL* mconnect) {
+    std::map<std::string, std::string> mapConf;
+    std::vector<std::vector<std::string>> vecRows;
+    if(fQueryRows(mconnect, "SELECT conf_name, conf_value FROM config WHERE conf_name LIKE 'key\\_%';", vecRows)) {
+        for(const auto& row : vecRows) {
+            if(row.size() == 2) {
+                mapConf[row[0]] = row[1];
+            }
+        }
+    }
+    return mapConf;
+}
+static MasterKeyDbConfig fKeyServerConfig(const std::string& strHost, const std::string& strPort, const std::string& strUser,
+                                          const std::string& strPass, const std::string& strTable, const std::string& strCa) {
+    MasterKeyDbConfig cfg;
+    cfg.host        = strHost;
+    cfg.port        = strPort.empty() ? 3306 : (unsigned)std::atoi(strPort.c_str());
+    cfg.user        = strUser;
+    cfg.password    = strPass;
+    cfg.schema      = "primal_keys";
+    cfg.table       = strTable;
+    cfg.nameColumn  = "name";
+    cfg.valueColumn = "key_value";
+    cfg.keyName     = "MK";
+    cfg.requireTls  = !fIsLocalDbHost(strHost);
+    cfg.sslCa       = strCa;
+    return cfg;
+}
+//Where to read the master key now.  bRemote says whether that is a key server.
+static MasterKeyDbConfig fMasterKeyConfig(MYSQL* mconnect, bool* bRemote = nullptr) {
+    std::map<std::string, std::string> mapConf = fKeyConfRows(mconnect);
+    const bool bKeyServer = !mapConf["key_host"].empty();
+    if(bRemote) {
+        *bRemote = bKeyServer;
+    }
+    if(!bKeyServer) {
+        return fLocalKeyConfig();
+    }
+    return fKeyServerConfig(mapConf["key_host"], mapConf["key_port"], mapConf["key_user"], mapConf["key_pass"],
+                            mapConf["key_table"], mapConf["key_ca"]);
+}
+
+static std::string fHex(const std::vector<unsigned char>& vecBytes) {
+    static const char* hex = "0123456789abcdef";
+    std::string strOut;
+    for(unsigned char c : vecBytes) {
+        strOut += hex[c >> 4];
+        strOut += hex[c & 15];
+    }
+    return strOut;
+}
+
+//----- Restoring a study from an archive copy.
+//A study sent to an Archive destination (send_type 4) has a copy in that destination's send_arc_dir:
+//<PUID> (the study as processed) or <PUID>.<dest> (the copy made for that destination), encrypted unless
+//the destination's "Encrypt on store?" is No.  Once retention has removed the study from the receiver's
+//sent_dir, a send, a view or an edit of it can bring it back: the archive copy is decrypted (or, if it
+//isn't encrypted, copied) into sent_dir/<PUID>, where retention removes it again after the receiver's
+//usual keep time.  The archive copy itself is never changed.
+static std::mutex g_mtxRestore;   //One restore at a time (the send thread and the request queue both restore).
+
+//The archive folders that hold files of the study, best first: <PUID> before <PUID>.<dest>.
+static std::vector<fs::path> fArchiveCopies(MYSQL* mconnect, const std::string& strPUID) {
+    std::vector<fs::path> vecPlain, vecCopies;
+    std::vector<std::vector<std::string>> vecRows;
+    if(!fQueryRows(mconnect, "SELECT conf_send_id, send_arc_dir FROM conf_send WHERE send_type = '4' ORDER BY conf_send_id;", vecRows)) {
+        return vecPlain;
+    }
+    auto hasFiles = [](const fs::path& dir) {
+        std::error_code ec;
+        if(!fs::is_directory(dir, ec)) {
+            return false;
+        }
+        for(fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if(it->is_regular_file(ec) && it->path().extension() != ".dropped") {
+                return true;
+            }
+        }
+        return false;
+    };
+    for(const auto& row : vecRows) {
+        if(row.size() < 2 || row[1].empty()) {
+            continue;
+        }
+        const fs::path arcDir(row[1]);
+        if(hasFiles(arcDir / strPUID)) {
+            vecPlain.push_back(arcDir / strPUID);
+        }
+        if(hasFiles(arcDir / (strPUID + "." + row[0]))) {
+            vecCopies.push_back(arcDir / (strPUID + "." + row[0]));
+        }
+    }
+    vecPlain.insert(vecPlain.end(), vecCopies.begin(), vecCopies.end());
+    return vecPlain;
+}
+
+//Bring the study back from its archive copy into sent_dir/<PUID>.  strDir is that folder; strWhy says why
+//it couldn't.  A study whose folder is already there (with files) is left as it is.
+static bool fRestoreStudy(MYSQL* mconnect, const std::string& strPUID, const std::string& strPrefix, std::string& strDir, std::string& strWhy) {
+    std::lock_guard<std::mutex> lock(g_mtxRestore);
+    strDir.clear();
+    strWhy.clear();
+    const std::string strRecID = fRecIdFromPUID(strPUID);
+    RecDirs dirs;
+    if(strRecID.empty() || !fGetRecDirs(mconnect, strRecID, strPUID, strPrefix, dirs) || dirs.strSentDir.empty()) {
+        strWhy = "its receiver has no sent folder to restore it into";
+        return false;
+    }
+    const std::string strServer = fSqlEscape(mconnect, fServerName());
+    const std::string strPUIDSql = fSqlEscape(mconnect, strPUID);
+    const fs::path target = fs::path(dirs.strSentDir) / strPUID;
+    auto setLocation = [&]() {
+        strDir = target.string();
+        fProcQuery(mconnect, "UPDATE image SET ilocation = '" + fSqlEscape(mconnect, strDir) + "' WHERE puid = '" + strPUIDSql
+                             + "' AND servername = '" + strServer + "';");
+    };
+    std::error_code ec;
+    if(fs::is_directory(target, ec) && !fs::is_empty(target, ec)) {
+        setLocation();
+        return true;
+    }
+    const std::vector<fs::path> vecCopies = fArchiveCopies(mconnect, strPUID);
+    if(vecCopies.empty()) {
+        strWhy = "there is no archive copy of it";
+        return false;
+    }
+    const fs::path source = vecCopies[0];
+    const fs::path tmpDir = fs::path(dirs.strSentDir) / ("." + strPUID + ".restoring");
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+    if(ec) {
+        strWhy = "could not make " + tmpDir.string() + ": " + ec.message();
+        return false;
+    }
+    long lngFiles = 0;
+    try {
+        //Encrypted files (by their header) are decrypted, the key read once when the first one comes;
+        //other files (an unencrypted archive) are copied.
+        std::unique_ptr<MasterKeySession> pSession;
+        for(fs::directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::path filePath = it->path();
+            if(!it->is_regular_file() || filePath.extension() == ".dropped") {
+                continue;
+            }
+            if(isFileCryptoContainer(filePath.string())) {
+                if(!pSession) {
+                    pSession = std::make_unique<MasterKeySession>(fMasterKeyConfig(mconnect));
+                }
+                const fs::path outPath = tmpDir / (filePath.extension() == ".enc" ? filePath.stem() : filePath.filename());
+                pSession->decryptFile(filePath.string(), outPath.string());
+            } else {
+                fs::copy_file(filePath, tmpDir / filePath.filename(), fs::copy_options::overwrite_existing);
+            }
+            lngFiles++;
+        }
+    } catch(const std::exception& e) {
+        fs::remove_all(tmpDir, ec);
+        strWhy = "could not restore " + source.string() + ": " + e.what();
+        return false;
+    }
+    if(lngFiles == 0) {
+        fs::remove_all(tmpDir, ec);
+        strWhy = "the archive copy " + source.string() + " has no files";
+        return false;
+    }
+    fs::remove(target, ec);   //An empty folder left behind, if any.
+    fs::rename(tmpDir, target, ec);
+    if(ec) {
+        fs::remove_all(tmpDir, ec);
+        strWhy = "could not move the restored files into " + target.string() + ": " + ec.message();
+        return false;
+    }
+    setLocation();
+    fWriteLog(strPUID + " " + strPrefix + " Restored " + std::to_string(lngFiles) + " file(s) from the archive copy "
+              + source.string() + " into " + target.string() + ".", "/var/log/primal/primal.log");
+    return true;
+}
+
+//Restore requests from the web pages (archive_restore): someone chose to decrypt an archived study to view
+//or edit it.  status 0 waiting, 1 working, 2 done, 3 failed.
+static void fRestoreRequests(MYSQL* mconnect) {
+    const std::string strServer = fSqlEscape(mconnect, fServerName());
+    if(mysql_query(mconnect, ("SELECT id, puid FROM archive_restore WHERE status = 0 AND servername = '" + strServer + "' ORDER BY id;").c_str()) != 0) {
+        fLogOnce("restore:sql", "RECV  Restore requests can't be read: " + std::string(mysql_error(mconnect)));
+        return;
+    }
+    std::vector<std::pair<std::string, std::string>> vecRequests;
+    if(MYSQL_RES* result = mysql_store_result(mconnect)) {
+        while(MYSQL_ROW row = mysql_fetch_row(result)) {
+            vecRequests.emplace_back(fRowStr(row, 0), fRowStr(row, 1));
+        }
+        mysql_free_result(result);
+    }
+    for(const auto& request : vecRequests) {
+        if(mysql_query(mconnect, ("UPDATE archive_restore SET status = 1 WHERE id = " + request.first + " AND status = 0;").c_str()) != 0
+           || mysql_affected_rows(mconnect) != 1) {
+            continue;
+        }
+        std::string strDir, strWhy;
+        const bool bOK = fRestoreStudy(mconnect, request.second, "RECV ", strDir, strWhy);
+        if(!bOK) {
+            fWriteLog(request.second + " RECV  Restore request " + request.first + " failed: " + strWhy + ".", "/var/log/primal/primal.log");
+        }
+        fProcQuery(mconnect, "UPDATE archive_restore SET status = " + std::string(bOK ? "2" : "3") + ", tdone = NOW(), message = "
+                             + fSqlStr(mconnect, bOK ? "Restored into " + strDir : strWhy, 255) + " WHERE id = " + request.first + ";");
+    }
+}
+
+//----- Moving the master key (key_request rows, from setup_key.php).
+//action 'away': copy this server's key to a key server and read it from there from now on.  The admin
+//login (typed on the page, wiped from the row as soon as the request is taken) makes the database
+//primal_keys there, a table for this server's key, and a login that can only read that table, only from
+//this server, only over TLS.  Only after the key reads back the same through that login does this server
+//switch to it and remove its own copy.
+//action 'back': bring the key back into this server's database, switch to it, and (with the admin login)
+//remove the table and login on the key server.
+//action 'check': read the key from wherever it is now, to show it can be.
+static std::string fKeyIdent(const std::string& strIn, size_t intMax) {
+    std::string strOut;
+    for(unsigned char c : strIn) {
+        strOut += std::isalnum(c) ? (char)std::tolower(c) : '_';
+    }
+    return strOut.substr(0, intMax);
+}
+static MYSQL* fKeyAdminConnect(const std::string& strHost, unsigned intPort, const std::string& strUser, const std::string& strPass,
+                               const std::string& strCa, std::string& strWhy) {
+    MYSQL* conn = mysql_init(nullptr);
+    if(!conn) {
+        strWhy = "out of memory";
+        return nullptr;
+    }
+    unsigned int intTimeout = 10;
+    mysql_options(conn, MYSQL_OPT_CONNECT_TIMEOUT, &intTimeout);
+    const bool bTls = !fIsLocalDbHost(strHost);
+    if(!strCa.empty()) {
+        //Check the key server's certificate (and its name or address) against the CA file.
+        mysql_options(conn, MYSQL_OPT_SSL_CA, strCa.c_str());
+#if defined(MARIADB_BASE_VERSION) || defined(MARIADB_PACKAGE_VERSION)
+        char chVerify = 1;
+        mysql_options(conn, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &chVerify);
+#endif
+    }
+    if(bTls) {
+#if defined(MARIADB_BASE_VERSION) || defined(MARIADB_PACKAGE_VERSION)
+        char chEnforce = 1;
+        mysql_options(conn, MYSQL_OPT_SSL_ENFORCE, &chEnforce);
+#else
+        unsigned int intMode = SSL_MODE_REQUIRED;
+        mysql_options(conn, MYSQL_OPT_SSL_MODE, &intMode);
+#endif
+    }
+    if(!mysql_real_connect(conn, strHost.c_str(), strUser.c_str(), strPass.c_str(), nullptr, intPort, nullptr, 0)) {
+        strWhy = "could not log in to " + strHost + " as " + strUser + ": " + mysql_error(conn);
+        mysql_close(conn);
+        return nullptr;
+    }
+    if(bTls) {
+        const char* pCipher = mysql_get_ssl_cipher(conn);
+        if(pCipher == nullptr || *pCipher == '\0') {
+            strWhy = strHost + " did not encrypt the connection (TLS); the key is never sent in the clear";
+            mysql_close(conn);
+            return nullptr;
+        }
+    }
+    return conn;
+}
+static bool fKeyAdminQuery(MYSQL* conn, const std::string& strQuery, std::string& strWhy) {
+    if(mysql_query(conn, strQuery.c_str()) != 0) {
+        strWhy = std::string(mysql_error(conn));
+        return false;
+    }
+    if(MYSQL_RES* res = mysql_store_result(conn)) {
+        mysql_free_result(res);
+    }
+    return true;
+}
+//The client host this server shows up as on the key server (for the read-only login's host part).
+static std::string fKeyClientHost(MYSQL* conn) {
+    std::string strHost;
+    if(mysql_query(conn, "SELECT SUBSTRING_INDEX(USER(), '@', -1);") == 0) {
+        if(MYSQL_RES* res = mysql_store_result(conn)) {
+            if(MYSQL_ROW row = mysql_fetch_row(res)) {
+                strHost = fRowStr(row, 0);
+            }
+            mysql_free_result(res);
+        }
+    }
+    return strHost;
+}
+static std::string fKeyEsc(MYSQL* conn, const std::string& strIn) {
+    std::string strOut(strIn.size() * 2 + 1, '\0');
+    strOut.resize(mysql_real_escape_string(conn, strOut.data(), strIn.c_str(), strIn.size()));
+    return strOut;
+}
+
+static bool fKeyMoveAway(MYSQL* mconnect, const std::string& strHost, const std::string& strPort, const std::string& strAdmin,
+                         std::string& strAdminPass, const std::string& strCa, std::string& strMessage) {
+    bool bRemote = false;
+    MasterKeyDbConfig cfgNow = fMasterKeyConfig(mconnect, &bRemote);
+    if(bRemote) {
+        strMessage = "The key is already on " + cfgNow.host + ".  Move it back to this server first.";
+        return false;
+    }
+    std::vector<unsigned char> vecKey;
+    try {
+        vecKey = loadMasterKey(cfgNow);
+    } catch(const std::exception& e) {
+        strMessage = std::string("This server's key can't be read: ") + e.what();
+        return false;
+    }
+    const std::string strKeyHex = fHex(vecKey);
+    const unsigned intPort = strPort.empty() ? 3306 : (unsigned)std::atoi(strPort.c_str());
+    std::string strWhy;
+    MYSQL* conn = fKeyAdminConnect(strHost, intPort, strAdmin, strAdminPass, strCa, strWhy);
+    std::fill(strAdminPass.begin(), strAdminPass.end(), '\0');
+    if(!conn) {
+        strMessage = strWhy;
+        return false;
+    }
+    const std::string strTable = "mk_" + fKeyIdent(fServerName(), 61);
+    const std::string strUser = "pk_" + fKeyIdent(fServerName(), 29);
+    const std::string strClient = fKeyClientHost(conn);
+    std::string strPass;
+    {
+        std::vector<unsigned char> vecRand(16);
+        std::random_device rd;
+        for(auto& c : vecRand) {
+            c = (unsigned char)(rd() & 0xff);
+        }
+        strPass = fHex(vecRand);
+    }
+    const std::string strAccount = "'" + fKeyEsc(conn, strUser) + "'@'" + fKeyEsc(conn, strClient) + "'";
+    const std::string strTls = fIsLocalDbHost(strHost) ? "" : " REQUIRE SSL";
+    bool bOK = !strClient.empty()
+        && fKeyAdminQuery(conn, "CREATE DATABASE IF NOT EXISTS primal_keys;", strWhy)
+        && fKeyAdminQuery(conn, "CREATE TABLE IF NOT EXISTS primal_keys.`" + strTable + "` (name varchar(16) NOT NULL PRIMARY KEY,"
+                                " key_value varchar(128) NOT NULL, tstored datetime NOT NULL);", strWhy);
+    if(bOK) {
+        //A different key already there for this server's name is never overwritten.
+        if(mysql_query(conn, ("SELECT key_value FROM primal_keys.`" + strTable + "` WHERE name = 'MK';").c_str()) == 0) {
+            if(MYSQL_RES* res = mysql_store_result(conn)) {
+                if(MYSQL_ROW row = mysql_fetch_row(res)) {
+                    std::string strThere = fRowStr(row, 0);
+                    try {
+                        if(decodeMasterKey(strThere) != vecKey) {
+                            bOK = false;
+                            strWhy = "primal_keys." + strTable + " on " + strHost + " already holds a different key for this server's name";
+                        }
+                    } catch(const std::exception&) {
+                        bOK = false;
+                        strWhy = "primal_keys." + strTable + " on " + strHost + " holds something that isn't a key";
+                    }
+                }
+                mysql_free_result(res);
+            }
+        }
+    } else if(strClient.empty() && strWhy.empty()) {
+        strWhy = "could not tell which address this server connects from";
+    }
+    bOK = bOK
+        && fKeyAdminQuery(conn, "INSERT IGNORE INTO primal_keys.`" + strTable + "` (name, key_value, tstored) VALUES ('MK', '" + strKeyHex + "', NOW());", strWhy)
+        && fKeyAdminQuery(conn, "CREATE USER IF NOT EXISTS " + strAccount + " IDENTIFIED BY '" + strPass + "'" + strTls + ";", strWhy)
+        && fKeyAdminQuery(conn, "ALTER USER " + strAccount + " IDENTIFIED BY '" + strPass + "'" + strTls + ";", strWhy)
+        && fKeyAdminQuery(conn, "GRANT SELECT ON primal_keys.`" + strTable + "` TO " + strAccount + ";", strWhy);
+    mysql_close(conn);
+    if(!bOK) {
+        strMessage = "Could not store the key on " + strHost + ": " + strWhy + ".  The key stays on this server.";
+        return false;
+    }
+    //Read it back through the new login before switching.
+    MasterKeyDbConfig cfgThere = fKeyServerConfig(strHost, std::to_string(intPort), strUser, strPass, strTable, strCa);
+    try {
+        if(loadMasterKey(cfgThere) != vecKey) {
+            strMessage = "The key read back from " + strHost + " is not the same.  The key stays on this server.";
+            return false;
+        }
+    } catch(const std::exception& e) {
+        strMessage = "The key was stored on " + strHost + ", but this server can't read it back as " + strUser + ": " + e.what()
+                     + "  The key stays on this server.";
+        return false;
+    }
+    const std::map<std::string, std::string> mapConf = { { "key_host", strHost }, { "key_port", std::to_string(intPort) },
+        { "key_user", strUser }, { "key_pass", strPass }, { "key_table", strTable }, { "key_ca", strCa } };
+    for(const auto& conf : mapConf) {
+        fProcQuery(mconnect, "INSERT INTO config (conf_name, conf_value) VALUES ('" + conf.first + "', " + fSqlStr(mconnect, conf.second, 64)
+                             + ") ON DUPLICATE KEY UPDATE conf_value = VALUES(conf_value);");
+    }
+    //Switched: check it reads through the saved settings, then remove this server's copy.
+    try {
+        if(loadMasterKey(fMasterKeyConfig(mconnect)) != vecKey) {
+            throw std::runtime_error("not the same key");
+        }
+    } catch(const std::exception& e) {
+        fProcQuery(mconnect, "DELETE FROM config WHERE conf_name LIKE 'key\\_%';");
+        strMessage = std::string("The saved key server settings didn't work (") + e.what() + ").  The key stays on this server.";
+        return false;
+    }
+    fProcQuery(mconnect, "DELETE FROM config WHERE conf_name = 'MK';");
+    strMessage = "The key is now on " + strHost + " (primal_keys." + strTable + ", read as " + strUser + " from " + strClient
+                 + ").  This server's copy is removed.";
+    return true;
+}
+
+static bool fKeyMoveBack(MYSQL* mconnect, const std::string& strAdmin, std::string& strAdminPass, std::string& strMessage) {
+    bool bRemote = false;
+    MasterKeyDbConfig cfgNow = fMasterKeyConfig(mconnect, &bRemote);
+    if(!bRemote) {
+        std::fill(strAdminPass.begin(), strAdminPass.end(), '\0');
+        strMessage = "The key is already on this server.";
+        return false;
+    }
+    std::vector<unsigned char> vecKey;
+    try {
+        vecKey = loadMasterKey(cfgNow);
+    } catch(const std::exception& e) {
+        std::fill(strAdminPass.begin(), strAdminPass.end(), '\0');
+        strMessage = "The key can't be read from " + cfgNow.host + ": " + e.what();
+        return false;
+    }
+    std::vector<std::vector<std::string>> vecRows;
+    fQueryRows(mconnect, "SELECT conf_value FROM config WHERE conf_name = 'MK';", vecRows);
+    if(!vecRows.empty()) {
+        bool bSame = false;
+        try {
+            bSame = (decodeMasterKey(vecRows[0][0]) == vecKey);
+        } catch(const std::exception&) {
+        }
+        if(!bSame) {
+            std::fill(strAdminPass.begin(), strAdminPass.end(), '\0');
+            strMessage = "This server's database already has a different key (config row MK).  Nothing was changed.";
+            return false;
+        }
+    } else {
+        fProcQuery(mconnect, "INSERT INTO config (conf_name, conf_value) VALUES ('MK', '" + fHex(vecKey) + "');");
+    }
+    try {
+        if(loadMasterKey(fLocalKeyConfig()) != vecKey) {
+            throw std::runtime_error("not the same key");
+        }
+    } catch(const std::exception& e) {
+        std::fill(strAdminPass.begin(), strAdminPass.end(), '\0');
+        strMessage = std::string("The key couldn't be read back from this server's database (") + e.what() + ").  It is still read from "
+                     + cfgNow.host + ".";
+        return false;
+    }
+    fProcQuery(mconnect, "DELETE FROM config WHERE conf_name LIKE 'key\\_%';");
+    strMessage = "The key is back on this server, and is read from here now.";
+    //Remove the copy on the key server, with the admin login.
+    if(strAdmin.empty()) {
+        strMessage += "  No admin login was given, so the copy on " + cfgNow.host + " (primal_keys." + cfgNow.table + ", login " + cfgNow.user
+                      + ") is still there: remove it by hand.";
+        return true;
+    }
+    std::string strWhy;
+    MYSQL* conn = fKeyAdminConnect(cfgNow.host, cfgNow.port, strAdmin, strAdminPass, cfgNow.sslCa, strWhy);
+    std::fill(strAdminPass.begin(), strAdminPass.end(), '\0');
+    if(conn) {
+        const std::string strClient = fKeyClientHost(conn);
+        if(fKeyAdminQuery(conn, "DROP TABLE IF EXISTS primal_keys.`" + fKeyIdent(cfgNow.table, 64) + "`;", strWhy)
+           && fKeyAdminQuery(conn, "DROP USER IF EXISTS '" + fKeyEsc(conn, cfgNow.user) + "'@'" + fKeyEsc(conn, strClient) + "';", strWhy)) {
+            strMessage += "  The copy on " + cfgNow.host + " and its login are removed.";
+        } else {
+            strMessage += "  The copy on " + cfgNow.host + " could not be removed (" + strWhy + "): remove primal_keys." + cfgNow.table
+                          + " and the login " + cfgNow.user + " there by hand.";
+        }
+        mysql_close(conn);
+    } else {
+        strMessage += "  The copy on " + cfgNow.host + " could not be removed (" + strWhy + "): remove primal_keys." + cfgNow.table
+                      + " and the login " + cfgNow.user + " there by hand.";
+    }
+    return true;
+}
+
+static void fKeyRequests(MYSQL* mconnect) {
+    const std::string strServer = fSqlEscape(mconnect, fServerName());
+    if(mysql_query(mconnect, ("SELECT id FROM key_request WHERE status = 0 AND servername = '" + strServer + "' ORDER BY id;").c_str()) != 0) {
+        fLogOnce("keyreq:sql", "RECV  Key requests can't be read: " + std::string(mysql_error(mconnect)));
+        return;
+    }
+    std::vector<std::string> vecIDs;
+    if(MYSQL_RES* result = mysql_store_result(mconnect)) {
+        while(MYSQL_ROW row = mysql_fetch_row(result)) {
+            vecIDs.push_back(fRowStr(row, 0));
+        }
+        mysql_free_result(result);
+    }
+    for(const std::string& strID : vecIDs) {
+        std::vector<std::vector<std::string>> vecRows;
+        if(!fQueryRows(mconnect, "SELECT action, khost, kport, admin_user, admin_pass, kca FROM key_request WHERE id = " + strID + " AND status = 0;", vecRows)
+           || vecRows.empty() || vecRows[0].size() < 6) {
+            continue;
+        }
+        //Take it, and wipe the admin password from the row straight away.
+        if(mysql_query(mconnect, ("UPDATE key_request SET status = 1, admin_pass = '' WHERE id = " + strID + " AND status = 0;").c_str()) != 0
+           || mysql_affected_rows(mconnect) != 1) {
+            continue;
+        }
+        std::vector<std::string>& req = vecRows[0];
+        std::string& strAdminPass = req[4];
+        std::string strMessage;
+        bool bOK = false;
+        if(req[0] == "away") {
+            bOK = fKeyMoveAway(mconnect, req[1], req[2], req[3], strAdminPass, req[5], strMessage);
+        } else if(req[0] == "back") {
+            bOK = fKeyMoveBack(mconnect, req[3], strAdminPass, strMessage);
+        } else if(req[0] == "check") {
+            bool bRemote = false;
+            MasterKeyDbConfig cfg = fMasterKeyConfig(mconnect, &bRemote);
+            try {
+                loadMasterKey(cfg);
+                bOK = true;
+                strMessage = "The key was read from " + (bRemote ? cfg.host + " (primal_keys." + cfg.table + ")" : std::string("this server's database")) + ".";
+            } catch(const std::exception& e) {
+                strMessage = std::string("The key can't be read: ") + e.what();
+            }
+        } else {
+            strMessage = "Unknown action '" + req[0] + "'.";
+        }
+        std::fill(strAdminPass.begin(), strAdminPass.end(), '\0');
+        fWriteLog("KEY  Request " + strID + " (" + req[0] + ")" + (bOK ? " done: " : " failed: ") + strMessage, "/var/log/primal/primal.log");
+        fProcQuery(mconnect, "UPDATE key_request SET status = " + std::string(bOK ? "2" : "3") + ", tdone = NOW(), message = "
+                             + fSqlStr(mconnect, strMessage, 512) + " WHERE id = " + strID + ";");
+    }
+}
+
 static std::string fSendDir(MYSQL* mconnect, const std::string& strPUID, const std::string& strDestNum) {
     RecDirs dirs;
     std::string strRecID = fRecIdFromPUID(strPUID);
@@ -7142,11 +7689,153 @@ static bool fSendStudyInfo(MYSQL* mconnect, const std::string& strPUID, std::str
     return !strStudyID.empty();
 }
 
+//A destination, as a send needs it (conf_send).
+struct SendTarget {
+    std::string strType;      //send_type: 1 DICOM, 2 SCP, 3 FTP (neither done yet), 4 Archive.
+    std::string strAET, strAEC, strHIP, strPort;
+    std::string strArcDir;    //send_arc_dir, for an Archive.
+    std::string strEncrypt;   //send_encrypt ("Encrypt on store?"): 2 No; 1 Yes, and 0 (never set) counts as Yes.
+};
+static SendTarget fSendTarget(std::map<std::string, std::string>& mapSend) {
+    SendTarget dest;
+    dest.strType = mapSend["send_type"];
+    dest.strAET = mapSend["send_aet"];
+    dest.strAEC = mapSend["send_aec"];
+    dest.strHIP = mapSend["send_hip"];
+    dest.strPort = mapSend["send_port"];
+    dest.strArcDir = mapSend["send_arc_dir"];
+    dest.strEncrypt = mapSend["send_encrypt"];
+    return dest;
+}
+
+//Send the study in strLocation to a destination, by its type.  Both send paths (the regular one and the
+//HL7/manual resend one) use this, so a destination behaves the same whichever queued the send.
+//  - DICOM (1): any file_crypto-encrypted files in the study (by their header) are decrypted for the send,
+//    and the plaintext is removed afterwards; plaintext files are sent as they are.
+//  - Archive (4): a copy goes to <send_arc_dir>/<the study folder's name>, encrypted (<file>.enc) unless
+//    the destination's "Encrypt on store?" is No, when the files are copied as they are.  Files a Drop
+//    rule took out (.dropped) aren't archived.  The study itself is left as it is for the move to sent_dir.
+//Everything fails closed: nothing plaintext is archived when encrypting was asked for, and nothing is
+//sent when an encrypted file can't be decrypted.  Returns "" when it worked, otherwise why not.
+static std::string fSendStudy(MYSQL* mconnect, const std::string& strPUID, const std::string& strAccn, const std::string& strLocation,
+                              const SendTarget& dest) {
+    std::string strFailWhy;
+    if(dest.strType == "1") {
+        std::vector<fs::path> vecEnc;
+        for(const auto& entry : fs::directory_iterator(strLocation)) {
+            if(entry.is_regular_file() && isFileCryptoContainer(entry.path().string())) {
+                vecEnc.push_back(entry.path());
+            }
+        }
+        std::vector<fs::path> vecTempDec;
+        bool bSendOk = true;
+        if(!vecEnc.empty()) {
+            try {
+                MasterKeySession mkSession(fMasterKeyConfig(mconnect));
+                for(const auto& enc : vecEnc) {
+                    vecTempDec.push_back(fs::path(mkSession.decryptFile(enc.string())));   //Strips .enc.
+                    fWriteLog(strPUID + " SEND  Decrypted " + enc.filename().string() + " for sending.", "/var/log/primal/primal.log");
+                }
+            } catch(const std::exception& e) {
+                bSendOk = false;
+                fWriteLog(strPUID + " SEND  ERROR: decrypt-before-send failed: " + std::string(e.what()), "/var/log/primal/primal.log");
+            }
+        }
+        if(bSendOk) {
+            const std::string strLogMessage = strPUID + " SEND  Sending " + strAccn + " to " + dest.strHIP + " at location " + strLocation + ".";
+            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+            fWriteLog(strLogMessage, "/var/log/primal/prim_server_out.log");
+            fDcmSend(dest.strAET, dest.strAEC, dest.strHIP, dest.strPort, strLocation, strFailWhy);
+        } else {
+            fWriteLog(strPUID + " SEND  ERROR: send aborted; could not decrypt all files (fail closed).", "/var/log/primal/primal.log");
+            strFailWhy = "could not decrypt all files";
+        }
+        for(const auto& p : vecTempDec) {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    } else if(dest.strType == "2") {
+        //Not sent, so not marked sent: it stays failed until the type is changed.
+        fWriteLog(strPUID + " SEND  Send type 2 (SCP) is not implemented yet.", "/var/log/primal/primal.log");
+        strFailWhy = "send type 2 (SCP) is not implemented";
+    } else if(dest.strType == "3") {
+        fWriteLog(strPUID + " SEND  Send type 3 (FTP) is not implemented yet.", "/var/log/primal/primal.log");
+        strFailWhy = "send type 3 (FTP) is not implemented";
+    } else if(dest.strType != "4") {
+        strFailWhy = "unknown send type '" + dest.strType + "' (1 is DICOM, 4 is archive)";
+    } else if(dest.strArcDir.empty()) {
+        strFailWhy = "the Archive destination has no archive folder (send_arc_dir)";
+    } else if(dest.strEncrypt == "2") {
+        //Archive, not encrypted: the files as they are.
+        const fs::path archivePath = fs::path(dest.strArcDir) / fs::path(strLocation).filename();
+        fWriteLog(strPUID + " SEND  Archiving " + strAccn + " (not encrypted: the destination's Encrypt on store is No) to " + archivePath.string() + ".",
+                  "/var/log/primal/primal.log");
+        try {
+            fs::create_directories(archivePath);
+            long lngFiles = 0;
+            for(const auto& entry : fs::directory_iterator(strLocation)) {
+                if(!entry.is_regular_file() || entry.path().extension() == ".dropped") {
+                    continue;
+                }
+                fs::copy_file(entry.path(), archivePath / entry.path().filename(), fs::copy_options::overwrite_existing);
+                lngFiles++;
+            }
+            fWriteLog(strPUID + " SEND  Archived " + std::to_string(lngFiles) + " file(s) to " + archivePath.string() + ".", "/var/log/primal/primal.log");
+        } catch(const std::exception& e) {
+            strFailWhy = "archive copy failed: " + std::string(e.what());
+            fWriteLog(strPUID + " SEND  ERROR: " + strFailWhy, "/var/log/primal/primal.log");
+        }
+    } else {
+        //Archive, encrypted: each file to <file>.enc next to it, then those copied to the archive and removed.
+        fWriteLog(strPUID + " SEND  Archiving " + strAccn + " (encrypting with file_crypto) to " + dest.strArcDir + ".", "/var/log/primal/primal.log");
+        std::vector<fs::path> vecEnc;
+        try {
+            MasterKeySession mkSession(fMasterKeyConfig(mconnect));   //Fails closed on any problem with the key.
+            bool bAllEnc = true;
+            for(const auto& entry : fs::directory_iterator(strLocation)) {
+                if(!entry.is_regular_file() || entry.path().extension() == ".enc" || entry.path().extension() == ".dropped") {
+                    continue;
+                }
+                try {
+                    vecEnc.push_back(fs::path(mkSession.encryptFile(entry.path().string())));
+                } catch(const std::exception& e) {
+                    bAllEnc = false;
+                    fWriteLog(strPUID + " SEND  ERROR: file_crypto encryption failed for " + entry.path().filename().string() + ": " + e.what(),
+                              "/var/log/primal/primal.log");
+                    break;
+                }
+            }
+            if(bAllEnc) {
+                const fs::path archivePath = fs::path(dest.strArcDir) / fs::path(strLocation).filename();
+                fs::create_directories(archivePath);
+                for(const auto& encFile : vecEnc) {
+                    fs::copy_file(encFile, archivePath / encFile.filename(), fs::copy_options::overwrite_existing);
+                }
+                fWriteLog(strPUID + " SEND  Archived " + std::to_string(vecEnc.size()) + " encrypted file(s) to " + archivePath.string() + ".",
+                          "/var/log/primal/primal.log");
+            } else {
+                fWriteLog(strPUID + " SEND  ERROR: archive aborted; nothing copied (fail closed).", "/var/log/primal/primal.log");
+                strFailWhy = "archive aborted; not every file could be encrypted";
+            }
+        } catch(const std::exception& e) {
+            //The key can't be read (TLS, the key server, no key), or the copy failed.  Fail closed.
+            fWriteLog(strPUID + " SEND  ERROR: archive encryption aborted: " + std::string(e.what()), "/var/log/primal/primal.log");
+            strFailWhy = "archive encryption aborted: " + std::string(e.what());
+        }
+        for(const auto& encFile : vecEnc) {
+            std::error_code ec;
+            fs::remove(encFile, ec);
+        }
+    }
+    return strFailWhy;
+}
+
 void fSend() {
     std::string strRecNum, strAET, strFileExt, strHostName, strDateTime, strFullPath, strCmd, strSendType, strPrimalID, strReturn, strDate;
     std::string strLogMessage, strCMD, strID, strPUID, strServerName, strDestNum, strDest, strOrg, strStartSend, strEndSend, strImages, strError, strRetry, strComplete, strSendEncrypt, strSendCompress, strSendTimeout;
     std::string strQuery, strQuery2, strQuery3, strQuery4, strLocation, strSendPort, strSendHIP, strSendAEC, strSendAET, strStatus, strFKey, strFIV;
     std::string strSendOrder, strSendPass, strSendRetry, strSendCompression, strSendTimeOut, strSendOrg, strSendName, strRecId, strSendArcDir;
+    SendTarget sendTarget;   //The destination of the send being done (fSendStudy).
     std::string strSendActive, strSendUser, strMPID, strAccn, strQuery5, strMPAccn, strNewAccn, strTime, strStudyID, strFileName, strFileName2;
 
     int intNumRows, intStartSec, intNowSec, intDateCheck, intLC, intSend=0;
@@ -7328,6 +8017,7 @@ void fSend() {
                                         strSendPass = mapSend["send_password"];
                                         strSendOrder = mapSend["send_order"];
                                         strSendActive = mapSend["active"];
+                                        sendTarget = fSendTarget(mapSend);
                                         strLogMessage = strPUID + " SEND  " + strAccn + " Sending to AET " + strSendAET;
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                     }
@@ -7366,7 +8056,7 @@ void fSend() {
                                 intNumRows = mysql_num_rows(result3);
                                 if(intNumRows > 0) {
                                     while ((row3 = mysql_fetch_row(result3))) {
-                                        strLocation = row3[0];
+                                        strLocation = fRowStr(row3, 0);   //NULL once retention has removed the study.
                                     }
                                     mysql_free_result(result3);
                                     //This destination's own folder (its copy, if processing made one) when the send row has it;
@@ -7382,16 +8072,27 @@ void fSend() {
                                             strLocation = strDir;
                                         }
                                     }
+                                    //Gone from this server (retention removed it) but archived: bring it back from
+                                    //the encrypted archive copy and send that.
+                                    if(strLocation.empty() || !fs::is_directory(strLocation)) {
+                                        std::string strRestored, strRestoreWhy;
+                                        if(fRestoreStudy(mconnect, strPUID, "SEND ", strRestored, strRestoreWhy)) {
+                                            strLocation = strRestored;
+                                            fWriteLog(strPUID + " SEND  Sending the copy restored from the archive, " + strLocation + ".", "/var/log/primal/primal.log");
+                                        } else {
+                                            fWriteLog(strPUID + " SEND  " + strAccn + " The study's files aren't on this server, and it wasn't restored from the archive: "
+                                                      + strRestoreWhy + ".", "/var/log/primal/primal.log");
+                                            fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry, "study files not found: " + strRestoreWhy);
+                                            continue;
+                                        }
+                                    }
                                     if(strcmp(strOrg.c_str(), strSendOrg.c_str()) != 0) {
                                         strLogMessage = strPUID + " SEND  " + strAccn + " is not for this organization.  Not sending.";
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                     } else {
-                                        //Now we have all the info we need to send.  Let's build the command.  We need to do this for each ilocation.
-                                        strLogMessage = strPUID + " SEND  Sending " + strAccn + " to " + strSendHIP + " at location " + strLocation + ".";
-                                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                        fWriteLog(strLogMessage, "/var/log/primal/prim_server_out.log");
-                                        std::string strWhy;
-                                        if(!fDcmSend(strSendAET, strSendAEC, strSendHIP, strSendPort, strLocation, strWhy)) {
+                                        //Sent by the destination's type, as the regular path does (fSendStudy).
+                                        const std::string strWhy = fSendStudy(mconnect, strPUID, strAccn, strLocation, sendTarget);
+                                        if(!strWhy.empty()) {
                                             //Not sent: the HL7 message stays unsent and the study stays where it is,
                                             //so the next attempt finds both again.
                                             fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry, strWhy);
@@ -7514,6 +8215,7 @@ void fSend() {
                                 strSendPass = mapSend["send_password"];
                                 strSendOrder = mapSend["send_order"];
                                 strSendEncrypt = mapSend["send_encrypt"];
+                                sendTarget = fSendTarget(mapSend);
                                 strSendActive = mapSend["active"];
                                 strLogMessage = strPUID + " SEND  " + strAccn + " Sending to AET " + strSendAET;
                                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -7554,143 +8256,22 @@ void fSend() {
                             }
                             strLocation = fSendDir(mconnect, strPUID, strDestNum);
                         }
+                        //Gone from this server (retention removed it) but archived: bring it back from the
+                        //encrypted archive copy and send that.
+                        if(strLocation.empty()) {
+                            std::string strRestored, strRestoreWhy;
+                            if(fRestoreStudy(mconnect, strPUID, "SEND ", strRestored, strRestoreWhy)) {
+                                strLocation = strRestored;
+                                fWriteLog(strPUID + " SEND  Sending the copy restored from the archive, " + strLocation + ".", "/var/log/primal/primal.log");
+                            } else {
+                                fWriteLog(strPUID + " SEND  Not restored from the archive: " + strRestoreWhy + ".", "/var/log/primal/primal.log");
+                            }
+                        }
                     }
                     if(!strLocation.empty()) {
                         {
                             //Why the send failed; empty when it worked.
-                            std::string strFailWhy;
-                            if(strSendType == "1") {
-                                //Dicom type.  Studies in temporary storage are plaintext .dcm, but a
-                                //study may also contain file_crypto-encrypted files (e.g. retrieved
-                                //from the archive).  Detect any encrypted files by their container
-                                //header and decrypt them to plaintext .dcm before sending; plaintext
-                                //files are sent as-is.
-                                std::vector<fs::path> vecEnc;
-                                for (const auto& entry : fs::directory_iterator(strLocation)) {
-                                    if (entry.is_regular_file() && isFileCryptoContainer(entry.path().string()))
-                                        vecEnc.push_back(entry.path());
-                                }
-                                std::vector<fs::path> vecTempDec;
-                                bool bSendOk = true;
-                                if (!vecEnc.empty()) {
-                                    //Decrypt with the master key from the configured DB (fail closed).
-                                    try {
-                                        MasterKeyDbConfig mkCfg;
-                                        mkCfg.host       = mainDB.DBHOST;
-                                        mkCfg.port       = mainDB.intDBPORT;
-                                        mkCfg.user       = mainDB.DBUSER;
-                                        mkCfg.password   = mainDB.DBPASS;
-                                        mkCfg.schema     = mainDB.DBNAME;
-                                        mkCfg.requireTls = !(mainDB.DBHOST == "localhost" || mainDB.DBHOST == "127.0.0.1");
-                                        MasterKeySession mkSession(mkCfg);
-                                        for (const auto& enc : vecEnc) {
-                                            std::string strDec = mkSession.decryptFile(enc.string());  //strips .enc -> plaintext
-                                            vecTempDec.push_back(fs::path(strDec));
-                                            strLogMessage = strPUID + " SEND  Decrypted " + enc.filename().string() + " for sending.";
-                                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                        }
-                                    } catch (const std::exception& e) {
-                                        bSendOk = false;
-                                        strLogMessage = strPUID + " SEND  ERROR: decrypt-before-send failed: " + std::string(e.what());
-                                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                    }
-                                }
-                                if (bSendOk) {
-                                    strLogMessage = strPUID + " SEND  Sending " + strAccn + " to " + strSendHIP + " at location " + strLocation + ".";
-                                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                    fWriteLog(strLogMessage, "/var/log/primal/prim_server_out.log");
-                                    fDcmSend(strSendAET, strSendAEC, strSendHIP, strSendPort, strLocation, strFailWhy);
-                                } else {
-                                    strLogMessage = strPUID + " SEND  ERROR: send aborted; could not decrypt all files (fail closed).";
-                                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                    strFailWhy = "could not decrypt all files";
-                                }
-                                //Remove any temporary plaintext we created, leaving the .enc originals.
-                                for (const auto& p : vecTempDec) {
-                                    std::error_code ec;
-                                    fs::remove(p, ec);
-                                }
-                            } else if (strSendType == "2") {
-                                //SCP type.  Not sent, so not marked sent: it stays failed until the type is changed.
-                                strLogMessage = strPUID + " SEND  Send type 2 (SCP) is not implemented yet.";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                strFailWhy = "send type 2 (SCP) is not implemented";
-                            } else if (strSendType == "3") {
-                                //FTP type
-                                strLogMessage = strPUID + " SEND  Send type 3 (FTP) is not implemented yet.";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                strFailWhy = "send type 3 (FTP) is not implemented";
-                            } else if (strSendType != "4") {
-                                //Not a send type (1 DICOM, 4 archive): nothing was sent.
-                                strFailWhy = "unknown send type '" + strSendType + "' (1 is DICOM, 4 is archive)";
-                            } else {
-                                //Archive type: encrypt the study with file_crypto, then copy the
-                                //encrypted copy to the configured archive directory (send_arc_dir).
-                                //The original study at strLocation is left untouched for the normal
-                                //post-send flow (move to sent_dir).
-                                strLogMessage = strPUID + " SEND  Archiving " + strAccn + " (encrypting with file_crypto) to " + strSendArcDir + ".";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                try {
-                                    //Master key is fetched from the configured DB (config table, conf_name='MK').
-                                    //For the separate-host design, point mkCfg.host at the dedicated MK host
-                                    //(e.g. dc2primal02), supply a least-privilege account, and set an
-                                    //expectedHostUuid; TLS is auto-enabled for any non-local host below.
-                                    MasterKeyDbConfig mkCfg;
-                                    mkCfg.host       = mainDB.DBHOST;
-                                    mkCfg.port       = mainDB.intDBPORT;
-                                    mkCfg.user       = mainDB.DBUSER;
-                                    mkCfg.password   = mainDB.DBPASS;
-                                    mkCfg.schema     = mainDB.DBNAME;
-                                    mkCfg.requireTls = !(mainDB.DBHOST == "localhost" || mainDB.DBHOST == "127.0.0.1");
-                                    MasterKeySession mkSession(mkCfg);  //fetch MK once; throws (fails closed) on any problem
-
-                                    //Encrypt each study file in place -> <file>.enc.  Fail closed: if any
-                                    //file fails to encrypt, do not copy anything to the archive.
-                                    std::vector<fs::path> vecEnc;
-                                    bool bAllEnc = true;
-                                    for (const auto& entry : fs::directory_iterator(strLocation)) {
-                                        if (!entry.is_regular_file()) continue;
-                                        if (entry.path().extension() == ".enc") continue;
-                                        if (entry.path().extension() == ".dropped") continue;   //Taken out by a Drop rule.
-                                        try {
-                                            std::string strEnc = mkSession.encryptFile(entry.path().string());
-                                            vecEnc.push_back(fs::path(strEnc));
-                                        } catch (const std::exception& e) {
-                                            bAllEnc = false;
-                                            strLogMessage = strPUID + " SEND  ERROR: file_crypto encryption failed for " + entry.path().filename().string() + ": " + e.what();
-                                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                            break;
-                                        }
-                                    }
-
-                                    if (bAllEnc) {
-                                        //Copy the encrypted study to the configured archive directory.
-                                        fs::path archivePath = fs::path(strSendArcDir) / fs::path(strLocation).filename();
-                                        fs::create_directories(archivePath);
-                                        for (const auto& encFile : vecEnc) {
-                                            fs::copy_file(encFile, archivePath / encFile.filename(), fs::copy_options::overwrite_existing);
-                                        }
-                                        strLogMessage = strPUID + " SEND  Archived " + std::to_string(vecEnc.size()) + " encrypted file(s) to " + archivePath.string() + ".";
-                                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                    } else {
-                                        strLogMessage = strPUID + " SEND  ERROR: archive aborted; nothing copied (fail closed).";
-                                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                        strFailWhy = "archive aborted; not every file could be encrypted";
-                                    }
-
-                                    //Remove the .enc temporaries from the working location, leaving the
-                                    //original .dcm files for the normal post-send flow.
-                                    for (const auto& encFile : vecEnc) {
-                                        std::error_code ec;
-                                        fs::remove(encFile, ec);
-                                    }
-                                } catch (const std::exception& e) {
-                                    //Master key unavailable, host identity/TLS check failed, etc.  Fail closed.
-                                    strLogMessage = strPUID + " SEND  ERROR: archive encryption aborted (master key unavailable?): " + e.what();
-                                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                    strFailWhy = "archive encryption aborted: " + std::string(e.what());
-                                }
-                            }
+                            std::string strFailWhy = fSendStudy(mconnect, strPUID, strAccn, strLocation, sendTarget);
                             if(!strFailWhy.empty()) {
                                 //Not sent: tried again later, and the study stays where it is.
                                 fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry, strFailWhy);
@@ -7959,8 +8540,11 @@ void signal_handler2([[maybe_unused]] int signal) {
     do_shutdown = 1;
     shutdown_requested = true;
     const char str[] = "received signal\n";
-    write(STDERR_FILENO, str, sizeof(str) - 1);
-
+    //Only async-signal-safe calls here: write() rather than iostreams.  If stderr can't be written there
+    //is nothing a signal handler can do about it, so the result is checked only to say it was looked at.
+    if(write(STDERR_FILENO, str, sizeof(str) - 1) < 0) {
+        //Nothing to do.
+    }
 }
 
 int main(int argc, char* argv[]) {

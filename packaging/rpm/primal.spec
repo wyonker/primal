@@ -1,5 +1,5 @@
-# Version 1.00.08
-# 2026-12-14
+# Version 1.00.09
+# 2026-12-15
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
 
@@ -77,6 +77,10 @@ g++ %{optflags} -std=c++20 -pthread -DPRIMAL_WITH_MYSQL -I%{primal_root}/include
     -o prim_server prim_server.cpp file_crypto.cpp \
     %{build_ldflags} -L%{primal_root}/lib64 -Wl,-rpath,%{primal_root}/lib64 \
     -ldcmsr -ldcmdata -loflog -lofstd -loficonv $(mariadb_config --libs) -lssl -lcrypto -lrt -lpcre2-8
+# primal_crypt: root's tool to decrypt or encrypt a file or a study folder with the master key, read from
+# wherever PRIMAL keeps it (file_crypto.cpp's FILE_CRYPTO_CLI).
+g++ %{optflags} -std=c++20 -DPRIMAL_WITH_MYSQL -DFILE_CRYPTO_CLI $(mariadb_config --cflags) \
+    -o primal_crypt file_crypto.cpp %{build_ldflags} $(mariadb_config --libs) -lssl -lcrypto
 
 %install
 # The programs find the private libraries through the RPATH /opt/primal/lib64; EL10's rpath check
@@ -84,6 +88,7 @@ g++ %{optflags} -std=c++20 -pthread -DPRIMAL_WITH_MYSQL -I%{primal_root}/include
 export QA_RPATHS=$(( 0x0002 ))
 # Server
 install -D -m 0755 home/source/prim_server %{buildroot}%{primal_root}/bin/prim_server
+install -D -m 0750 home/source/primal_crypt %{buildroot}%{primal_root}/bin/primal_crypt
 install -D -m 0755 home/source/get_key_image.bash %{buildroot}%{primal_root}/scripts/get_key_image.bash
 install -D -m 0644 home/dicom/install/install.sql %{buildroot}%{primal_root}/share/install.sql
 # The database upgrade steps primal_db upgrade runs (db/003.sql, ...), next to install.sql.
@@ -148,6 +153,7 @@ systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
 %license LICENSE
 %dir %{primal_root}/scripts
 %{primal_root}/bin/prim_server
+%attr(0750,root,root) %{primal_root}/bin/primal_crypt
 %{primal_root}/scripts/get_key_image.bash
 %{primal_root}/share/install.sql
 %{primal_root}/share/db

@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 30
-#2026-12-14
+#Version 31
+#2026-12-15
 # Author:  Will Yonker
 # License GPLv3
 
@@ -505,6 +505,40 @@ echo "Creating or upgrading the databases (primal, mirth_primal, primpsg)..."
 	then
 		echo "Error:  The database upgrade failed (see above).  Exiting..."
 		exit 1
+	fi
+
+echo "Checking the encryption key..."
+	#The master key encrypts the studies sent to Archive destinations.  It is in this server's database
+	#(primal.config, row MK), or on a key server it was moved to from the web (Setup, Encryption Key; then
+	#config has key_host).  With neither, offer to make one: asked, or PRIMAL_CREATE_KEY=yes|no for an
+	#unattended run (with no one to ask and no answer set, it only says how to make one later).
+	KEYHOST=`mysql -N -B -e "SELECT conf_value FROM primal.config WHERE conf_name = 'key_host' LIMIT 1;" 2>/dev/null`
+	HASKEY=`mysql -N -B -e "SELECT COUNT(*) FROM primal.config WHERE conf_name = 'MK';" 2>/dev/null`
+	if [ -n "$KEYHOST" ]
+	then
+		echo "  The key is on the key server $KEYHOST (see Setup, Encryption Key)."
+	elif [ "${HASKEY:-0}" != "0" ]
+	then
+		echo "  The key is in this server's database."
+	else
+		echo "  There is no encryption key yet.  Studies sent to an Archive destination are encrypted with it;"
+		echo "  until there is one, those sends fail (and are retried)."
+		if { [ -n "${PRIMAL_CREATE_KEY:-}" ] || [ -t 0 ]; } && fAskYesNo "  Create one now?" PRIMAL_CREATE_KEY
+		then
+			#32 random bytes (AES-256) as 64 hex characters.
+			KEY=`od -An -tx1 -N32 /dev/urandom | tr -d ' \n'`
+			if [ ${#KEY} -eq 64 ] && mysql -e "INSERT INTO primal.config (conf_name, conf_value) VALUES ('MK', '$KEY');"
+			then
+				echo "  Created.  Keep an offline copy of it (printed and locked away, or on an encrypted USB stick"
+				echo "  at another site): if it is lost, the archive copies can never be decrypted.  To show it, as root:"
+				echo "    mysql -N -e \"SELECT conf_value FROM primal.config WHERE conf_name = 'MK';\""
+			else
+				echo "Error:  The key could not be created.  Archive sends fail until there is one."
+			fi
+			KEY=""
+		else
+			echo "  None made.  Run install.bash again to make one (unattended: PRIMAL_CREATE_KEY=yes)."
+		fi
 	fi
 
 

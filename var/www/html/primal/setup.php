@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.30
-	//2026-12-14
+	//Version 1.00.32
+	//2026-12-15
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -596,6 +596,7 @@ echo '<H3><a href="setup_db.php">Setup Database</a></H3>';
 echo '<H3><a href="setup_restart.php">PRIMAL Service (start, stop, restart)</a></H3>';
 if((int)($_SESSION['login_sec_level'] ?? 0) >= 254) {
 	echo '<H3><a href="overview.php">Server Overview (status, queues, load, disk and table sizes)</a></H3>';
+	echo '<H3><a href="setup_key.php">Encryption Key (where it is, moving it to a key server)</a></H3>';
 }
 if($_GET['action'] != 'defaults') {
 	echo '<H3><a href="setup.php?action=defaults">Modify Default Settings</a></H3>';
@@ -1156,7 +1157,7 @@ if($_GET['action'] == 'Rec') {
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Directory Path for Archive:</td>';
 		echo '<td><input type="text" name="send_arc_dir" value ="' . $row["send_arc_dir"] . '" /></td></tr>';
-		echo '<tr><td>' . 'Encrypt on store?:</td><td>';
+		echo '<tr><td>' . 'Encrypt on store? (Archive):</td><td>';
 		echo '<select name="send_encrypt" id="send_encrypt">';
 		echo '<option value="1"';
 		if($row["send_encrypt"] == 1) {
@@ -1272,10 +1273,10 @@ if($_GET['action'] == 'Rec') {
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Directory Path for Archive:</td>';
 		echo '<td><input type="text" name="send_arc_dir" value="' . PRIMAL_DATA . '/archive/" /></td></tr>';
-		echo '<tr><td>' . 'Encrypt on store?:</td><td>';
-		echo '<select name="send_encrypt" id="send_encrypt" default=2>';
-		echo '<option value="1">Yes</option>';
-		echo '<option value="2" selected><b>No</b></option>';
+		echo '<tr><td>' . 'Encrypt on store? (Archive):</td><td>';
+		echo '<select name="send_encrypt" id="send_encrypt">';
+		echo '<option value="1" selected>Yes</option>';
+		echo '<option value="2">No</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Destination Port Number:</td>';
 		echo '<td><input type="text" name="send_port" value="104" /></td></tr>';

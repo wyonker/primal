@@ -43,6 +43,71 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.05.00 (2026-12-15)
+
+The encryption key and the encrypted archive.  Database step 10 (db/010.sql 1.00.00, install.sql
+1.09.00, DBVER 10, functions.php PRIMAL_DBVER 10) adds the request tables archive_restore and
+key_request.
+
+- install.bash (31) checks for an encryption key (primal.config row MK, or a key server).  With none it
+  asks to make one: 32 random bytes as 64 hex characters, then says to keep an offline copy and how to
+  show it.  Unattended, PRIMAL_CREATE_KEY=yes makes one; with no answer it only says how.
+- Setup Database (setup_db.php 1.00.04) no longer shows the key (MK) or the key server settings
+  (key_*), and won't add, change or delete them.  A note points to the new page.
+- New Encryption Key page (setup_key.php 1.00.00, security level 254, linked from setup.php 1.00.31):
+  where the key is, a Check button, and moving it to a key server (another server's MariaDB) and back.
+  The page queues the request; prim_server (4.12.00) does it:
+  - Away: with an admin login on the key server, typed once and wiped from the request as soon as
+    prim_server takes it, it stores the key in primal_keys.mk_<servername> and makes the login
+    pk_<servername>@<this server's address>.  That login can only read that table, and needs TLS.
+    Only after the key reads back the same through that login does this server switch to it (config
+    key_host, key_port, key_user, key_pass, key_table, key_ca) and delete its own copy.  A different
+    key already stored there under this server's name is never overwritten.
+  - Back: copies the key home, checks it reads back, switches, then with the admin login drops the
+    table and login on the key server (or says to remove them by hand).
+  - An optional CA file on this server makes the key server's certificate and address checked
+    (file_crypto 1.01.00 also gets a 10-second connect timeout).  Without one the connection is still
+    encrypted, but not verified.
+  - Archiving, decrypting before a send, and restoring all read the key from wherever it is now.
+- Restoring archived studies.  Once retention has removed a study that was sent to an Archive
+  destination, prim_server can decrypt its archive copy back into the receiver's sent folder, where
+  retention removes it again after the receiver's keep time.  The archive copy is never changed.
+  - A resend does this by itself (resend.php 1.05.00 now allows resending such a study).  This works
+    in both send paths.  The manual resend path no longer reads a NULL image location unsafely.
+  - Viewing its images or header (resend.php), or editing its tags (tagedit.php 1.02.00), asks
+    "Decrypt it?" first.  The page refreshes until it is done, and shows the reason if it fails.
+- Sending, by the destination's type, is one function (fSendStudy, prim_server 4.12.02) for both send
+  paths.  A manual resend to an Archive destination now archives it (before, it was sent as DICOM),
+  and a manual resend to a DICOM destination decrypts any encrypted files first.
+- Archive destinations honor "Encrypt on store?": No copies the files as they are; Yes, or never set,
+  encrypts them.  New destinations start at Yes (setup.php 1.00.32; it was No), and the label now
+  says it is for Archive destinations.  Restoring copies an unencrypted archive copy instead of
+  decrypting it, and the study page says "Restore" for one (functions.php 1.00.30).
+- New /opt/primal/bin/primal_crypt (primal.spec 1.00.09, 0750 root:root, README.rpm 1.00.08): root's
+  tool to decrypt or encrypt a file, or every file in a study folder, with the master key read from
+  wherever it is now (this server's database or the key server), as prim_server does.  Nobody
+  handles the key.
+- Binding the key to the VM's SMBIOS UUID is gone from file_crypto (1.02.00).  It was never switched
+  on, and a check on the VM itself can be edited away by whoever has a copy of the VM.  The key
+  server's login limited to this server's address, with TLS, does that job.
+- file_crypto_DEPLOYMENT.md (1.02.00): a new section 0 on what PRIMAL now does itself; section 5
+  (binding) and 11 (the CLI) rewritten.
+- prim_server's signal handler checks the result of its write() to stderr, which was the one compiler
+  warning in the build.
+- Tested on EL10 with SELinux enforcing:
+  - Created a key from the install prompt.
+  - Archived a study, removed it as retention would, then decrypted it from the study page (files
+    identical) and resent it with no files on disk.
+  - Moved the key to EL9's MariaDB and back, with and without a CA file.  A wrong admin password and a
+    wrong CA are both refused, and the key stays where it was.
+  - Archived and restored again while the key was on EL9.
+  - A manual resend to an Archive destination with "Encrypt on store?" never set (9 encrypted files)
+    and with No (9 plain DICOM files), then a restore from the plain copy (files identical).
+  - primal_crypt: a whole archived study folder decrypted (identical) and a single file round trip,
+    with the key here and with it on EL9; a wrong CA refused; a non-root user refused.
+  - No SELinux denials.
+  EL9 was upgraded to DBVER 10 the same way.
+
 ## 5.04.01 (2026-12-14)
 
 - Server Overview (overview.php 1.00.01):

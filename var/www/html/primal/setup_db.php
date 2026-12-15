@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.03
-	//2026-12-08
+	//Version 1.00.04
+	//2026-12-15
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -30,6 +30,13 @@ echo <<<EOT
 <BODY>
 EOT;
 
+//The encryption key (MK) and the key server settings (key_host, key_user, key_pass, ...) are never shown,
+//added, changed or deleted here: they belong to the Encryption Key page (setup_key.php) and prim_server.
+function fConfHidden($strName) {
+	$strName = trim((string)$strName);
+	return strcasecmp($strName, 'MK') == 0 || strncasecmp($strName, 'key_', 4) == 0;
+}
+
 $intAdd = 0;
 $intUpdate = 0;
 $intDelete = 0;
@@ -40,6 +47,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	} elseif(isset($_POST['btnAdd'])) {
 		$intAdd = 1;
 	} elseif(isset($_POST['btnAdd2'])) {
+		if(fConfHidden($_POST['new_conf_name'] ?? '')) {
+			//Not through this page.
+			header("Location: setup_db.php");
+			exit();
+		}
 		if(trim($_POST['new_conf_name']) != " " && trim($_POST['new_conf_value']) != " " && trim($_POST['new_conf_name']) != "" && trim($_POST['new_conf_value']) != "") {
 			//First let's check to make sure the config name doesn't already exist.  We don't want duplicates.
 			$strQuery = "SELECT * FROM config WHERE conf_name = '".$_POST['new_conf_name']."'";
@@ -68,7 +80,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			if(strpos($key, '_value') !== false) {
 				//This is a text box value.  We need to check if the corresponding checkbox is checked.
 				$conf_name = str_replace('_value', '', $key);
-				if(isset($_POST[$conf_name])) {
+				if(isset($_POST[$conf_name]) && !fConfHidden($conf_name)) {
 					//The checkbox is checked.  We will update this config item with the new value.
 					$strQuery = "UPDATE config SET conf_value = '".$value."' WHERE conf_name = '".$conf_name."'";
 					mysqli_query($conn, $strQuery);
@@ -84,7 +96,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		foreach($_POST as $key => $value) {
 			if(strpos($key, '_value') === false) {
 				//This is a checkbox value.  We need to check if it is checked.
-				if(isset($_POST[$key])) {
+				if(isset($_POST[$key]) && !fConfHidden($key)) {
 					//The checkbox is checked.  We will delete this config item.
 					$strQuery = "DELETE FROM config WHERE conf_name = '".$key."'";
 					mysqli_query($conn, $strQuery);
@@ -104,10 +116,13 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 
 Display_Header2();
 echo "<H2>System Setup DB</H2>";
+$bKeyHidden = false;
 $strQuery = "SELECT * FROM config";
 $result = mysqli_query($conn, $strQuery);
 while($row = mysqli_fetch_assoc($result)) {
-	if($row['conf_name'] != "DBVER" && strpos($row['conf_name'], 'test_rule_') !== 0) {
+	if(fConfHidden($row['conf_name'])) {
+		$bKeyHidden = true;
+	} elseif($row['conf_name'] != "DBVER" && strpos($row['conf_name'], 'test_rule_') !== 0) {
 		//Don't want to show the DBVER config item.  It should only be changed by dev when updating the database structure.
 		//Also hide test_rule_condition, test_rule_condition_result and test_rule_action_result: the rule tester
 		//(setup_test.php and prim_server) keeps its working values there.
@@ -157,6 +172,9 @@ if($intUpdate == 1 || $intDelete == 1) {
 }
 echo '</tbody>';
 echo '</table>';
+if($bKeyHidden) {
+	echo '<p><small>The encryption key and the key server settings aren\'t shown here: see <a href="setup_key.php">Encryption Key</a>.</small></p>';
+}
 if($intUpdate == 1) {
 	echo '<input type="submit" name="btnUpdate2" value="Update">';
 } else {

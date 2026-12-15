@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
-	//2026-12-14
+	//Version 1.02.00
+	//2026-12-15
 	//Editing a study's DICOM tags.  An edit never changes the study it is made on: the prim_server that
 	//holds the study copies it under a new PRIMAL ID (an edited copy, receive.edit_of) and changes the copy
 	//(fTagEditRequests).  Until that copy is sent, further edits change the same copy; once it has been
@@ -254,12 +254,14 @@ $strDraftOf = $arrDraftOf[0]['puid'] ?? '';
 $arrWaiting = fRows("SELECT id FROM tag_edit WHERE status < 2 AND (puid = " . $strPUIDq . " OR draft_puid = " . $strPUIDq
 	. ($strDraftOf != '' ? " OR puid = " . fQ($strDraftOf) : "") . ") LIMIT 1;");
 
-//Why editing isn't possible now, or ''.
+//Why editing isn't possible now, or ''.  An archived study whose files are gone can be decrypted back first.
 $strCant = '';
+$bArchived = false;
 if(!$bThisServer) {
 	$strCant = "This study's files are on " . fH($strServer) . ": open this page there to edit its tags.";
 } elseif(empty($arrImages) || $strLocation == '' || !is_dir($strLocation)) {
-	$strCant = "This study's DICOM files are no longer stored, so its tags can't be edited.";
+	$bArchived = fStudyArchived($strPUID);
+	$strCant = "This study's DICOM files are no longer stored" . ($bArchived ? "." : ", so its tags can't be edited.");
 } elseif($bEncrypted) {
 	$strCant = "This study's images are stored encrypted, so their tags can't be edited.";
 } elseif($bBusy) {
@@ -381,8 +383,20 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['delete'])) {
 	}
 }
 
+//Decrypt (a form post): queue a restore of the archived study for the server that holds it.
+if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['restore']) && $bArchived) {
+	$strWhy = fQueueRestore($strPUID, $strServer, 'edit');
+	if($strWhy == '') {
+		header("Location: " . $strSelf);
+		exit();
+	}
+	$strMessage = 'Error:  The decrypting could not be queued: ' . fH($strWhy);
+}
+$arrRestore = $bArchived ? fStudyRestore($strPUID) : null;
+$bRestoring = ($arrRestore !== null && (int)$arrRestore['status'] < 2);
+
 echo '<HTML><HEAD><TITLE>PRIMAL Web Interface</TITLE><link rel="stylesheet" href="default.css">';
-if(!empty($arrJust) && (int)$arrJust[0]['status'] < 2) {
+if(!empty($arrJust) && (int)$arrJust[0]['status'] < 2 || $bRestoring) {
 	echo '<meta http-equiv="refresh" content="3">';
 }
 echo '</HEAD><BODY>';
@@ -424,6 +438,9 @@ if($strMessage != '') {
 
 if($strCant != '') {
 	echo '<h3>' . $strCant . '</h3>';
+	if($bArchived) {
+		echo fRestorePrompt($strPUID, $strSelf, "edit its tags");
+	}
 } else {
 	if($bDraft) {
 		echo '<p>This is an edited copy that hasn\'t been sent: changes are made to it directly.  Once it has been sent, a further edit makes a new copy.</p>';

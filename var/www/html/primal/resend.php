@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.04.00
-	//2026-12-14
+	//Version 1.05.00
+	//2026-12-15
 	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
 	//package files, and resending it to a destination.  Everything comes from the database; the old
 	///etc/primal/primal.conf is not used.  A resend is a send row with complete = 6, which the prim_server
@@ -88,11 +88,33 @@ $bHaveFiles = ($strLocation != "") && (!$bThisServer || is_dir($strLocation));
 
 $strMessage = "";
 $strError = "";
+//Gone from the server but archived (sent to an Archive destination): it can still be resent (prim_server
+//decrypts the archive copy first), and viewing it asks to decrypt it (fRestorePrompt).
+$bArchived = false;
+$arrRestore = null;
 if(empty($study) && empty($arrLoc)) {
 	$strError = "Error:  There is no study with PRIMAL ID " . fH($strPUID) . ".";
 } elseif(!$bHaveFiles) {
-	$strError = "This study's DICOM files are no longer stored on " . fH($strStudyServer != "" ? $strStudyServer : "this server") . ", so it can't be resent or viewed.";
+	$bArchived = fStudyArchived($strPUID);
+	$arrRestore = $bArchived ? fStudyRestore($strPUID) : null;
+	if(!$bArchived) {
+		$strError = "This study's DICOM files are no longer stored on " . fH($strStudyServer != "" ? $strStudyServer : "this server") . ", so it can't be resent or viewed.";
+	}
 }
+//Decrypt (a form post): queue a restore for the server that holds the study.
+if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['restore'])) {
+	if($bArchived) {
+		$strWhy = fQueueRestore($strPUID, $strStudyServer, 'view');
+		if($strWhy == "") {
+			header("Location: resend.php?p=" . urlencode($strPUID));
+			exit();
+		}
+		$strError = "Error:  The decrypting could not be queued: " . fH($strWhy);
+	} else {
+		$strError = "This study has no archived copy to decrypt.";
+	}
+}
+$bRestoring = ($arrRestore !== null && (int)$arrRestore['status'] < 2);
 
 //An edited copy (tagedit.php) or anonymized copy that hasn't been sent yet: it is sent only from here, and
 //editing it changes it directly.  Once a send is queued it is locked: a further edit makes a new copy.
@@ -162,7 +184,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['resend'])) {
 			foreach($arrDest as $dest) {
 				$bOK = $bOK && $conn->query("INSERT INTO send SET puid = " . $strPUIDq . ", servername = " . fQ($strServer)
 					. ", tdestnum = " . (int)$dest['conf_send_id'] . ", tdest = " . fQ($dest['send_name'])
-					. ", slocation = " . fQ($strLocation)
+					. ", slocation = " . ($strLocation != "" ? fQ($strLocation) : "NULL")
 					. ", tstartsend = NOW(), timages = " . (int)($arrCount[0]['n'] ?? 0) . ", complete = 6;") === true;
 			}
 			if($bOK && $conn->commit()) {
@@ -211,7 +233,7 @@ if(isset($_GET['q']) && preg_match('/^[0-9]{1,10}(\.[0-9]{1,10}){0,99}$/', (stri
 		. ".  " . fH($strStudyServer != "" ? $strStudyServer : "prim_server") . " sends it within a few seconds; see Send history.";
 }
 
-$strRefresh = (!empty($arrAnonJust) && (int)$arrAnonJust[0]['status'] < 2) ? '<meta http-equiv="refresh" content="3">' : '';
+$strRefresh = ((!empty($arrAnonJust) && (int)$arrAnonJust[0]['status'] < 2) || $bRestoring) ? '<meta http-equiv="refresh" content="3">' : '';
 echo <<<EOT
 <HTML>
 <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
@@ -349,6 +371,10 @@ if($strMessage != "") {
 if($strError != "") {
 	echo '<h3>' . $strError . '</h3>';
 }
+if($bArchived) {
+	echo fRestorePrompt($strPUID, $strBase, "view its images");
+	echo '<p><small>A resend decrypts it by itself, then sends it.</small></p>';
+}
 
 //Send history.
 $arrSends = fRows("SELECT tdest, tstartsend, tendsend, timages, complete, serror, sretry FROM send WHERE puid = " . $strPUIDq . " ORDER BY id;");
@@ -368,8 +394,9 @@ foreach($arrSends as $row) {
 echo '</table><br>';
 
 //Destinations to resend to: the active ones of the study's organization.  prim_server resends only to a
-//destination whose send_org is the study's org (the last three characters of its accession number).
-if($bHaveFiles) {
+//destination whose send_org is the study's org (the last three characters of its accession number).  An
+//archived study whose files are gone can be resent too: prim_server decrypts the archive copy first.
+if($bHaveFiles || $bArchived) {
 	$strOrg = $study['org'] ?? substr((string)($study['AccessionNum'] ?? ""), -3);
 	$strDestNote = "";
 	$arrDests = fRows("SELECT conf_send_id, send_name, send_aec, send_hip, send_port, send_comp_level FROM conf_send WHERE active = 1 AND send_org = " . fQ($strOrg) . " AND send_name NOT LIKE '!%' ORDER BY send_order, send_name;");
@@ -472,7 +499,7 @@ $strPanel = "";
 $strSOP = ($strDump != "") ? $strDump : $strView;
 if(!$bHaveFiles || !$bThisServer) {
 	if(isset($_GET['j']) || isset($_GET['k']) || $strSOP != "") {
-		$strPanel = "The study's files are " . ($bHaveFiles ? "on " . fH($strStudyServer) . "; open this page there to see them." : "no longer stored.");
+		$strPanel = ($bArchived && $strSOP != "") ? fRestorePrompt($strPUID, $strBase . '&e=' . urlencode($strOpen) . ($strDump != "" ? '&v=' . urlencode($strDump) : '&z=' . urlencode($strView)), "view this image") : "The study's files are " . ($bHaveFiles ? "on " . fH($strStudyServer) . "; open this page there to see them." : "no longer stored.");
 	}
 } elseif(isset($_GET['j'])) {
 	$strText = (string)@file_get_contents($strLocation . "/payload.json");

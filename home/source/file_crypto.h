@@ -1,4 +1,6 @@
 // file_crypto.h
+// Version 1.02.00
+// 2026-12-15
 //
 // Public interface for the PRIMAL PHI file-encryption module (file_crypto.cpp).
 // See file_crypto.cpp and file_crypto_DEPLOYMENT.md for the full design.
@@ -26,14 +28,11 @@ struct MasterKeyDbConfig {
     std::string  valueColumn = "conf_value";
     std::string  keyName     = "MK";
     bool         requireTls  = true;          // verified after connect (see loadMasterKey)
-
-    // Host identity binding. If expectedHostUuid is non-empty, the service reads
-    // its own SMBIOS/BIOS UUID and REFUSES to run (fails closed) unless it
-    // matches. The SMBIOS UUID survives a vMotion but is reassigned when a VM is
-    // cloned/exported, so this tolerates live migration while blocking a copied
-    // VM booted elsewhere. Empty disables the check (not recommended for PHI).
-    std::string  expectedHostUuid;            // e.g. "42151c0a-....". Case-insensitive.
-    std::string  uuidPath = "/sys/class/dmi/id/product_uuid";  // root-readable on RHEL
+    std::string  sslCa;                       // CA file to check the key server's certificate (optional)
+    unsigned     connectTimeout = 10;         // seconds to wait for the key server
+    // (Binding the key to the VM's SMBIOS UUID was removed in 1.02.00: a check
+    // on the host itself can be edited away by whoever has a copy of the VM, and
+    // it stopped a restored VM backup from reading the key.)
 };
 
 // ---- Crypto core (OpenSSL only; master key supplied as 32 raw bytes) -------
@@ -63,12 +62,8 @@ bool isFileCryptoContainer(const std::string& path);
 #ifdef PRIMAL_WITH_MYSQL
 // ---- MySQL-backed layer (requires the MySQL C API / libmysqlclient) --------
 
-// Verify host identity (if db.expectedHostUuid is set). Throws (fails closed)
-// on mismatch or if the UUID cannot be read when a match is required.
-void verifyHostIdentity(const MasterKeyDbConfig& db);
-
-// Verify host identity, connect to the MK host over a TLS-verified session, and
-// fetch+decode the master key. Throws on any failure -- callers MUST NOT fall
+// Connect to the MK host over a TLS session (verified against sslCa when one is
+// given), and fetch+decode the master key. Throws on any failure -- callers MUST NOT fall
 // back to writing plaintext.
 std::vector<unsigned char> loadMasterKey(const MasterKeyDbConfig& db);
 
@@ -80,8 +75,7 @@ std::string decryptFile(const std::string& encFileName, const MasterKeyDbConfig&
                         const std::string& outFileName = "");
 
 // RAM-only, lifetime-cached master key for an unattended service. Construct once
-// at startup: it verifies host identity and fetches the MK over TLS, failing
-// closed if either step fails. The key lives only in this object's memory and is
+// at startup: it fetches the MK over TLS, failing closed if that fails. The key lives only in this object's memory and is
 // scrubbed on destruction; it is never written to disk.
 class MasterKeySession {
 public:

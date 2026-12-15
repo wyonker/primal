@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.00.07, 2026-12-14
+Version 1.00.08, 2026-12-15
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -101,6 +101,14 @@ Updates
        primal_db restore <folder>   put the databases back as they were in that backup
   Backups are in /var/opt/primal/db_backup, readable by root only (they hold patient information),
   and are never removed automatically.
+
+Encrypted files
+  Studies sent to an Archive destination are stored encrypted (unless its Encrypt on store? is No).
+  PRIMAL decrypts them itself when they are sent, viewed or edited.  For anything else, root has
+       /opt/primal/bin/primal_crypt decrypt <file.enc | folder> [out file | out folder]
+       /opt/primal/bin/primal_crypt encrypt <file | folder>
+  It reads the master key from wherever PRIMAL keeps it (this server's database, or the key server it
+  was moved to on Setup, Encryption Key), so nobody handles the key itself.
 
 SELinux
   PRIMAL runs with SELinux enforcing; install.bash no longer turns it off.  prim_server runs unconfined.
