@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.05.01
+	//Version 1.05.02
 	//2026-12-15
 	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
 	//package files, and resending it to a destination.  Everything comes from the database; the old
@@ -487,19 +487,19 @@ if($bHaveFiles || !empty($arrReproc)) {
 $strOpen = fUidParam('e');
 $strDump = fUidParam('v');
 $strView = fUidParam('z');
-$arrSeries = fRows("SELECT i.SERIUID, COUNT(*) AS numimg, MAX(s.SeriesDesc) AS SeriesDesc FROM image i"
+$arrSeries = fRows("SELECT i.SERIUID, COUNT(*) AS numimg, MAX(s.SeriesDesc) AS SeriesDesc, MAX(s.Modality) AS Modality FROM image i"
 	. " LEFT JOIN series s ON s.puid = i.puid AND s.SERIUID = i.SERIUID WHERE i.puid = " . $strPUIDq . " GROUP BY i.SERIUID ORDER BY MIN(i.ifilename);");
 $arrImages = [];
 if($strOpen != "") {
 	$arrImages = fRows("SELECT SOPIUID, ifilename, ilocation, fkey FROM image WHERE puid = " . $strPUIDq . " AND SERIUID = " . fQ($strOpen) . " ORDER BY ifilename;");
 }
 echo '<table border="1">';
-echo '<tr><th>Series Instance UID</th><th>Series Description</th><th># Images</th></tr>';
+echo '<tr><th>Series Instance UID</th><th>Modality</th><th>Series Description</th><th># Images</th></tr>';
 foreach($arrSeries as $series) {
 	$bOpen = ($series['SERIUID'] == $strOpen);
 	echo $bOpen ? '<tr style="background-color:#886A08;">' : '<tr>';
 	echo '<td><a href="' . $strBase . ($bOpen ? '' : '&e=' . urlencode($series['SERIUID'])) . '">' . fH($series['SERIUID']) . '</a></td>';
-	echo '<td>' . fH($series['SeriesDesc']) . '</td><td>' . (int)$series['numimg'] . '</td></tr>';
+	echo '<td>' . fH($series['Modality']) . '</td><td>' . fH($series['SeriesDesc']) . '</td><td>' . (int)$series['numimg'] . '</td></tr>';
 	if($bOpen) {
 		foreach($arrImages as $image) {
 			$bSel = ($image['SOPIUID'] == $strDump || $image['SOPIUID'] == $strView);

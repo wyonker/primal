@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.01
-	//2026-12-11
+	//Version 1.01.02
+	//2026-12-15
 	//The logged-in user's own settings: name, page size, how often the study list refreshes, and its columns.
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -37,8 +37,8 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
     $strPageSize = trim((string)($_POST['add_page_size'] ?? ''));
     $strRefresh = trim((string)($_POST['add_refresh_delay'] ?? ''));
     $strUserName = trim((string)($_POST['add_user_name'] ?? ''));
-    if(!ctype_digit($strPageSize) || $strPageSize > 1000) {
-        $strErrors .= "Error:  Page Size must be a number from 0 to 1000.<br>";
+    if(fPageSizeInput($strPageSize) === null) {
+        $strErrors .= fPageSizeError();
     }
     if(!ctype_digit($strRefresh) || !fValidRefreshDelay((int)$strRefresh)) {
         $strErrors .= "Error:  Refresh Delay must be 0 (don't refresh) or a number of seconds from " . PRIMAL_REFRESH_MIN . " to " . PRIMAL_REFRESH_MAX . ".<br>";
@@ -51,7 +51,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
     }
     if($strErrors == '') {
         $stmt = mysqli_prepare($conn, "UPDATE user SET page_size = ?, username = ?, refresh_delay = ? WHERE loginid = ?");
-        $intPageSize = (int)$strPageSize;
+        $intPageSize = fPageSizeInput($strPageSize);
         $intRefresh = (int)$strRefresh;
         mysqli_stmt_bind_param($stmt, "isis", $intPageSize, $strUserName, $intRefresh, $_SESSION['loginid']);
         if(mysqli_stmt_execute($stmt)) {
@@ -186,7 +186,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	while($row = mysqli_fetch_assoc($result)) {
 		if($strErrors == '') {
 			$_POST['add_user_name'] = $row['username'];
-			$_POST['add_page_size'] = $row['page_size'];
+			$_POST['add_page_size'] = fPageSize($row['page_size']);   //What the study list uses (30 if never set).
 			//Not set yet: the default the study list uses.
 			$_POST['add_refresh_delay'] = fRefreshDelay($conn, $_SESSION['loginid']);
 		}

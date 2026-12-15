@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.04.03
-	//2026-12-11
+	//Version 1.04.04
+	//2026-12-15
 	//The study list: one line per study and destination it was sent to (a study not sent yet has one line).
 	//A study is a group of receives (receive.group_puid): a sender that sends each series of a study in its
 	//own association makes one receive (PUID) per series, and prim_server puts those of one study that arrive
@@ -244,20 +244,33 @@ function fSearchWhere($arrLine) {
 		. $arrJoins[$strTable] . ' WHERE ' . $strCond . ')';
 }
 
+//The MOD column shows a receive's main modality: the one with the most images (series.SeriesNumImg), the first
+//alphabetically on a tie, with a + after it when the study has others too (all of them are on the study's page).
+define('MAIN_MOD_SQL', "(SELECT e.Modality FROM series AS e WHERE e.puid = r.puid AND e.Modality <> ''"
+	. ' GROUP BY e.Modality ORDER BY SUM(e.SeriesNumImg) DESC, e.Modality LIMIT 1)');
+//The main modality, from modality => images; a + when there are others.
+function fMainModality($arrCounts) {
+	$arrCounts = array_filter($arrCounts, function($strMod) { return $strMod !== ''; }, ARRAY_FILTER_USE_KEY);
+	if(count($arrCounts) == 0) {
+		return '';
+	}
+	uksort($arrCounts, function($strA, $strB) use ($arrCounts) {
+		return ($arrCounts[$strB] <=> $arrCounts[$strA]) ?: strcmp($strA, $strB);
+	});
+	return array_key_first($arrCounts) . (count($arrCounts) > 1 ? '+' : '');
+}
+
 //Sorting: c is the sort column, o=1 ascending (default descending).  Each column's sort key for a group
 //(the receives of one study): the first start, the last end, the total images, ...
 $arrSortColumns = array(0 => 'MIN(r.tstartrec)', 1 => 'MIN(a.pname)', 2 => 'MIN(a.pid)', 3 => 'MIN(t.AccessionNum)', 4 => 'MIN(a.dob)',
-	5 => "MIN((SELECT GROUP_CONCAT(DISTINCT e.Modality ORDER BY e.Modality SEPARATOR ' ') FROM series AS e WHERE e.puid = r.puid))",
+	5 => 'MIN(' . MAIN_MOD_SQL . ')',
 	6 => 'MIN(t.StudyDate)', 7 => 'MAX(r.tendrec)', 8 => 'SUM(r.rec_images)',
 	9 => 'MIN((SELECT MIN(s.tstartsend) FROM send AS s WHERE s.puid = r.puid AND s.servername = r.servername))',
 	10 => 'MIN(r.senderAET)');
 $intSortColumn = (isset($_GET['c']) && ctype_digit((string)$_GET['c']) && isset($arrSortColumns[(int)$_GET['c']])) ? (int)$_GET['c'] : 0;
 $intSortAsc = (isset($_GET['o']) && $_GET['o'] == '1') ? 1 : 0;
 
-$intPageSize = (isset($_SESSION['page_size']) && ctype_digit((string)$_SESSION['page_size'])) ? (int)$_SESSION['page_size'] : 30;
-if($intPageSize < 10 || $intPageSize > 100) {
-	$intPageSize = 30;
-}
+$intPageSize = fPageSize($_SESSION['page_size'] ?? '');
 $intPage = (isset($_GET['p']) && ctype_digit((string)$_GET['p'])) ? (int)$_GET['p'] : 0;
 
 //Where: the user's receivers, then the filters.  A value with % is matched with LIKE.
@@ -281,7 +294,7 @@ if($strGroupView !== '') {
 	$strQuery = 'SELECT r.puid, 1 AS parts, r.tstartrec, r.tendrec, r.rec_images, r.rerror, r.senderAET, r.reprocess_of, a.pname, a.pid, a.dob AS pdob,'
 		. ' p.tstartproc, p.tendproc, p.perror, s.tdest, s.tstartsend, s.tendsend, s.timages, s.serror,'
 		. ' t.AccessionNum AS paccn, t.StudyDate AS sdatetime,'
-		. " (SELECT GROUP_CONCAT(DISTINCT e.Modality ORDER BY e.Modality SEPARATOR ' ') FROM series AS e WHERE e.puid = r.puid) AS pmod"
+		. ' ' . MAIN_MOD_SQL . " AS pmod, (SELECT COUNT(DISTINCT e.Modality) FROM series AS e WHERE e.puid = r.puid AND e.Modality <> '') AS pmods"
 		. ' FROM receive AS r'
 		. ' LEFT JOIN patient AS a ON a.id = r.upid'
 		. ' LEFT JOIN study AS t ON t.ID = r.studyID'
@@ -292,6 +305,9 @@ if($strGroupView !== '') {
 	$result = $conn->query($strQuery);
 	if($result) {
 		while($row = $result->fetch_assoc()) {
+			if((int)$row['pmods'] > 1) {
+				$row['pmod'] .= '+';
+			}
 			$studies[] = $row;
 		}
 	} else {
@@ -355,11 +371,16 @@ if($strGroupView !== '') {
 			$row['pmod'] = '';
 			$arrSummary[$row['gpuid']] = $row;
 		}
-		$result = $conn->query('SELECT ' . GROUP_SQL . " AS gpuid, GROUP_CONCAT(DISTINCT e.Modality ORDER BY e.Modality SEPARATOR ' ') AS pmod"
-			. ' FROM receive AS r JOIN series AS e ON e.puid = r.puid WHERE ' . $strIn . ' GROUP BY gpuid');
+		//Its main modality, over all of its receives (fMainModality).
+		$arrModCounts = array();
+		$result = $conn->query('SELECT ' . GROUP_SQL . ' AS gpuid, e.Modality AS modality, SUM(e.SeriesNumImg) AS n'
+			. ' FROM receive AS r JOIN series AS e ON e.puid = r.puid WHERE ' . $strIn . ' GROUP BY gpuid, e.Modality');
 		while($result && ($row = $result->fetch_assoc())) {
-			if(isset($arrSummary[$row['gpuid']])) {
-				$arrSummary[$row['gpuid']]['pmod'] = $row['pmod'];
+			$arrModCounts[$row['gpuid']][(string)$row['modality']] = (int)$row['n'];
+		}
+		foreach($arrModCounts as $strGroup => $arrCounts) {
+			if(isset($arrSummary[$strGroup])) {
+				$arrSummary[$strGroup]['pmod'] = fMainModality($arrCounts);
 			}
 		}
 		//3. Each study's sends, one line per destination: each receive's latest send to it (a resend

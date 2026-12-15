@@ -1,7 +1,7 @@
 <?php
     //License GPLv3
-	//Version 1.00.10
-	//2026-05-08
+	//Version 1.00.11
+	//2026-12-15
 	//Written by Will Yonker
 
     session_start();
@@ -89,11 +89,7 @@
 				$_SESSION['login_username'] = $row['username'];
 				$_SESSION['active'] = $row['active'];
 				$_SESSION['login_type'] = 'LOCAL';
-				if ($row['page_size'] < 10 || $row['page_size'] > 100) {
-					$_SESSION['page_size'] = 30;
-				} else {
-					$_SESSION['page_size'] = $row['page_size'];
-				}
+				$_SESSION['page_size'] = fPageSize($row['page_size']);
 				$_SESSION['login_sec_bit'] = $row['sec_bit'];
 				$_SESSION['rec_sec'] = $row['rec_sec'];
 				$_SESSION['retry'] = 0;

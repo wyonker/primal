@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.03
-	//2026-12-11
+	//Version 1.01.04
+	//2026-12-15
 	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
 	//and study-list columns.
     session_start();
@@ -84,10 +84,10 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	} elseif (strlen($_POST["add_user_name"]) > 127) {
 		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  User name can not be longer than 127 characters.  Please try again...<br>";
 	}
-	if(!isset($_POST['add_page_size']))	{
-		$_POST['add_page_size'] = 0;
-	} elseif(!ctype_digit($_POST['add_page_size']) || $_POST['add_page_size'] < 0 || $_POST['add_page_size'] > 1000) {
-		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Page_Size must be a number from 0 to 1000<br>";
+	if(fPageSizeInput($_POST['add_page_size'] ?? '') === null) {
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . fPageSizeError();
+	} else {
+		$_POST['add_page_size'] = fPageSizeInput($_POST['add_page_size'] ?? '');
 	}
     if($has_migration > 0) {
         if(isset($_POST['access_migration'])) {
@@ -171,7 +171,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$_POST["add_user_name"] = $row['username'];
 		$_POST["add_active"] = $row['active'];
 		$_POST['add_ad_user'] = $row['ad_user'] ?? 0;
-		$_POST['add_page_size'] = $row['page_size'];
+		$_POST['add_page_size'] = fPageSize($row['page_size']);   //What the study list uses (30 if never set).
 		$_POST['access_migration'] = substr($row['sec_bit'], 0, 1);
 		$_POST['add_send_legacy'] = substr($row['sec_bit'], 1, 1);
 		$_POST['add_send_smn02'] = substr($row['sec_bit'], 2, 1);

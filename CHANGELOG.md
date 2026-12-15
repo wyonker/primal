@@ -43,6 +43,27 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.05.03 (2026-12-15)
+
+- The study list's Page Size now has a default: 30 rows.
+  - The study list already used 30 for a user with none, but nothing stored it.  The pages accepted 0
+    to 1000, while the study list replaced anything outside 10 to 100 with 30, without saying so.
+  - Database step 12 (db/012.sql 1.00.00, install.sql 1.11.00, DBVER 12, functions.php 1.00.32
+    PRIMAL_DBVER 12) gives user.page_size a default of 30, and sets users with none, or one out of
+    range, to 30.
+  - Add User starts the box at 30, and blank means 30.  Add User, Edit User and Options (add_user.php
+    2.99.04, update_user.php 1.01.04, options.php 1.01.02) accept only 10 to 100.
+  - The study list and the login use the same check (login2.php 1.00.11, functions.php fPageSize).
+- The study list (index.php 1.04.04) shows one modality per study: the one with the most images, with a
+  + after it when the study has others (OT+).  Sorting by MOD uses that modality.  The study page's
+  series table (resend.php 1.05.02) gains a Modality column, so all of them are seen there.
+- Tested on EL10 with SELinux enforcing:
+  - Page Size: a user with none showed 30 on Edit User, and Add User started at 30.  Options and Edit
+    User saved blank as 30 and 50 or 75 as given, and refused 5 and 500.
+  - The study list showed OT+, SC+ and CT+ for studies with an SR series beside their images, and CT
+    and XR alone.  It sorted by MOD, and the study page listed each series' modality.
+  - No SELinux denials.
+
 ## 5.05.00 (2026-12-15)
 
 The encryption key, the encrypted archive and the disk space guard.  Database step 10 (db/010.sql

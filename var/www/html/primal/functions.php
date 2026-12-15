@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.31
+	//Version 1.00.32
 	//2026-12-15
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 11);
+define('PRIMAL_DBVER', 12);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.
@@ -32,6 +32,34 @@ function fPrimalServerName() {
 		return $arrMatch[1];
 	}
 	return gethostname();
+}
+
+//Rows on each page of the study list: the user's Page Size (user.page_size, default 30, set on the Options page
+//and the user pages).  30 when it isn't set or isn't valid.
+define('PRIMAL_PAGE_SIZE_DEFAULT', 30);
+define('PRIMAL_PAGE_SIZE_MIN', 10);
+define('PRIMAL_PAGE_SIZE_MAX', 100);
+//The page size to use for a stored value: itself when it is valid, otherwise the default.
+function fPageSize($value) {
+	$strValue = trim((string)$value);
+	if(ctype_digit($strValue) && (int)$strValue >= PRIMAL_PAGE_SIZE_MIN && (int)$strValue <= PRIMAL_PAGE_SIZE_MAX) {
+		return (int)$strValue;
+	}
+	return PRIMAL_PAGE_SIZE_DEFAULT;
+}
+//A Page Size typed into a form: blank is the default; returns null when it isn't a whole number in range.
+function fPageSizeInput($value) {
+	$strValue = trim((string)$value);
+	if($strValue === '') {
+		return PRIMAL_PAGE_SIZE_DEFAULT;
+	}
+	if(ctype_digit($strValue) && (int)$strValue >= PRIMAL_PAGE_SIZE_MIN && (int)$strValue <= PRIMAL_PAGE_SIZE_MAX) {
+		return (int)$strValue;
+	}
+	return null;
+}
+function fPageSizeError() {
+	return "Error:  Page Size must be a number from " . PRIMAL_PAGE_SIZE_MIN . " to " . PRIMAL_PAGE_SIZE_MAX . " (blank for " . PRIMAL_PAGE_SIZE_DEFAULT . ").<br>";
 }
 
 //How often the study list reloads itself, in seconds: the user's Refresh Delay (user.refresh_delay, set on the

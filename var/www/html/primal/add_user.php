@@ -1,7 +1,7 @@
 <?php
-    //Version 2.99.03
+    //Version 2.99.04
     //Build 2
-    //2026-12-11
+    //2026-12-15
     //License GPLv3
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -67,10 +67,10 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	} elseif (strlen($_POST["add_user_name"]) > 127) {
 		$_SESSION['add_error'] .= "Error:  User name can not be longer than 127 characters.  Please try again...<br>";
 	}
-	if(!isset($_POST['add_page_size'])) {
-		$_POST['add_page_size'] = 0;
-	} elseif(!ctype_digit($_POST['add_page_size']) || $_POST['add_page_size'] < 0 || $_POST['add_page_size'] > 1000) {
-		$_SESSION['add_error'] .= "Error:  Page_Size must be a number from 0 to 1000<br>";
+	if(fPageSizeInput($_POST['add_page_size'] ?? '') === null) {
+		$_SESSION['add_error'] .= fPageSizeError();
+	} else {
+		$_POST['add_page_size'] = fPageSizeInput($_POST['add_page_size'] ?? '');
 	}
 	if($has_migration > 0) {
 		if(isset($_POST['access_migration'])) {
@@ -151,7 +151,7 @@ one number.  Please try again...<br>";
 		$_POST['add_login_sec_level'] = $row['login_sec_level'];
 		$_POST["add_user_name"] = $row['username'];
 		$_POST["add_active"] = $row['active'];
-		$_POST['add_page_size'] = $row['page_size'];
+		$_POST['add_page_size'] = fPageSize($row['page_size']);   //What the study list uses (30 if never set).
 		unset($_POST["add_password1"]);
 		unset($_POST["add_password2"]);
 	} 
@@ -188,7 +188,8 @@ echo '<td>' . '<input type="text" name="add_user_name" value ="' . $_POST["add_u
 echo '<td>' . 'Active' . '</td>';
 echo '<td>' . '<input type="text" name="add_active" value="' . $_POST["add_active"] . '" />' . '</td></tr>';
 echo '<td>' . 'Page Size' . '</td>';
-echo '<td>' . '<input type="text" name="add_page_size" value="' . $_POST["add_page_size"] . '" />' . '</td></tr>';
+//A new user starts at the default page size.
+echo '<td>' . '<input type="text" name="add_page_size" value="' . htmlspecialchars((string)($_POST["add_page_size"] ?? PRIMAL_PAGE_SIZE_DEFAULT), ENT_QUOTES) . '" />' . '</td></tr>';
 if($has_migration > 0) {
 	echo '<tr><td>' . 'Can access the Migration pages' . '</td>';
 	if($_POST['access_migration'] == 1) {
