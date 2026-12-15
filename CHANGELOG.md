@@ -76,7 +76,7 @@ key_request.
     in both send paths.  The manual resend path no longer reads a NULL image location unsafely.
   - Viewing its images or header (resend.php), or editing its tags (tagedit.php 1.02.00), asks
     "Decrypt it?" first.  The page refreshes until it is done, and shows the reason if it fails.
-- Sending, by the destination's type, is one function (fSendStudy, prim_server 4.12.02) for both send
+- Sending, by the destination's type, is one function (fSendStudy, prim_server 4.13.01) for both send
   paths.  A manual resend to an Archive destination now archives it (before, it was sent as DICOM),
   and a manual resend to a DICOM destination decrypts any encrypted files first.
 - Archive destinations honor "Encrypt on store?": No copies the files as they are; Yes, or never set,
@@ -94,6 +94,23 @@ key_request.
   (binding) and 11 (the CLI) rewritten.
 - prim_server's signal handler checks the result of its write() to stderr, which was the one compiler
   warning in the build.
+- A study no longer stays in out_dir for good when a destination fails.  Once its last send ends (sent,
+  or given up after the destination's retries), it moves to sent_dir if any destination got it (or it had
+  no sends), and to the receiver's error_dir if every send failed.  A resend from the study page finds it
+  there (out_dir, then error_dir), and a resend from error_dir that works moves it on to sent_dir.  Each
+  retention pass also moves studies left in out_dir from before: ones with a failed send and nothing
+  still waiting, at least 10 minutes old.
+- A manual resend no longer stays queued for good when the study has no image rows: it is sent from
+  its folder (out_dir, error_dir, or where the send row points) like any other, and fails (retried,
+  then given up) only if no folder is found.  A resend to a destination of another organization, or
+  whose image lookup fails, also fails instead of waiting forever.
+- Retention never removes from a receiver's sent_dir that is also an Archive destination's folder: the
+  archive copies (<send_arc_dir>/<PUID>) look just like sent studies.  It logs a warning once and
+  skips that receiver.
+- The study page's Resend list (resend.php 1.05.01) shows each destination once.  Destinations belong to
+  a receiver, so the same one set up on two receivers was listed twice; rows with the same name and
+  target are now one, using the study's own receiver's row.  Two with the same name but different
+  targets are both listed, each with its receiver's name.
 - Tested on EL10 with SELinux enforcing:
   - Created a key from the install prompt.
   - Archived a study, removed it as retention would, then decrypted it from the study page (files
@@ -105,6 +122,12 @@ key_request.
     and with No (9 plain DICOM files), then a restore from the plain copy (files identical).
   - primal_crypt: a whole archived study folder decrypted (identical) and a single file round trip,
     with the key here and with it on EL9; a wrong CA refused; a non-root user refused.
+  - A study with one failing and one working destination went to sent_dir; one whose only destination
+    failed went to error_dir, and a resend from there went to sent_dir; a study left in out_dir with a
+    failed send was moved to error_dir by the retention pass; a sent_dir that is an archive folder was
+    skipped with its warning; the Resend list showed a destination on two receivers once.
+  - A manual resend of a study with no image rows was sent from its folder (9 files) and moved to
+    sent_dir; one to another organization's destination failed, gave up and moved to error_dir.
   - No SELinux denials.
   EL9 was upgraded to DBVER 10 the same way.
 

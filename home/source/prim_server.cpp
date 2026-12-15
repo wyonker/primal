@@ -90,7 +90,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.12.02";
+const std::string strVersionNum = "4.13.01";
 const std::string strVersionDate = "2026-12-15";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -2842,12 +2842,13 @@ struct RecDirs {
     std::string strProcDir;     //Studies being processed (and ones that failed processing).
     std::string strOutDir;      //Processed studies waiting to be sent.
     std::string strSentDir;     //Studies whose sends have all finished.
+    std::string strErrorDir;    //Studies none of whose destinations could be sent to (and unreadable files).
     std::string strActive;
 };
 
 //Load a receiver's RecDirs.  Returns false (and logs why) if the receiver isn't there or the query fails.
 static bool fGetRecDirs(MYSQL* mconnect, const std::string& strRecID, const std::string& strPUID, const std::string& strPrefix, RecDirs& dirs) {
-    std::string strQuery = "SELECT proc_dir, out_dir, sent_dir, active FROM conf_rec WHERE conf_rec_id = " + strRecID + " LIMIT 1;";
+    std::string strQuery = "SELECT proc_dir, out_dir, sent_dir, active, error_dir FROM conf_rec WHERE conf_rec_id = " + strRecID + " LIMIT 1;";
     mysql_query(mconnect, strQuery.c_str());
     if(*mysql_error(mconnect)) {
         fWriteLog(strPUID + " " + strPrefix + " SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
@@ -2863,9 +2864,11 @@ static bool fGetRecDirs(MYSQL* mconnect, const std::string& strRecID, const std:
             dirs.strOutDir = fRowStr(row, 1);
             dirs.strSentDir = fRowStr(row, 2);
             dirs.strActive = fRowStr(row, 3);
+            dirs.strErrorDir = fRowStr(row, 4);
             trim(dirs.strProcDir);
             trim(dirs.strOutDir);
             trim(dirs.strSentDir);
+            trim(dirs.strErrorDir);
         }
         mysql_free_result(result);
     }
@@ -7471,44 +7474,54 @@ static std::string fSendDir(MYSQL* mconnect, const std::string& strPUID, const s
         fWriteLog(strPUID + " SEND  No out_dir for receiver " + strRecID + ".  Not sending.", "/var/log/primal/primal.log");
         return std::string();
     }
-    fs::path copyPath = fs::path(dirs.strOutDir) / (strPUID + "." + strDestNum);
-    if(fs::is_directory(copyPath)) {
-        return copyPath.string();
-    }
+    //out_dir first; then error_dir, where a study every send of which failed is moved (fMoveStudyToSent).
     fs::path studyPath = fs::path(dirs.strOutDir) / strPUID;
-    if(fs::is_directory(studyPath)) {
-        return studyPath.string();
+    for(const std::string& strDir : { dirs.strOutDir, dirs.strErrorDir }) {
+        if(strDir.empty()) {
+            continue;
+        }
+        std::error_code ec;
+        const fs::path copyPath = fs::path(strDir) / (strPUID + "." + strDestNum);
+        if(fs::is_directory(copyPath, ec)) {
+            return copyPath.string();
+        }
+        if(fs::is_directory(fs::path(strDir) / strPUID, ec)) {
+            return (fs::path(strDir) / strPUID).string();
+        }
     }
     fWriteLog(strPUID + " SEND  Study directory " + studyPath.string() + " does not exist.  Not sending.", "/var/log/primal/primal.log");
     return std::string();
 }
 
-//After a send finishes: if it was the study's last pending send, move <out_dir>/<PUID> and any
-//<out_dir>/<PUID>.<dest> copies into the receiver's sent_dir (and update image.ilocation).
-//Otherwise leave them for the remaining sends.
+//A folder path made comparable: normalized, no trailing slash.
+static std::string fNormDir(const std::string& strDir) {
+    std::string strNorm = fs::path(strDir).lexically_normal().string();
+    while(strNorm.size() > 1 && strNorm.back() == '/') {
+        strNorm.pop_back();
+    }
+    return strNorm;
+}
+
+//After a send finishes, whether it worked or gave up after its last retry.  While the study still has a send
+//waiting (0, retries included), held for HL7 (5) or a queued manual resend (6), it stays where it is.  Once
+//none is left, <PUID> and any <PUID>.<dest> copies move (with image.ilocation and send.slocation following):
+//  - to the receiver's sent_dir if any destination got it, or it had no sends at all (retention then
+//    removes it there; a failed destination can still be resent from the study page, which finds it there);
+//  - to the receiver's error_dir if every send to it failed, to be looked at and resent from the web page.
+//The study is taken from out_dir, or from error_dir once a resend of a study that was moved there works.
 static void fMoveStudyToSent(MYSQL* mconnect, const std::string& strPUID, const std::string& strServerName) {
-    //Pending: waiting to send (0), held for HL7 (5) or a queued manual resend (6).  A send that failed
-    //(2) also keeps the study in out_dir, where a resend from the web page looks for it, until a later
-    //send to the same destination succeeds.
-    std::string strQuery = "SELECT COUNT(*) FROM send WHERE puid = \"" + strPUID + "\" AND servername = \"" + strServerName + "\" AND (complete = 0 OR complete > 4"
-                           " OR (complete = 2 AND NOT EXISTS (SELECT 1 FROM send s2 WHERE s2.puid = send.puid AND s2.servername = send.servername"
-                           " AND s2.tdestnum = send.tdestnum AND s2.complete = 1 AND s2.id > send.id)));";
-    mysql_query(mconnect, strQuery.c_str());
-    if(*mysql_error(mconnect)) {
-        fWriteLog(strPUID + " SEND  SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
+    const std::string strWhere = "puid = '" + fSqlEscape(mconnect, strPUID) + "' AND servername = '" + fSqlEscape(mconnect, strServerName) + "'";
+    std::vector<std::vector<std::string>> vecCount;
+    if(!fQueryRows(mconnect, "SELECT COALESCE(SUM(complete = 0 OR complete > 4), 0), COALESCE(SUM(complete = 1), 0), COALESCE(SUM(complete = 2), 0)"
+                             " FROM send WHERE " + strWhere + ";", vecCount)
+       || vecCount.empty() || vecCount[0].size() < 3) {
         return;
     }
-    long lngPending = 0;
-    MYSQL_RES* result = mysql_store_result(mconnect);
-    if(result) {
-        MYSQL_ROW row = mysql_fetch_row(result);
-        if(row) {
-            lngPending = std::atol(fRowStr(row, 0).c_str());
-        }
-        mysql_free_result(result);
-    }
+    const long lngPending = std::atol(vecCount[0][0].c_str());
+    const long lngSent = std::atol(vecCount[0][1].c_str());
+    const long lngFailed = std::atol(vecCount[0][2].c_str());
     if(lngPending > 0) {
-        fWriteLog(strPUID + " SEND  " + std::to_string(lngPending) + " send(s) still pending or failed; leaving the study in place.", "/var/log/primal/primal.log");
+        fWriteLog(strPUID + " SEND  " + std::to_string(lngPending) + " send(s) still pending; leaving the study in place.", "/var/log/primal/primal.log");
         return;
     }
 
@@ -7517,11 +7530,37 @@ static void fMoveStudyToSent(MYSQL* mconnect, const std::string& strPUID, const 
     if(strRecID.empty() || !fGetRecDirs(mconnect, strRecID, strPUID, "SEND ", dirs)) {
         return;
     }
-    if(dirs.strOutDir.empty() || dirs.strSentDir.empty()) {
-        fWriteLog(strPUID + " SEND  Receiver " + strRecID + " needs both out_dir and sent_dir to move the study after sending.", "/var/log/primal/primal.log");
+    const bool bToError = (lngSent == 0 && lngFailed > 0);
+    const std::string strToDir = bToError ? dirs.strErrorDir : dirs.strSentDir;
+    if(strToDir.empty()) {
+        fWriteLog(strPUID + " SEND  Receiver " + strRecID + " has no " + (bToError ? "error_dir" : "sent_dir") + " to move the study to; leaving it in place.",
+                  "/var/log/primal/primal.log");
         return;
     }
-    fMoveStudyDirs(mconnect, strPUID, strServerName, dirs.strOutDir, dirs.strSentDir, "SEND ");
+    //Where it is now: out_dir, or error_dir if an earlier give-up moved it there.
+    std::string strFromDir;
+    std::error_code ec;
+    if(!dirs.strOutDir.empty() && fs::is_directory(fs::path(dirs.strOutDir) / strPUID, ec)) {
+        strFromDir = dirs.strOutDir;
+    } else if(!dirs.strErrorDir.empty() && fs::is_directory(fs::path(dirs.strErrorDir) / strPUID, ec)) {
+        strFromDir = dirs.strErrorDir;
+    }
+    if(strFromDir.empty()) {
+        fWriteLog(strPUID + " SEND  Nothing to move: no " + strPUID + " folder in " + (dirs.strOutDir.empty() ? "out_dir" : dirs.strOutDir)
+                  + (dirs.strErrorDir.empty() ? "" : " or " + dirs.strErrorDir) + ".", "/var/log/primal/primal.log");
+        return;
+    }
+    if(fNormDir(strFromDir) == fNormDir(strToDir)) {
+        return;   //Failed again from error_dir: it stays there.
+    }
+    if(bToError) {
+        fWriteLog(strPUID + " SEND  Every send of it failed (" + std::to_string(lngFailed) + "); moving it to " + strToDir
+                  + ".  Resend it from the study page once the problem is fixed.", "/var/log/primal/primal.log");
+    } else if(lngFailed > 0) {
+        fWriteLog(strPUID + " SEND  Sent to " + std::to_string(lngSent) + " destination(s), " + std::to_string(lngFailed)
+                  + " failed; moving it to sent_dir.  The failed ones can be resent from the study page.", "/var/log/primal/primal.log");
+    }
+    fMoveStudyDirs(mconnect, strPUID, strServerName, strFromDir, strToDir, "SEND ");
 }
 
 //A result row as column name -> value (NULL as "").  A column the table doesn't have reads as "" through
@@ -7635,6 +7674,14 @@ static void fSendFailed(MYSQL* mconnect, const std::string& strID, const std::st
         strLogMessage += "  Trying again in " + std::to_string(PRIM_SEND_RETRY_MINUTES) + " minutes.";
     }
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+    if(bGiveUp) {
+        //That may have been its last send: on to sent_dir if another destination got it, else to error_dir.
+        std::vector<std::vector<std::string>> vecServer;
+        if(fQueryRows(mconnect, "SELECT servername FROM send WHERE id = '" + fSqlEscape(mconnect, strID) + "';", vecServer)
+           && !vecServer.empty() && !vecServer[0].empty()) {
+            fMoveStudyToSent(mconnect, strPUID, vecServer[0][0]);
+        }
+    }
 }
 
 //Connect to the HL7 database (mirth_primal), if this server has one.  Returns nullptr when it doesn't
@@ -8054,7 +8101,10 @@ void fSend() {
                             result3 = mysql_store_result(mconnect);
                             if(result3) {
                                 intNumRows = mysql_num_rows(result3);
-                                if(intNumRows > 0) {
+                                //The image rows only give the last place to look for the study; one without any
+                                //(or whose rows were removed) is still sent from its folder when that is found.
+                                {
+                                    strLocation.clear();
                                     while ((row3 = mysql_fetch_row(result3))) {
                                         strLocation = fRowStr(row3, 0);   //NULL once retention has removed the study.
                                     }
@@ -8087,8 +8137,12 @@ void fSend() {
                                         }
                                     }
                                     if(strcmp(strOrg.c_str(), strSendOrg.c_str()) != 0) {
+                                        //Never sent there: failed (not left queued for good), so the study moves on.
                                         strLogMessage = strPUID + " SEND  " + strAccn + " is not for this organization.  Not sending.";
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                        fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry,
+                                                    "the study's organization (" + strOrg + ") is not the destination's (" + strSendOrg + ")");
+                                        continue;
                                     } else {
                                         //Sent by the destination's type, as the regular path does (fSendStudy).
                                         const std::string strWhy = fSendStudy(mconnect, strPUID, strAccn, strLocation, sendTarget);
@@ -8133,14 +8187,12 @@ void fSend() {
                                         //image and send locations).
                                         fMoveStudyToSent(mconnect, strPUID, fServerName());
                                     }
-                                } else {
-                                    strLogMessage = strPUID + " SEND  " + strAccn + " No images found.  Not sending.";
-                                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                                    mysql_free_result(result3);
                                 }
                             } else {
+                                //The image query failed (logged above): a failed attempt, retried like any other.
                                 strLogMessage = strPUID + " SEND  " + strAccn + " No results found for image query.  Not sending.";
                                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry, "the study's images could not be looked up");
                                 continue;
                             }
                         }
@@ -8273,7 +8325,8 @@ void fSend() {
                             //Why the send failed; empty when it worked.
                             std::string strFailWhy = fSendStudy(mconnect, strPUID, strAccn, strLocation, sendTarget);
                             if(!strFailWhy.empty()) {
-                                //Not sent: tried again later, and the study stays where it is.
+                                //Not sent: tried again later, and the study stays where it is until the last retry fails
+                                //(fSendFailed then moves it on: to sent_dir if another destination got it, else error_dir).
                                 fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry, strFailWhy);
                                 continue;
                             }
@@ -8367,12 +8420,45 @@ static bool fIsStudyFolder(const std::string& strName, const std::string& strRec
 }
 
 //A folder path without trailing slashes or "." and ".." parts, for comparing receiver folders.
-static std::string fNormDir(const std::string& strDir) {
-    std::string strNorm = fs::path(strDir).lexically_normal().string();
-    while(strNorm.size() > 1 && strNorm.back() == '/') {
-        strNorm.pop_back();
+//Studies left in a receiver's out_dir after their sends ended: at least one send gave up (complete 2) and none
+//is waiting, retrying, held or queued.  Before 5.05.00 a failed send kept the study in out_dir for good; now
+//the last give-up moves it on (fSendFailed), and this catches the ones left from before, or missed.  Only
+//folders 10 minutes old or more, so a study processing has just put there (its sends not queued yet) is
+//never taken.  Each goes through fMoveStudyToSent: sent_dir if any destination got it, else error_dir.
+static void fSweepFinishedSends(MYSQL* mconnect, const std::string& strRecID, const std::string& strOutDir) {
+    std::error_code ec;
+    if(strOutDir.empty() || !fs::is_directory(strOutDir, ec)) {
+        return;
     }
-    return strNorm;
+    const std::string strServer = fServerName();
+    const time_t tNow = time(nullptr);
+    std::vector<std::string> vecPUIDs;
+    for(fs::directory_iterator it(strOutDir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string strPUID;
+        const std::string strEntry = it->path().filename().string();
+        if(!fIsStudyFolder(strEntry, strRecID, strPUID) || strEntry != strPUID) {
+            continue;   //Copies (<PUID>.<dest>) move with their study.
+        }
+        struct stat st;
+        if(lstat(it->path().c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || tNow - st.st_ctime < 600) {
+            continue;
+        }
+        vecPUIDs.push_back(strPUID);
+    }
+    for(const std::string& strPUID : vecPUIDs) {
+        if(do_shutdown) {
+            return;
+        }
+        std::vector<std::vector<std::string>> vecCount;
+        if(!fQueryRows(mconnect, "SELECT COALESCE(SUM(complete = 0 OR complete > 4), 0), COALESCE(SUM(complete = 2), 0) FROM send WHERE puid = '"
+                                 + fSqlEscape(mconnect, strPUID) + "' AND servername = '" + fSqlEscape(mconnect, strServer) + "';", vecCount)
+           || vecCount.empty() || vecCount[0].size() < 2 || vecCount[0][0] != "0" || vecCount[0][1] == "0") {
+            continue;
+        }
+        fWriteLog(strPUID + " SEND  Its sends have ended (" + vecCount[0][1] + " failed) but it is still in " + strOutDir + "; moving it on.",
+                  "/var/log/primal/primal.log");
+        fMoveStudyToSent(mconnect, strPUID, strServer);
+    }
 }
 
 //One retention pass over this server's receivers.  A receiver's ret_period is how many minutes a study is
@@ -8388,12 +8474,26 @@ static void fAgePass(MYSQL* mconnect) {
                              " FROM conf_rec WHERE conf_server = '" + strServer + "' AND conf_name NOT LIKE '!%';", vecRecs)) {
         return;
     }
+    //Every Archive destination's folder, of any receiver (a receiver can archive into another's folders).
+    std::vector<std::string> vecArcDirs;
+    {
+        std::vector<std::vector<std::string>> vecArcRows;
+        if(!fQueryRows(mconnect, "SELECT DISTINCT send_arc_dir FROM conf_send WHERE send_type = '4';", vecArcRows)) {
+            return;   //Can't tell where the archives are: remove nothing this pass.
+        }
+        for(const auto& row : vecArcRows) {
+            if(!row.empty() && !row[0].empty()) {
+                vecArcDirs.push_back(row[0]);
+            }
+        }
+    }
     for(const auto& rec : vecRecs) {
         if(rec.size() < 9 || do_shutdown) {
             continue;
         }
         const std::string& strRecID = rec[0];
         const std::string& strName = rec[1];
+        fSweepFinishedSends(mconnect, strRecID, rec[6]);   //Whatever its retention; rec[6] is out_dir.
         auto warnOnce = [&](const std::string& strWhy) {
             if(setWarned.insert(strRecID + ":" + strWhy).second) {
                 fWriteLog("AGE  Receiver " + strName + " (" + strRecID + "): " + strWhy + "  Not removing anything for it.", "/var/log/primal/primal.log");
@@ -8427,6 +8527,21 @@ static void fAgePass(MYSQL* mconnect) {
         if(bShared) {
             //Studies there may not have been sent yet.
             warnOnce("sent_dir " + strSent + " is also one of its receive, processing, outbound, hold or error folders.");
+            continue;
+        }
+        //An Archive destination's folder holds the archive copies as <send_arc_dir>/<PUID>, which look just like
+        //sent studies, so a sent_dir that is an archive folder would remove the archive.  (Only the folder itself
+        //matters: retention looks at the top of sent_dir only, so an archive inside it, or it inside an archive,
+        //is never touched.)
+        bool bArchive = false;
+        for(const auto& arc : vecArcDirs) {
+            if(fNormDir(arc) == strSent) {
+                bArchive = true;
+                break;
+            }
+        }
+        if(bArchive) {
+            warnOnce("sent_dir " + strSent + " is also the archive folder of an Archive destination.");
             continue;
         }
         std::error_code ec;

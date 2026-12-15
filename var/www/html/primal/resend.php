@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.05.00
+	//Version 1.05.01
 	//2026-12-15
 	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
 	//package files, and resending it to a destination.  Everything comes from the database; the old
@@ -399,7 +399,27 @@ echo '</table><br>';
 if($bHaveFiles || $bArchived) {
 	$strOrg = $study['org'] ?? substr((string)($study['AccessionNum'] ?? ""), -3);
 	$strDestNote = "";
-	$arrDests = fRows("SELECT conf_send_id, send_name, send_aec, send_hip, send_port, send_comp_level FROM conf_send WHERE active = 1 AND send_org = " . fQ($strOrg) . " AND send_name NOT LIKE '!%' ORDER BY send_order, send_name;");
+	//Destinations belong to a receiver, so the same one set up on two receivers is two rows: list each target
+	//once, the study's own receiver's row first choice.  Rows with the same name but a different target are
+	//both kept, each labeled with its receiver.
+	$strStudyRec = (string)strtok($strPUID, '_');
+	$arrAll = fRows("SELECT s.conf_send_id, s.conf_rec_id, r.conf_name AS rec_name, s.send_name, s.send_type, s.send_aec, s.send_hip, s.send_port, s.send_comp_level, s.send_arc_dir"
+		. " FROM conf_send s LEFT JOIN conf_rec r ON r.conf_rec_id = s.conf_rec_id"
+		. " WHERE s.active = 1 AND s.send_org = " . fQ($strOrg) . " AND s.send_name NOT LIKE '!%' ORDER BY s.send_order, s.send_name, s.conf_send_id;");
+	$arrByTarget = array();
+	foreach($arrAll as $row) {
+		$strKey = implode("\x1f", array($row['send_name'], $row['send_type'], $row['send_aec'], $row['send_hip'], $row['send_port'], $row['send_comp_level'],
+			$row['send_type'] == '4' ? rtrim((string)$row['send_arc_dir'], '/') : ''));
+		if(!isset($arrByTarget[$strKey]) || ((string)$row['conf_rec_id'] === $strStudyRec && (string)$arrByTarget[$strKey]['conf_rec_id'] !== $strStudyRec)) {
+			$arrByTarget[$strKey] = $row;
+		}
+	}
+	$arrDests = array_values($arrByTarget);
+	$arrNameCount = array_count_values(array_map('strval', array_column($arrDests, 'send_name')));
+	foreach($arrDests as &$row) {
+		$row['label'] = $row['send_name'] . ($arrNameCount[(string)$row['send_name']] > 1 ? ' (receiver ' . ($row['rec_name'] ?? $row['conf_rec_id']) . ')' : '');
+	}
+	unset($row);
 	if(empty($arrDests)) {
 		$strDestNote = "No active destination has organization " . fH($strOrg != "" ? $strOrg : "(none)") . ", the study's organization (the end of its accession number).  prim_server resends only to destinations of the study's organization.";
 	}
@@ -412,7 +432,7 @@ if($bHaveFiles || $bArchived) {
 	foreach($arrDests as $row) {
 		$strBox = 'dest' . (int)$row['conf_send_id'];
 		echo '<tr><td><input type="checkbox" name="dests[]" id="' . $strBox . '" value="' . (int)$row['conf_send_id'] . '"></td>'
-			. '<td><label for="' . $strBox . '">' . fH($row['send_name']) . '</label></td><td>' . fH($row['send_aec']) . '</td><td>' . fH($row['send_hip']) . '</td><td>'
+			. '<td><label for="' . $strBox . '">' . fH($row['label']) . '</label></td><td>' . fH($row['send_aec']) . '</td><td>' . fH($row['send_hip']) . '</td><td>'
 			. fH($row['send_port']) . '</td><td>' . fH($row['send_comp_level']) . '</td></tr>';
 	}
 	if(!empty($arrDests)) {
