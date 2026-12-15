@@ -45,9 +45,9 @@ finds one.
 
 ## 5.05.00 (2026-12-15)
 
-The encryption key and the encrypted archive.  Database step 10 (db/010.sql 1.00.00, install.sql
-1.09.00, DBVER 10, functions.php PRIMAL_DBVER 10) adds the request tables archive_restore and
-key_request.
+The encryption key, the encrypted archive and the disk space guard.  Database step 10 (db/010.sql
+1.00.00, install.sql 1.09.00, DBVER 10, functions.php PRIMAL_DBVER 10) adds the request tables
+archive_restore and key_request; step 11 is for the disk space guard.
 
 - install.bash (31) checks for an encryption key (primal.config row MK, or a key server).  With none it
   asks to make one: 32 random bytes as 64 hex characters, then says to keep an offline copy and how to
@@ -111,6 +111,28 @@ key_request.
   a receiver, so the same one set up on two receivers was listed twice; rows with the same name and
   target are now one, using the study's own receiver's row.  Two with the same name but different
   targets are both listed, each with its receiver's name.
+- The disk space guard (it was in the old age.bash, and was lost when that went).  prim_server (4.14.00)
+  checks every 15 seconds each disk PRIMAL uses on this server: the receivers' folders, the active
+  Archive destinations' folders, /var/log/primal, and the database's when it is local.  The figure is
+  df's Use%.
+  - When any of them reaches disk_stop_pct (default 95), PRIMAL stops on this server.  It logs an ERROR
+    saying which disk, how full, and why.  Then the receivers' listeners are stopped and their folders
+    no longer read.  Processing, sending, requests (reprocess, tag edits, restores, key moves, HL7
+    intake) and retention all wait.  A send that waits doesn't use up a retry.  Everything starts again
+    once every disk is below disk_resume_pct (default 90).
+  - The Server Overview page (overview.php 1.00.02) has a "Keep running" override (config
+    disk_override), for when the space can't be freed at once.  It ends by itself once no disk is at the
+    stop level.
+  - Before that, from disk_prune_pct (default 80; 0 turns it off), retention removes the oldest sent
+    studies of a receiver whose sent folder is on that disk, until it is below the level.  It never
+    removes a study with a send still waiting, never touches error_dir, and never touches a receiver
+    kept forever.
+  - Every page shows a red box, with the disk and what waits, while PRIMAL is stopped, and an orange
+    one while it is overridden (functions.php 1.00.31).  The overview's Disk Space bars have a red line
+    at the stop level and a dashed one at the pruning level, and say what PRIMAL keeps on each disk.
+  - Database step 11 (db/011.sql 1.00.00, install.sql 1.10.00, DBVER 11, functions.php PRIMAL_DBVER 11)
+    adds the config rows disk_stop_pct, disk_resume_pct, disk_prune_pct and disk_override, and the
+    disk_status table that prim_server fills for the pages.
 - Tested on EL10 with SELinux enforcing:
   - Created a key from the install prompt.
   - Archived a study, removed it as retention would, then decrypted it from the study page (files
@@ -128,8 +150,15 @@ key_request.
     skipped with its warning; the Resend list showed a destination on two receivers once.
   - A manual resend of a study with no image rows was sent from its folder (9 files) and moved to
     sent_dir; one to another organization's destination failed, gave up and moved to error_dir.
+  - The disk space guard, with the stop level set below the disk's 16% to make it "full":
+    - PRIMAL stopped, logging the ERROR and why; the receiver's listener was stopped.
+    - A send queued meanwhile waited with its retries untouched.
+    - The pages showed the red box and the overview the "Keep running" button.
+    - Keep running started the listener again and the send went.
+    - Setting the stop level back to 95% ended the override by itself.
+    - Early pruning removed the oldest sent studies and kept the one with a send waiting.
   - No SELinux denials.
-  EL9 was upgraded to DBVER 10 the same way.
+  EL9 was upgraded to DBVER 10 the same way, and then to DBVER 11 with prim_server 4.14.00.
 
 ## 5.04.01 (2026-12-14)
 

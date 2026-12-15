@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.30
+	//Version 1.00.31
 	//2026-12-15
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 10);
+define('PRIMAL_DBVER', 11);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.
@@ -75,6 +75,55 @@ function Display_Header() {
 	header( "Pragma: no-cache" );
 }
 
+//----- The disk space guard (prim_server, see disk_status): a red box when a disk PRIMAL uses on any server is at
+//the stop level (config disk_stop_pct), saying which, what waits, and where to override; orange while overridden.
+function fDiskSetting($strName, $intDefault) {
+	global $conn;
+	try {
+		$result = $conn->query("SELECT conf_value FROM config WHERE conf_name = '" . $conn->real_escape_string($strName) . "' LIMIT 1;");
+	} catch(Throwable $e) {
+		return $intDefault;
+	}
+	if($result instanceof mysqli_result && ($row = $result->fetch_assoc()) && preg_match('/^\d{1,3}$/', trim((string)$row['conf_value']))) {
+		return (int)trim($row['conf_value']);
+	}
+	return $intDefault;
+}
+//disk_status rows (servername, mount, pct, free_mb, is_full, uses, paused, tchecked, age = seconds since
+//checked); only those prim_server looked at in the last 10 minutes.  Empty before database step 11.
+function fDiskStatusRows($bFullOnly = false) {
+	global $conn;
+	try {
+		$result = $conn->query("SELECT servername, mount, pct, free_mb, is_full, uses, paused, tchecked, TIMESTAMPDIFF(SECOND, tchecked, NOW()) AS age"
+			. " FROM disk_status WHERE tchecked > NOW() - INTERVAL 10 MINUTE" . ($bFullOnly ? " AND is_full = 1" : "") . " ORDER BY servername, mount;");
+	} catch(Throwable $e) {
+		return array();
+	}
+	return ($result instanceof mysqli_result) ? $result->fetch_all(MYSQLI_ASSOC) : array();
+}
+function fDiskBanner() {
+	$arrFull = fDiskStatusRows(true);
+	if(empty($arrFull)) {
+		return '';
+	}
+	$intStop = fDiskSetting('disk_stop_pct', 95);
+	$intResume = fDiskSetting('disk_resume_pct', 90);
+	$bOverride = (fDiskSetting('disk_override', 0) == 1);
+	$arrLines = array();
+	foreach($arrFull as $row) {
+		$arrLines[] = '<b>' . htmlspecialchars($row['servername'] . ': ' . $row['mount'], ENT_QUOTES) . '</b> is ' . (int)$row['pct'] . '% full ('
+			. number_format((float)$row['free_mb']) . ' MB free)' . ($row['paused'] != '' && !$bOverride ? '.  Waiting: ' . htmlspecialchars($row['paused'], ENT_QUOTES) : '');
+	}
+	$strLink = ((int)($_SESSION['login_sec_level'] ?? 0) >= 254) ? '  See <a href="/primal/overview.php">Server Overview</a>.' : '  Tell your PRIMAL administrator.';
+	if($bOverride) {
+		return '<div style="border:2px solid #e67b02; background:#fff4e5; padding:6px; margin:6px 0"><b>Running with a full disk (overridden):</b> '
+			. implode('; ', $arrLines) . '.  PRIMAL carries on until no disk is at the stop level of ' . $intStop . '%.' . $strLink . '</div>';
+	}
+	return '<div style="border:2px solid #c00; background:#fde8e8; padding:6px; margin:6px 0"><b>PRIMAL is stopped: a disk is at or above the stop level of '
+		. $intStop . '%.</b> ' . implode('; ', $arrLines) . '.  Nothing is received, processed or sent until it is below ' . $intResume
+		. '% (or it is overridden).' . $strLink . '</div>';
+}
+
 function Display_Header2() {
 	global $conn;
 	echo '<H1>PRIMAL Web Interface</H1>';
@@ -111,6 +160,7 @@ function Display_Header2() {
 		}
 		echo '<br><a href="/primal/options.php">Options</a></div>';
 	}
+	echo fDiskBanner();
 }
 
 function Display_Servers() {

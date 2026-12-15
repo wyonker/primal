@@ -60,6 +60,7 @@ With a large chunck of stuff now being in the DB, let work needs to be done here
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -90,7 +91,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.13.01";
+const std::string strVersionNum = "4.14.00";
 const std::string strVersionDate = "2026-12-15";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -917,6 +918,216 @@ int fRenameServer(const std::string& strOld, const std::string& strNew) {
     return 0;
 }
 
+//----- Disk space guard.
+//When any disk PRIMAL uses (its receivers' folders, archive folders, the logs, the database) is disk_stop_pct
+//full (config, default 95), PRIMAL stops on this server: receivers' listeners are stopped and their folders not
+//read, and processing, sending, requests (reprocess, tag edits, restores, key moves) and retention wait.  Only
+//the disk watch (fDiskWatch, every 15 seconds) carries on, and everything starts again once every disk is
+//below disk_resume_pct (default 90), so it doesn't stop and start on every file.  config disk_override = 1
+//(the overview page's "Keep running") lets it carry on regardless, until no disk is at the stop level.  A
+//send that waits for room doesn't use up a retry.  Before 95%, retention can remove the oldest sent
+//studies early (disk_prune_pct, default 80; fAgePass).  The percentage is the one df shows.  disk_status
+//shows the web pages what the watch saw.
+static std::atomic<int> g_intDiskStopPct{95};
+static std::atomic<int> g_intDiskResumePct{90};
+static std::atomic<int> g_intDiskPrunePct{80};  //0: off.  Otherwise retention removes sent studies early (fAgePass).
+
+struct DiskInfo {
+    bool bOK = false;
+    unsigned long long intDev = 0;
+    std::string strMount;
+    int intPct = 0;
+    unsigned long long intFreeMB = 0;
+};
+//How full the disk holding strPath is, as df shows it: used / (used + available), rounded up.  A path that
+//doesn't exist yet is looked up through its nearest existing parent.  bOK is false if it can't be read.
+static DiskInfo fDiskInfo(const std::string& strPath) {
+    DiskInfo info;
+    if(strPath.empty()) {
+        return info;
+    }
+    fs::path pathAt = fs::path(strPath).lexically_normal();
+    struct stat st;
+    while(stat(pathAt.c_str(), &st) != 0) {
+        if(!pathAt.has_parent_path() || pathAt.parent_path() == pathAt) {
+            return info;
+        }
+        pathAt = pathAt.parent_path();
+    }
+    struct statvfs vfs;
+    if(statvfs(pathAt.c_str(), &vfs) != 0 || vfs.f_blocks == 0) {
+        return info;
+    }
+    const unsigned long long intUsed = static_cast<unsigned long long>(vfs.f_blocks - vfs.f_bfree);
+    const unsigned long long intAvail = static_cast<unsigned long long>(vfs.f_bavail);
+    if(intUsed + intAvail == 0) {
+        return info;
+    }
+    info.intPct = static_cast<int>((intUsed * 100 + intUsed + intAvail - 1) / (intUsed + intAvail));
+    info.intFreeMB = intAvail * static_cast<unsigned long long>(vfs.f_frsize) / (1024ULL * 1024ULL);
+    info.intDev = static_cast<unsigned long long>(st.st_dev);
+    //Its mount point: the highest folder above it still on the same device.
+    fs::path pathMount = pathAt;
+    while(pathMount.has_parent_path() && pathMount.parent_path() != pathMount) {
+        struct stat stUp;
+        if(stat(pathMount.parent_path().c_str(), &stUp) != 0 || stUp.st_dev != st.st_dev) {
+            break;
+        }
+        pathMount = pathMount.parent_path();
+    }
+    info.strMount = pathMount.string();
+    info.bOK = true;
+    return info;
+}
+
+//What PRIMAL last saw of each disk it uses, by device.
+struct DiskState {
+    std::string strMount;
+    int intPct = 0;
+    unsigned long long intFreeMB = 0;
+    bool bFull = false;
+    std::set<std::string> setUses;                  //What PRIMAL keeps there ("receiver 97 inbound", ...).
+    std::map<std::string, time_t> mapWaiting;       //What is waiting for room there, and when it last asked.
+};
+static std::mutex g_mtxDisk;
+static std::map<unsigned long long, DiskState> g_mapDisks;
+//config disk_override = 1 (the Server Overview page's "Keep running" button): PRIMAL carries on with a full
+//disk.  prim_server sets it back to 0 once no disk is at the stop level, so it never stays on unnoticed.
+static std::atomic<bool> g_bDiskOverride{false};
+
+//Whether PRIMAL is stopped: any disk it uses is at the stop level, and there is no override.  pWhy says
+//which disk; strWaiting (what is held back) is listed on that disk.  Call with g_mtxDisk held.
+static bool fDiskStoppedLocked(std::string* pWhy, const std::string& strWaiting) {
+    if(g_bDiskOverride) {
+        return false;
+    }
+    for(auto& disk : g_mapDisks) {
+        DiskState& state = disk.second;
+        if(!state.bFull) {
+            continue;
+        }
+        if(!strWaiting.empty()) {
+            state.mapWaiting[strWaiting] = time(nullptr);
+        }
+        if(pWhy) {
+            *pWhy = "PRIMAL is stopped: the disk " + state.strMount + " is " + std::to_string(state.intPct) + "% full (" + std::to_string(state.intFreeMB)
+                    + " MB free), at or above the stop level of " + std::to_string(g_intDiskStopPct.load()) + "%.  It carries on once that disk is below "
+                    + std::to_string(g_intDiskResumePct.load()) + "%, or when \"Keep running\" is chosen on the Server Overview page";
+        }
+        return true;
+    }
+    return false;
+}
+
+//Whether there is room to add data to the disk holding strPath (see "Disk space guard" above).  strUse says
+//what PRIMAL keeps there, for the overview page; strWaiting, when there is no room, what is held back.
+//pWhy, when given, says why not.  A disk that can't be read counts as having room.
+static bool fDiskRoom(const std::string& strPath, const std::string& strUse, std::string* pWhy = nullptr, const std::string& strWaiting = "") {
+    const DiskInfo info = fDiskInfo(strPath);
+    if(!info.bOK) {
+        return true;
+    }
+    const int intStop = g_intDiskStopPct, intResume = g_intDiskResumePct;
+    std::lock_guard<std::mutex> lock(g_mtxDisk);
+    DiskState& state = g_mapDisks[info.intDev];
+    state.strMount = info.strMount;
+    state.intPct = info.intPct;
+    state.intFreeMB = info.intFreeMB;
+    if(!strUse.empty()) {
+        state.setUses.insert(strUse);
+    }
+    if(state.bFull && info.intPct < intResume) {
+        state.bFull = false;
+        state.mapWaiting.clear();
+        fWriteLog("DISK  " + info.strMount + " is " + std::to_string(info.intPct) + "% full, below the resume level of " + std::to_string(intResume)
+                  + "%.", "/var/log/primal/primal.log");
+    } else if(!state.bFull && info.intPct >= intStop) {
+        state.bFull = true;
+        fWriteLog("DISK  ERROR: " + info.strMount + " is " + std::to_string(info.intPct) + "% full (" + std::to_string(info.intFreeMB) + " MB free), at or above the stop level of "
+                  + std::to_string(intStop) + "%.", "/var/log/primal/primal.log");
+    }
+    //Any full disk stops all of PRIMAL on this server (logs may share it), unless overridden.
+    return !fDiskStoppedLocked(pWhy, strWaiting);
+}
+
+//Whether PRIMAL is stopped for a full disk (without looking at the disks again; the disk watch does that).
+static bool fDiskStopped(std::string* pWhy = nullptr, const std::string& strWaiting = "") {
+    std::lock_guard<std::mutex> lock(g_mtxDisk);
+    return fDiskStoppedLocked(pWhy, strWaiting);
+}
+
+//Log a disk wait once while it lasts: the first time strKey waits, and again after it went ahead (fDiskWaitOver).
+static std::mutex g_mtxDiskWaitLog;
+static std::set<std::string> g_setDiskWaitLogged;
+static void fDiskWaitLog(const std::string& strKey, const std::string& strMessage) {
+    std::lock_guard<std::mutex> lock(g_mtxDiskWaitLog);
+    if(g_setDiskWaitLogged.insert(strKey).second) {
+        fWriteLog(strMessage, "/var/log/primal/primal.log");
+    }
+}
+static void fDiskWaitOver(const std::string& strKey) {
+    std::lock_guard<std::mutex> lock(g_mtxDiskWaitLog);
+    g_setDiskWaitLogged.erase(strKey);
+}
+
+//A receiver's DICOM listener (storescp), so it can be stopped while a disk is full and started again.
+struct Listener {
+    std::string strRecID, strCmd, strPort;
+    int intPID = 0;
+    bool bPaused = false;
+};
+static std::mutex g_mtxListeners;                       //Guards g_mapListeners and vecPIDs.
+static std::map<std::string, Listener> g_mapListeners;  //By receiver id.
+
+//Start a listener from its command; true if it is running half a second later.  Its PID goes into vecPIDs
+//(the listeners fRecShutdown stops).  Call with g_mtxListeners held.
+static bool fLaunchListener(Listener& listener) {
+    fWriteLog("SRECV  " + listener.strCmd, "/var/log/primal/primal.log");
+    std::string strReturn = exec(listener.strCmd.c_str());
+    trim(strReturn);
+    listener.intPID = atoi(strReturn.c_str());
+    if(listener.intPID <= 0) {
+        listener.intPID = 0;
+        fWriteLog("SRECV  ERROR could not start storescp for receiver " + listener.strRecID + ".", "/var/log/primal/primal.log");
+        return false;
+    }
+    vecPIDs.push_back(listener.intPID);
+    //storescp exits at once if it can't start (port in use, bad folder): check it's still running.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    if(kill(listener.intPID, 0) != 0) {
+        fWriteLog("SRECV  ERROR storescp for receiver " + listener.strRecID + " on port " + listener.strPort + " exited at once; see its receive log.", "/var/log/primal/primal.log");
+        return false;
+    }
+    fWriteLog("SRECV  Started storescp for receiver " + listener.strRecID + " on port " + listener.strPort + " with PID " + std::to_string(listener.intPID) + ".",
+              "/var/log/primal/primal.log");
+    return true;
+}
+
+//Stop a listener: SIGTERM, so associations in progress finish (its --fork children carry on to the end of
+//theirs), then SIGKILL after 3 seconds if it is still there.  Call with g_mtxListeners held.
+static void fStopListener(Listener& listener) {
+    if(listener.intPID <= 0) {
+        return;
+    }
+    const pid_t pid = listener.intPID;
+    kill(pid, SIGTERM);
+    for(int i = 0; i < 30 && kill(pid, 0) == 0; i++) {
+        waitpid(pid, nullptr, WNOHANG);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if(kill(pid, 0) == 0) {
+        kill(pid, SIGKILL);
+    }
+    waitpid(pid, nullptr, WNOHANG);
+    vecPIDs.erase(std::remove(vecPIDs.begin(), vecPIDs.end(), listener.intPID), vecPIDs.end());
+    listener.intPID = 0;
+}
+
+//Whether a receiver's folders (and the database's disk) have room; defined with the disk watch.
+static bool fRecHasRoom(MYSQL* mconnect, const std::string& strRecID, bool bInbound, const std::string& strWaiting, std::string& strWhy);
+//Read config disk_stop_pct, disk_resume_pct and disk_prune_pct; defined with the disk watch.
+static void fDiskConfig(MYSQL* mconnect);
+
 //SQL condition matching this server's receivers in conf_rec: those whose Server (conf_server) is this
 //server's name.  In single-server mode (no SERVERNAME in primal.db) receivers left at the default
 //"localhost", or blank, are this server's too.
@@ -945,6 +1156,7 @@ int fStartReceivers() {
 
     strLogMessage="Starting the receive process.";
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+    fDiskConfig(mconnect);
 
     //Start only this server's receivers (see fThisServerRecCondition).  With SERVERNAME set, receivers
     //left at "localhost" or blank belong to no server, so warn about them.
@@ -1023,24 +1235,20 @@ int fStartReceivers() {
                     fs::create_directories(strDir, ecDir);
                     strCMD = std::string(PRIM_DCMTK_BIN) + "/storescp --fork +cl " + strRecCompLevel + " -aet " + strAET + " -tos " + strTO + " -ll " + strLL + " -od " + strDir;
                     strCMD += " -ss " + strRecID + " -xf " + PRIM_DCMTK_ETC + "/storescp.cfg Default -fe \".dcm\" " + strPort + " >> " + strLog + " 2>&1 & echo $!";
-                    strLogMessage = "SRECV  " + strCMD;
-                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    strReturn = exec(strCMD.c_str());
-                    trim(strReturn);
-                    int intPID = atoi(strReturn.c_str());
-                    if(intPID > 0) {
-                        vecPIDs.push_back(intPID);
-                        //storescp exits at once if it can't start (port in use, bad folder): check it's still running.
-                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                        if(kill(intPID, 0) == 0) {
-                            strLogMessage = "SRECV  Started storescp for receiver " + strRecID + " on port " + strPort + " with PID " + std::to_string(intPID) + ".";
-                        } else {
-                            strLogMessage = "SRECV  ERROR storescp for receiver " + strRecID + " on port " + strPort + " exited at once; see " + strLog + ".";
-                        }
+                    Listener listener;
+                    listener.strRecID = strRecID;
+                    listener.strCmd = strCMD;
+                    listener.strPort = strPort;
+                    //A disk it fills already full: it starts paused, and the disk watch starts it once there is room.
+                    std::string strWhy;
+                    std::lock_guard<std::mutex> lockListeners(g_mtxListeners);
+                    if(!fRecHasRoom(mconnect, strRecID, true, "receiver " + strRecID + " (" + strRecNum + ")", strWhy)) {
+                        listener.bPaused = true;
+                        fWriteLog("SRECV  Receiver " + strRecID + " not started: " + strWhy + ".", "/var/log/primal/primal.log");
                     } else {
-                        strLogMessage = "SRECV  ERROR could not start storescp for receiver " + strRecID + ".";
+                        fLaunchListener(listener);
                     }
-                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                    g_mapListeners[strRecID] = listener;
                 } else if(strType == "2") {
                     //Directory receiver: files are copied into rec_dir (FTP, SCP, SMB...); no listener to
                     //start.  fIndexReceivers picks them up.
@@ -1072,7 +1280,12 @@ int fRecShutdown() {
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
     //Ask each storescp we started to stop gracefully first (SIGTERM) so it can
-    //finish any in-flight association and close files cleanly.
+    //finish any in-flight association and close files cleanly.  The lock keeps the disk watch from
+    //starting a paused one meanwhile.
+    std::lock_guard<std::mutex> lockListeners(g_mtxListeners);
+    for(auto& listener : g_mapListeners) {
+        listener.second.bPaused = false;
+    }
     for (auto pid : vecPIDs) {
         strLogMessage = "Sending SIGTERM to storescp process with PID: " + std::to_string(pid);
         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
@@ -1102,6 +1315,8 @@ static void fTagEditRequests(MYSQL* mconnect);
 static void fRestoreRequests(MYSQL* mconnect);
 static void fKeyRequests(MYSQL* mconnect);
 static void fHL7Intake(MYSQL* mconnect);
+static void fDiskWatch(MYSQL* mconnect);
+static bool fDirRecPaused(const std::string& strRecID);
 
 void fEndReceive() {
     std::string strLogMessage, strQuery, strID, strPUID, strFullPath, strServerName, strRecID, strDateTime, strThisFilename, strTemp3, strRawDCMdump, strSerIUID, strSerDesc, strModality, strSopIUID, strStudyDateTime;
@@ -1129,6 +1344,16 @@ void fEndReceive() {
         //First find and record any files that arrived since the last pass (this creates and counts up
         //the receive rows); then end the receives that have gone quiet.
         fServerHeartbeat(mconnect);
+        fDiskWatch(mconnect);
+        //A disk at the stop level: nothing else this pass (fDiskWatch starts it all again).
+        if(fDiskStopped(nullptr, "receiving (files left where they are), requests")) {
+            if(do_shutdown) {
+                mysql_thread_end();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            continue;
+        }
         fIndexReceivers(mconnect);
         fReprocessRequests(mconnect);
         fTagEditRequests(mconnect);
@@ -3412,6 +3637,264 @@ static std::vector<RecvConf> fLoadThisServerReceivers(MYSQL* mconnect) {
     return vecRecs;
 }
 
+//----- Disk space guard, the parts that read the database (see "Disk space guard" near the top).
+static void fDiskConfig(MYSQL* mconnect) {
+    std::vector<std::vector<std::string>> vecRows;
+    if(!fQueryRows(mconnect, "SELECT conf_name, conf_value FROM config WHERE conf_name IN ('disk_stop_pct', 'disk_resume_pct', 'disk_prune_pct', 'disk_override');", vecRows)) {
+        return;
+    }
+    std::map<std::string, std::string> mapConf;
+    for(const auto& row : vecRows) {
+        if(row.size() >= 2) {
+            mapConf[row[0]] = row[1];
+        }
+    }
+    auto number = [](const std::string& strValue, int intMin, int intMax, int intDefault) {
+        std::string strTrim = strValue;
+        trim(strTrim);
+        if(strTrim.empty() || strTrim.size() > 3 || !std::all_of(strTrim.begin(), strTrim.end(), [](unsigned char c) { return std::isdigit(c); })) {
+            return intDefault;
+        }
+        const int intValue = std::stoi(strTrim);
+        return (intValue < intMin || intValue > intMax) ? intDefault : intValue;
+    };
+    const int intStop = number(mapConf["disk_stop_pct"], 1, 100, 95);
+    int intResume = number(mapConf["disk_resume_pct"], 1, 100, 90);
+    if(intResume >= intStop) {
+        fLogOnce("disk:resume:" + std::to_string(intResume) + ":" + std::to_string(intStop), "DISK  disk_resume_pct (" + std::to_string(intResume)
+                 + ") must be below disk_stop_pct (" + std::to_string(intStop) + "); using " + std::to_string(std::max(1, intStop - 5)) + ".");
+        intResume = std::max(1, intStop - 5);
+    }
+    if(intStop != g_intDiskStopPct || intResume != g_intDiskResumePct) {
+        fWriteLog("DISK  PRIMAL stops when a disk it uses is " + std::to_string(intStop) + "% full, and carries on once it is below " + std::to_string(intResume) + "%.",
+                  "/var/log/primal/primal.log");
+    }
+    g_intDiskStopPct = intStop;
+    g_intDiskResumePct = intResume;
+    g_intDiskPrunePct = number(mapConf["disk_prune_pct"], 0, 100, 80);
+    const bool bOverride = (number(mapConf["disk_override"], 0, 1, 0) == 1);
+    if(bOverride != g_bDiskOverride) {
+        fWriteLog(bOverride ? "DISK  Override on (Keep running): PRIMAL carries on even with a disk at the stop level, until no disk is."
+                            : "DISK  Override off: PRIMAL stops again when a disk reaches the stop level.", "/var/log/primal/primal.log");
+    }
+    g_bDiskOverride = bOverride;
+}
+
+//The database's own folder (MariaDB's datadir), when it is on this machine; "" otherwise.
+static std::string fDbDataDir(MYSQL* mconnect) {
+    static std::mutex mtx;
+    static std::string strDir;
+    static bool bRead = false;
+    std::lock_guard<std::mutex> lock(mtx);
+    if(!bRead) {
+        const std::string& strHost = mainDB.DBHOST;
+        if(strHost.empty() || strHost == "localhost" || strHost == "127.0.0.1" || strHost == "::1") {
+            std::vector<std::vector<std::string>> vecRows;
+            if(fQueryRows(mconnect, "SELECT @@datadir;", vecRows) && !vecRows.empty() && !vecRows[0].empty()) {
+                strDir = vecRows[0][0];
+            }
+        }
+        bRead = true;
+    }
+    return strDir;
+}
+
+//Whether the receiver's folders that a received study goes through have room, and the database's disk: its
+//processing and outbound folders, and with bInbound its receive folder too (receiving; processing doesn't
+//add there).  strWaiting is what waits if not; strWhy says why.
+static bool fRecHasRoom(MYSQL* mconnect, const std::string& strRecID, bool bInbound, const std::string& strWaiting, std::string& strWhy) {
+    strWhy.clear();
+    if(strRecID.empty() || !std::all_of(strRecID.begin(), strRecID.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        return true;
+    }
+    std::vector<std::vector<std::string>> vecRows;
+    if(!fQueryRows(mconnect, "SELECT rec_dir, proc_dir, out_dir, conf_name FROM conf_rec WHERE conf_rec_id = " + strRecID + ";", vecRows)
+       || vecRows.empty() || vecRows[0].size() < 4) {
+        return true;
+    }
+    const auto& row = vecRows[0];
+    const std::string strName = "receiver " + strRecID + " (" + row[3] + ")";
+    bool bRoom = true;
+    auto check = [&](const std::string& strDir, const std::string& strUse) {
+        std::string strThisWhy;
+        if(!strDir.empty() && !fDiskRoom(strDir, strUse, &strThisWhy, strWaiting) && bRoom) {
+            bRoom = false;
+            strWhy = strThisWhy;
+        }
+    };
+    if(bInbound) {
+        check(row[0], strName + " receive folder");
+    }
+    check(row[1], strName + " processing folder");
+    check(row[2], strName + " outbound folder");
+    check(fDbDataDir(mconnect), "the database (MariaDB)");   //New studies add database rows.
+    return bRoom;
+}
+
+//Directory receivers (rec_type 2) waiting for room: fIndexReceivers doesn't take new files from them.
+static std::mutex g_mtxPausedDirRecs;
+static std::set<std::string> g_setPausedDirRecs;
+static bool fDirRecPaused(const std::string& strRecID) {
+    std::lock_guard<std::mutex> lock(g_mtxPausedDirRecs);
+    return g_setPausedDirRecs.count(strRecID) > 0;
+}
+
+//The disk watch, from the end receive thread every 15 seconds: reads the disk_* settings, stops the listener
+//of a receiver whose disks have no room and starts it again once they have, pauses directory receivers the
+//same way, looks at every other folder PRIMAL writes to (sent, hold, error, archive folders, logs), and
+//writes disk_status for the web pages.
+static void fDiskWatch(MYSQL* mconnect) {
+    static time_t tLast = 0;
+    const time_t tNow = time(nullptr);
+    if(do_shutdown || tNow - tLast < 15) {
+        return;
+    }
+    tLast = tNow;
+    fDiskConfig(mconnect);
+    {
+        std::lock_guard<std::mutex> lock(g_mtxDisk);
+        for(auto& disk : g_mapDisks) {
+            disk.second.setUses.clear();
+            for(auto it = disk.second.mapWaiting.begin(); it != disk.second.mapWaiting.end(); ) {
+                it = (tNow - it->second > 120) ? disk.second.mapWaiting.erase(it) : std::next(it);
+            }
+        }
+    }
+
+    //DICOM listeners.
+    std::vector<std::string> vecRecIDs;
+    {
+        std::lock_guard<std::mutex> lock(g_mtxListeners);
+        for(const auto& listener : g_mapListeners) {
+            vecRecIDs.push_back(listener.first);
+        }
+    }
+    for(const std::string& strRecID : vecRecIDs) {
+        std::string strWhy;
+        const bool bRoom = fRecHasRoom(mconnect, strRecID, true, "receiver " + strRecID + " (listener stopped)", strWhy);
+        std::lock_guard<std::mutex> lock(g_mtxListeners);
+        auto it = g_mapListeners.find(strRecID);
+        if(it == g_mapListeners.end() || do_shutdown) {
+            continue;
+        }
+        Listener& listener = it->second;
+        if(!bRoom && !listener.bPaused) {
+            fWriteLog("RECV  Stopping receiver " + strRecID + "'s listener (port " + listener.strPort + "): " + strWhy + ".", "/var/log/primal/primal.log");
+            fStopListener(listener);
+            listener.bPaused = true;
+        } else if(bRoom && listener.bPaused) {
+            fWriteLog("RECV  Starting receiver " + strRecID + "'s listener again: its disks have room.", "/var/log/primal/primal.log");
+            listener.bPaused = false;
+            fLaunchListener(listener);
+        }
+    }
+
+    //Directory receivers, and everything else this server's receivers keep.
+    std::set<std::string> setPausedDir;
+    for(const RecvConf& rec : fLoadThisServerReceivers(mconnect)) {
+        if(rec.strType == "2") {
+            std::string strWhy;
+            if(!fRecHasRoom(mconnect, rec.strId, true, "receiver " + rec.strId + " (not taking files)", strWhy)) {
+                setPausedDir.insert(rec.strId);
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_mtxPausedDirRecs);
+        for(const std::string& strRecID : setPausedDir) {
+            if(!g_setPausedDirRecs.count(strRecID)) {
+                fWriteLog("RECV  Receiver " + strRecID + " stops taking files from its folder until its disks have room.", "/var/log/primal/primal.log");
+            }
+        }
+        for(const std::string& strRecID : g_setPausedDirRecs) {
+            if(!setPausedDir.count(strRecID)) {
+                fWriteLog("RECV  Receiver " + strRecID + " takes files from its folder again: its disks have room.", "/var/log/primal/primal.log");
+            }
+        }
+        g_setPausedDirRecs = setPausedDir;
+    }
+    std::vector<std::vector<std::string>> vecDirs;
+    if(fQueryRows(mconnect, "SELECT conf_rec_id, conf_name, rec_dir, proc_dir, out_dir, sent_dir, hold_dir, error_dir FROM conf_rec WHERE active = 1 AND conf_name NOT LIKE '!%' AND "
+                            + fThisServerRecCondition(mconnect) + ";", vecDirs)) {
+        static const char* arrUse[] = { "receive folder", "processing folder", "outbound folder", "sent folder", "hold folder", "error folder" };
+        for(const auto& row : vecDirs) {
+            for(size_t i = 2; i < row.size() && i < 8; i++) {
+                if(!row[i].empty()) {
+                    fDiskRoom(row[i], "receiver " + row[0] + " (" + row[1] + ") " + arrUse[i - 2]);
+                }
+            }
+        }
+    }
+    std::vector<std::vector<std::string>> vecArc;
+    if(fQueryRows(mconnect, "SELECT send_name, send_arc_dir FROM conf_send WHERE send_type = '4' AND active = 1;", vecArc)) {
+        for(const auto& row : vecArc) {
+            if(row.size() >= 2 && !row[1].empty()) {
+                fDiskRoom(row[1], "archive " + row[0]);
+            }
+        }
+    }
+    fDiskRoom("/var/log/primal", "logs");
+    if(!fDbDataDir(mconnect).empty()) {
+        fDiskRoom(fDbDataDir(mconnect), "the database (MariaDB)");
+    }
+
+    //Stopped or running: say so when it changes.  An override ends by itself once no disk is at the stop level.
+    {
+        static bool bWasStopped = false;
+        bool bAnyFull = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mtxDisk);
+            for(const auto& disk : g_mapDisks) {
+                bAnyFull = bAnyFull || disk.second.bFull;
+            }
+        }
+        std::string strWhy;
+        const bool bStopped = fDiskStopped(&strWhy);
+        if(bStopped && !bWasStopped) {
+            fWriteLog("DISK  ERROR: " + strWhy + ".  Receiving, processing, sending, requests and retention wait.", "/var/log/primal/primal.log");
+        } else if(!bStopped && bWasStopped) {
+            fWriteLog("DISK  PRIMAL carries on: " + std::string(g_bDiskOverride ? "overridden (Keep running)." : "every disk is below the resume level."),
+                      "/var/log/primal/primal.log");
+        }
+        bWasStopped = bStopped;
+        if(g_bDiskOverride && !bAnyFull) {
+            fProcQuery(mconnect, "UPDATE config SET conf_value = '0' WHERE conf_name = 'disk_override';");
+            g_bDiskOverride = false;
+            fWriteLog("DISK  Override off: no disk is at the stop level any more.", "/var/log/primal/primal.log");
+        }
+    }
+
+    //disk_status, for the web pages.
+    std::vector<DiskState> vecStates;
+    {
+        std::lock_guard<std::mutex> lock(g_mtxDisk);
+        for(const auto& disk : g_mapDisks) {
+            vecStates.push_back(disk.second);
+        }
+    }
+    const std::string strServer = fSqlEscape(mconnect, fServerName());
+    for(const DiskState& state : vecStates) {
+        std::string strUses, strWaiting;
+        for(const std::string& strUse : state.setUses) {
+            strUses += (strUses.empty() ? "" : "; ") + strUse;
+        }
+        for(const auto& waiting : state.mapWaiting) {
+            strWaiting += (strWaiting.empty() ? "" : "; ") + waiting.first;
+        }
+        const std::string strQuery = "REPLACE INTO disk_status SET servername = '" + strServer + "', mount = " + fSqlStr(mconnect, state.strMount, 256)
+                                   + ", pct = " + std::to_string(std::min(100, std::max(0, state.intPct))) + ", free_mb = " + std::to_string(state.intFreeMB)
+                                   + ", is_full = " + (state.bFull ? "1" : "0") + ", uses = " + fSqlStr(mconnect, strUses, 1024)
+                                   + ", paused = " + fSqlStr(mconnect, strWaiting, 1024) + ", tchecked = NOW();";
+        if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+            //Before primal_db upgrade has added the table, or with the database's own disk full: say so once.
+            fLogOnce("disk_status:sql", "DISK  disk_status can't be written: " + std::string(mysql_error(mconnect)));
+            return;
+        }
+    }
+    //Disks no longer used (a folder moved elsewhere) drop off after a while.
+    mysql_query(mconnect, ("DELETE FROM disk_status WHERE servername = '" + strServer + "' AND tchecked < NOW() - INTERVAL 10 MINUTE;").c_str());
+}
+
 //True for a study folder name: <rec_id>_<YYYYMMDD>_<HHMMSSmmm>.
 static bool fIsPUIDFolderName(const std::string& strName, const std::string& strRecId) {
     const std::string strPrefix = strRecId + "_";
@@ -4442,7 +4925,9 @@ void fIndexReceivers(MYSQL* mconnect) {
         }
         try {
             if(rec.strType == "2") {
-                fIntakeDropFiles(mconnect, rec);
+                if(!fDirRecPaused(rec.strId)) {   //Its disks have no room (fDiskWatch): files wait in its folder.
+                    fIntakeDropFiles(mconnect, rec);
+                }
             }
             for(const auto& entry : fs::directory_iterator(rec.strRecDir)) {
                 if(entry.is_directory() && fIsPUIDFolderName(entry.path().filename().string(), rec.strId)) {
@@ -4507,6 +4992,15 @@ static void fReprocessRequests(MYSQL* mconnect) {
         const std::string& strID = request.first;
         const std::string& strOld = request.second;
         const std::string strOldSql = fSqlStr(mconnect, strOld, 32);
+        //It copies the study into its receiver's processing folder: left waiting while that disk has no room.
+        {
+            std::string strWhy;
+            if(!fRecHasRoom(mconnect, fRecIdFromPUID(strOld), false, "reprocess of " + strOld, strWhy)) {
+                fDiskWaitLog("reprocess:" + strID, strOld + " RECV  Reprocess request " + strID + " waits: " + strWhy + ".");
+                continue;
+            }
+            fDiskWaitOver("reprocess:" + strID);
+        }
         //Claim it, so it is done once.
         if(mysql_query(mconnect, ("UPDATE reprocess SET status = 1 WHERE id = " + strID + " AND status = 0;").c_str()) != 0
            || mysql_affected_rows(mconnect) != 1) {
@@ -5865,6 +6359,15 @@ static void fTagEditRequests(MYSQL* mconnect) {
         const std::string& strID = request[0];
         const std::string& strSrc = request[1];
         const std::string strSrcSql = fSqlStr(mconnect, strSrc, 32);
+        //Edits and anonymizing make a copy of the study: left waiting while that disk has no room (deleting goes ahead).
+        if(request[2] != "2") {
+            std::string strWhy;
+            if(!fRecHasRoom(mconnect, fRecIdFromPUID(strSrc), false, "tag edit or anonymize of " + strSrc, strWhy)) {
+                fDiskWaitLog("tagedit:" + strID, strSrc + " EDIT  Request " + strID + " waits: " + strWhy + ".");
+                continue;
+            }
+            fDiskWaitOver("tagedit:" + strID);
+        }
         //Claim it, so it is done once.
         if(mysql_query(mconnect, ("UPDATE tag_edit SET status = 1 WHERE id = " + strID + " AND status = 0;").c_str()) != 0
            || mysql_affected_rows(mconnect) != 1) {
@@ -6732,6 +7235,15 @@ void fProcess() {
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
     while(1) {
+        if(fDiskStopped(nullptr, "processing")) {   //A disk at the stop level (fDiskWatch).
+            if(do_shutdown) {
+                mysql_close(mconnect);
+                mysql_thread_end();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            continue;
+        }
         //Only this server's studies: their files are in this server's proc_dir.
         strQuery = "SELECT puid, servername FROM process WHERE complete = 0 AND servername = '" + strThisServerName + "';";
         mysql_query(mconnect, strQuery.c_str());
@@ -6754,6 +7266,16 @@ void fProcess() {
             for(const auto& study : vecStudies) {
                 strPUID = study.first;
                 strPservername = study.second;
+                //Processing copies the study for its destinations, into its processing and outbound folders:
+                //it waits in the queue while either disk, or the database's, has no room.
+                {
+                    std::string strWhy;
+                    if(!fRecHasRoom(mconnect, fRecIdFromPUID(strPUID), false, "processing " + strPUID, strWhy)) {
+                        fDiskWaitLog("proc:" + strPUID, strPUID + " PROC Waiting to process: " + strWhy + ".");
+                        continue;
+                    }
+                    fDiskWaitOver("proc:" + strPUID);
+                }
                 strLogMessage = strPUID + " PROC Processing PUID: " + strPUID;
                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
 
@@ -7036,7 +7558,13 @@ static std::vector<fs::path> fArchiveCopies(MYSQL* mconnect, const std::string& 
 
 //Bring the study back from its archive copy into sent_dir/<PUID>.  strDir is that folder; strWhy says why
 //it couldn't.  A study whose folder is already there (with files) is left as it is.
-static bool fRestoreStudy(MYSQL* mconnect, const std::string& strPUID, const std::string& strPrefix, std::string& strDir, std::string& strWhy) {
+//pbDiskWait, when given, is set when it couldn't because the sent folder's disk has no room (fDiskRoom): the
+//caller waits rather than counting it a failure.
+static bool fRestoreStudy(MYSQL* mconnect, const std::string& strPUID, const std::string& strPrefix, std::string& strDir, std::string& strWhy,
+                          bool* pbDiskWait = nullptr) {
+    if(pbDiskWait) {
+        *pbDiskWait = false;
+    }
     std::lock_guard<std::mutex> lock(g_mtxRestore);
     strDir.clear();
     strWhy.clear();
@@ -7062,6 +7590,12 @@ static bool fRestoreStudy(MYSQL* mconnect, const std::string& strPUID, const std
     const std::vector<fs::path> vecCopies = fArchiveCopies(mconnect, strPUID);
     if(vecCopies.empty()) {
         strWhy = "there is no archive copy of it";
+        return false;
+    }
+    if(!fDiskRoom(dirs.strSentDir, "", &strWhy, "restore of " + strPUID)) {
+        if(pbDiskWait) {
+            *pbDiskWait = true;
+        }
         return false;
     }
     const fs::path source = vecCopies[0];
@@ -7764,9 +8298,22 @@ static SendTarget fSendTarget(std::map<std::string, std::string>& mapSend) {
 //    rule took out (.dropped) aren't archived.  The study itself is left as it is for the move to sent_dir.
 //Everything fails closed: nothing plaintext is archived when encrypting was asked for, and nothing is
 //sent when an encrypted file can't be decrypted.  Returns "" when it worked, otherwise why not.
+//bWait is set (with the reason returned) when it didn't because a disk it would write to is at the stop level
+//(fDiskRoom): the caller leaves the send to wait, without using up a retry.
 static std::string fSendStudy(MYSQL* mconnect, const std::string& strPUID, const std::string& strAccn, const std::string& strLocation,
-                              const SendTarget& dest) {
+                              const SendTarget& dest, bool& bWait) {
     std::string strFailWhy;
+    bWait = false;
+    {
+        //What it writes: an archive copy (and .enc files next to the study), or decrypted files next to the study.
+        std::string strWhy;
+        const bool bRoom = fDiskRoom(strLocation, "", &strWhy, "sending " + strPUID)
+                           && (dest.strType != "4" || dest.strArcDir.empty() || fDiskRoom(dest.strArcDir, "", &strWhy, "archiving " + strPUID));
+        if(!bRoom) {
+            bWait = true;
+            return strWhy;
+        }
+    }
     if(dest.strType == "1") {
         std::vector<fs::path> vecEnc;
         for(const auto& entry : fs::directory_iterator(strLocation)) {
@@ -7937,6 +8484,14 @@ void fSend() {
 
     intLC=1;
     while (1) {
+        if(fDiskStopped(nullptr, "sending")) {   //A disk at the stop level (fDiskWatch): sends wait, retries untouched.
+            if(do_shutdown) {
+                mysql_thread_end();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            continue;
+        }
         //HL7 branch
         //Only this server's send rows: the study's files are on the server that received it.
         strQuery = "SELECT send.id, send.puid, send.servername, send.tdestnum, send.tdest, send.tstartsend, send.complete, send.slocation FROM send WHERE send.complete > 4 AND send.servername = '" + fSqlEscape(mconnect, fServerName()) + "'" + strSendRetryWait + ";";
@@ -8126,10 +8681,16 @@ void fSend() {
                                     //the encrypted archive copy and send that.
                                     if(strLocation.empty() || !fs::is_directory(strLocation)) {
                                         std::string strRestored, strRestoreWhy;
-                                        if(fRestoreStudy(mconnect, strPUID, "SEND ", strRestored, strRestoreWhy)) {
+                                        bool bDiskWait = false;
+                                        if(fRestoreStudy(mconnect, strPUID, "SEND ", strRestored, strRestoreWhy, &bDiskWait)) {
                                             strLocation = strRestored;
                                             fWriteLog(strPUID + " SEND  Sending the copy restored from the archive, " + strLocation + ".", "/var/log/primal/primal.log");
                                         } else {
+                                            if(bDiskWait) {
+                                                //No room to restore it: waits, without using up a retry.
+                                                fDiskWaitLog("send:" + strID, strPUID + " SEND  " + strAccn + " to " + strSendName + " waits: " + strRestoreWhy + ".");
+                                                continue;
+                                            }
                                             fWriteLog(strPUID + " SEND  " + strAccn + " The study's files aren't on this server, and it wasn't restored from the archive: "
                                                       + strRestoreWhy + ".", "/var/log/primal/primal.log");
                                             fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, strSendRetry, "study files not found: " + strRestoreWhy);
@@ -8145,7 +8706,13 @@ void fSend() {
                                         continue;
                                     } else {
                                         //Sent by the destination's type, as the regular path does (fSendStudy).
-                                        const std::string strWhy = fSendStudy(mconnect, strPUID, strAccn, strLocation, sendTarget);
+                                        bool bWait = false;
+                                        const std::string strWhy = fSendStudy(mconnect, strPUID, strAccn, strLocation, sendTarget, bWait);
+                                        if(bWait) {
+                                            fDiskWaitLog("send:" + strID, strPUID + " SEND  " + strAccn + " to " + strSendName + " waits: " + strWhy + ".");
+                                            continue;
+                                        }
+                                        fDiskWaitOver("send:" + strID);
                                         if(!strWhy.empty()) {
                                             //Not sent: the HL7 message stays unsent and the study stays where it is,
                                             //so the next attempt finds both again.
@@ -8312,10 +8879,16 @@ void fSend() {
                         //encrypted archive copy and send that.
                         if(strLocation.empty()) {
                             std::string strRestored, strRestoreWhy;
-                            if(fRestoreStudy(mconnect, strPUID, "SEND ", strRestored, strRestoreWhy)) {
+                            bool bDiskWait = false;
+                            if(fRestoreStudy(mconnect, strPUID, "SEND ", strRestored, strRestoreWhy, &bDiskWait)) {
                                 strLocation = strRestored;
                                 fWriteLog(strPUID + " SEND  Sending the copy restored from the archive, " + strLocation + ".", "/var/log/primal/primal.log");
                             } else {
+                                if(bDiskWait) {
+                                    //No room to restore it: waits, without using up a retry.
+                                    fDiskWaitLog("send:" + strID, strPUID + " SEND  " + strAccn + " to " + strSendName + " waits: " + strRestoreWhy + ".");
+                                    continue;
+                                }
                                 fWriteLog(strPUID + " SEND  Not restored from the archive: " + strRestoreWhy + ".", "/var/log/primal/primal.log");
                             }
                         }
@@ -8323,7 +8896,13 @@ void fSend() {
                     if(!strLocation.empty()) {
                         {
                             //Why the send failed; empty when it worked.
-                            std::string strFailWhy = fSendStudy(mconnect, strPUID, strAccn, strLocation, sendTarget);
+                            bool bWait = false;
+                            std::string strFailWhy = fSendStudy(mconnect, strPUID, strAccn, strLocation, sendTarget, bWait);
+                            if(bWait) {
+                                fDiskWaitLog("send:" + strID, strPUID + " SEND  " + strAccn + " to " + strSendName + " waits: " + strFailWhy + ".");
+                                continue;
+                            }
+                            fDiskWaitOver("send:" + strID);
                             if(!strFailWhy.empty()) {
                                 //Not sent: tried again later, and the study stays where it is until the last retry fails
                                 //(fSendFailed then moves it on: to sent_dir if another destination got it, else error_dir).
@@ -8551,7 +9130,8 @@ static void fAgePass(MYSQL* mconnect) {
 
         const time_t tNow = time(nullptr);
         long lngRemoved = 0;
-        std::vector<fs::path> vecOld;
+        //This receiver's study folders in sent_dir, oldest first (by the time they were moved there).
+        std::vector<std::pair<time_t, fs::path>> vecFolders;
         for(fs::directory_iterator it(strSent, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
             std::string strPUID;
             const std::string strEntry = it->path().filename().string();
@@ -8563,14 +9143,11 @@ static void fAgePass(MYSQL* mconnect) {
             if(lstat(it->path().c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
                 continue;
             }
-            if((tNow - st.st_ctime) / 60 >= lngKeep) {
-                vecOld.push_back(it->path());
-            }
+            vecFolders.emplace_back(st.st_ctime, it->path());
         }
-        for(const fs::path& pathOld : vecOld) {
-            if(do_shutdown) {
-                break;
-            }
+        std::sort(vecFolders.begin(), vecFolders.end());
+        //Remove one study folder; false if it was left (a send still waiting for it) or couldn't be removed.
+        auto removeFolder = [&](const fs::path& pathOld, const std::string& strReason) {
             std::string strPUID;
             fIsStudyFolder(pathOld.filename().string(), strRecID, strPUID);
             const std::string strPUIDSql = fSqlEscape(mconnect, strPUID);
@@ -8579,12 +9156,12 @@ static void fAgePass(MYSQL* mconnect) {
             if(!fQueryRows(mconnect, "SELECT COUNT(*) FROM send WHERE puid = '" + strPUIDSql + "' AND servername = '" + strServer
                                      + "' AND (complete = 0 OR complete > 4);", vecCount)
                || vecCount.empty() || vecCount[0].empty() || vecCount[0][0] != "0") {
-                continue;
+                return false;
             }
             fs::remove_all(pathOld, ec);
             if(ec) {
                 fWriteLog(strPUID + " AGE  Could not remove " + pathOld.string() + ": " + ec.message() + ".", "/var/log/primal/primal.log");
-                continue;
+                return false;
             }
             lngRemoved++;
             //The locations as prim_server stored them: the receiver's sent_dir as written in conf_rec, plus the folder.
@@ -8600,7 +9177,37 @@ static void fAgePass(MYSQL* mconnect) {
                     fWriteLog(strPUID + " AGE  SQL Error: " + std::string(mysql_error(mconnect)) + " Query: " + strQuery, "/var/log/primal/primal.log");
                 }
             }
-            fWriteLog(strPUID + " AGE  Removed " + pathOld.string() + " (receiver " + strName + " keeps sent studies " + std::to_string(lngKeep) + " minutes).", "/var/log/primal/primal.log");
+            fWriteLog(strPUID + " AGE  Removed " + pathOld.string() + " (" + strReason + ").", "/var/log/primal/primal.log");
+            return true;
+        };
+        //Past the receiver's keep time.
+        std::vector<std::pair<time_t, fs::path>> vecLeft;
+        for(const auto& folder : vecFolders) {
+            if(do_shutdown) {
+                break;
+            }
+            if((tNow - folder.first) / 60 >= lngKeep && removeFolder(folder.second, "receiver " + strName + " keeps sent studies " + std::to_string(lngKeep) + " minutes")) {
+                continue;
+            }
+            vecLeft.push_back(folder);
+        }
+        //Early pruning: while the sent folder's disk is disk_prune_pct full or more, the oldest of the rest go too
+        //(sent studies only: an archived one can be restored, and the error folder is never touched).
+        const int intPrune = g_intDiskPrunePct;
+        if(intPrune > 0) {
+            DiskInfo info = fDiskInfo(strSent);
+            if(info.bOK && info.intPct >= intPrune && !vecLeft.empty()) {
+                fWriteLog("AGE  " + info.strMount + " is " + std::to_string(info.intPct) + "% full, at or above disk_prune_pct (" + std::to_string(intPrune)
+                          + "%): removing receiver " + strName + "'s oldest sent studies early.", "/var/log/primal/primal.log");
+            }
+            for(const auto& folder : vecLeft) {
+                if(do_shutdown || !info.bOK || info.intPct < intPrune) {
+                    break;
+                }
+                if(removeFolder(folder.second, "early: " + info.strMount + " was " + std::to_string(info.intPct) + "% full, prune level " + std::to_string(intPrune) + "%")) {
+                    info = fDiskInfo(strSent);
+                }
+            }
         }
         if(lngRemoved > 0) {
             fWriteLog("AGE  Receiver " + strName + ": removed " + std::to_string(lngRemoved) + " study folder(s) from " + strSent + ".", "/var/log/primal/primal.log");
@@ -8626,7 +9233,7 @@ void fAge() {
         if(!mconnect) {
             mconnect = connectMainDB("", "AGE");
         }
-        if(mconnect) {
+        if(mconnect && !fDiskStopped(nullptr, "retention")) {   //Not while a disk is at the stop level (fDiskWatch).
             fAgePass(mconnect);
         }
         wait(PRIM_AGE_INTERVAL);

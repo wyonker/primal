@@ -1,9 +1,10 @@
 <?php
 	//License GPLv3
-	//Version 1.00.01
-	//2026-12-14
+	//Version 1.00.02
+	//2026-12-15
 	//Server overview, for security level 254: prim_server's state (with Start, Stop and Restart), the DCMTK
-	//programs running, its queues, the system's load, memory and busiest processes (from top), disk space (df),
+	//programs running, its queues, the system's load, memory and busiest processes (from top), disk space (df)
+	//with the disk space guard's levels, what PRIMAL keeps on each disk (disk_status) and its Keep running override,
 	//the size of each receiver's folders (du), and the size of the study and work tables in the primal database.
 	//Folders and tables are always shown in the same order, so two visits (or two servers) can be compared at a glance.
 session_start();
@@ -38,6 +39,12 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	$strAction = isset($_POST['action']) ? $_POST['action'] : '';
 	if(!isset($_POST['token']) || !hash_equals($_SESSION['svc_token'], $_POST['token'])) {
 		$_SESSION['svc_message'] = 'The request expired.  Please try again.';
+	} elseif($strAction == 'override_on' || $strAction == 'override_off') {
+		//The disk space guard's override (config disk_override): prim_server reads it on its next disk watch.
+		$bOn = ($strAction == 'override_on');
+		$conn->query("INSERT INTO config (conf_name, conf_value) VALUES ('disk_override', '" . ($bOn ? '1' : '0') . "') ON DUPLICATE KEY UPDATE conf_value = VALUES(conf_value);");
+		$_SESSION['svc_message'] = $bOn ? 'Keep running: PRIMAL carries on with a full disk until no disk is at the stop level (within 15 seconds).'
+			: 'Override off: PRIMAL stops again while a disk is at the stop level.';
 	} elseif(!in_array($strAction, array('start', 'stop', 'restart'), true)) {
 		$_SESSION['svc_message'] = 'Unknown action.';
 	} else {
@@ -98,6 +105,20 @@ function fOvBar($fltUsed, $fltTotal) {
 	return '<td><div style="width:160px; border:1px solid #888; background:#fff; display:inline-block; vertical-align:middle">'
 		. '<div style="width:' . min(100, $intPct) . '%; height:10px; background:' . $strColor . '"></div></div> '
 		. '<span style="color:' . ($intPct >= 90 ? '#c00' : 'inherit') . '">' . $intPct . '%</span></td>';
+}
+
+//A disk's bar, from df's Use%, with a solid red line at the disk space guard's stop level and a dashed orange
+//one at its early pruning level (0: none).  Red at or above the stop level, orange from the pruning level.
+function fOvDiskBar($intPct, $intStop, $intPrune) {
+	$strColor = ($intPct >= $intStop) ? '#c00' : (($intPrune > 0 && $intPct >= $intPrune) ? '#e67b02' : '#2a8a2a');
+	$strMarks = '<div title="Stop level ' . $intStop . '%: PRIMAL stops" style="position:absolute; left:' . min(100, $intStop) . '%; top:-3px; height:16px; border-left:2px solid #c00"></div>';
+	if($intPrune > 0 && $intPrune < $intStop) {
+		$strMarks .= '<div title="Pruning level ' . $intPrune . '%: the oldest sent studies are removed early" style="position:absolute; left:' . $intPrune
+			. '%; top:-3px; height:16px; border-left:2px dashed #e67b02"></div>';
+	}
+	return '<td style="white-space:nowrap"><div style="position:relative; width:160px; border:1px solid #888; background:#fff; display:inline-block; vertical-align:middle">'
+		. '<div style="width:' . min(100, max(0, $intPct)) . '%; height:10px; background:' . $strColor . '"></div>' . $strMarks . '</div> '
+		. '<span style="color:' . ($intPct >= $intStop ? '#c00' : 'inherit') . '">' . $intPct . '%</span></td>';
 }
 
 function fOvDuration($intSeconds) {
@@ -526,15 +547,63 @@ if(count($arrTopProcs) > 0) {
 
 //----- Disk space by filesystem (df).
 echo '<H3>Disk Space</H3>';
+//The disk space guard: its levels, and what prim_server saw of each disk PRIMAL uses on this server (disk_status).
+$intDiskStop = fDiskSetting('disk_stop_pct', 95);
+$intDiskResume = fDiskSetting('disk_resume_pct', 90);
+$intDiskPrune = fDiskSetting('disk_prune_pct', 80);
+$bDiskOverride = (fDiskSetting('disk_override', 0) == 1);
+$arrDiskStatus = array();
+$intDiskAge = null;
+foreach(fDiskStatusRows() as $row) {
+	if($row['servername'] === $strServer) {
+		$arrDiskStatus[$row['mount']] = $row;
+		$intDiskAge = ($intDiskAge === null) ? (int)$row['age'] : min($intDiskAge, (int)$row['age']);
+	}
+}
+$bDiskFull = false;
+foreach($arrDiskStatus as $row) {
+	$bDiskFull = $bDiskFull || ((int)$row['is_full'] == 1);
+}
+echo '<p class="ovnote">PRIMAL stops (receiving, processing, sending, requests and retention) when a disk it uses is ' . $intDiskStop
+	. '% full <span style="border-left:2px solid #c00">&nbsp;</span>, and carries on once every one is below ' . $intDiskResume . '%.  '
+	. ($intDiskPrune > 0 ? 'From ' . $intDiskPrune . '% <span style="border-left:2px dashed #e67b02">&nbsp;</span> retention removes the oldest sent studies early.  '
+		: 'Early removal of sent studies is off.  ')
+	. 'The levels are disk_stop_pct, disk_resume_pct and disk_prune_pct (Setup, Database).'
+	. ($intDiskAge === null ? '  <span style="color:#e67b02">prim_server hasn\'t reported on the disks in the last 10 minutes.</span>'
+		: ($intDiskAge > 120 ? '  <span style="color:#e67b02">prim_server last looked at the disks ' . $intDiskAge . ' seconds ago.</span>' : '')) . '</p>';
+if($bDiskFull || $bDiskOverride) {
+	echo '<form method="post" action="' . fOvH($strSelf) . '"><input type="hidden" name="token" value="' . fOvH($_SESSION['svc_token']) . '">';
+	if($bDiskOverride) {
+		echo '<p><b style="color:#e67b02">Overridden:</b> PRIMAL keeps running with a full disk until no disk is at the stop level; then the override ends by itself. '
+			. '<button type="submit" name="action" value="override_off">Stop overriding</button></p>';
+	} else {
+		echo '<p><b style="color:#c00">PRIMAL is stopped for a full disk.</b>  Free space on it, or keep running anyway (the logs and the database may be on the same disk): '
+			. '<button type="submit" name="action" value="override_on" onclick="return confirm(\'Keep PRIMAL running with a disk at or above ' . $intDiskStop
+			. '%?  If it fills up, receiving, the logs or the database can fail.\');">Keep running</button></p>';
+	}
+	echo '</form>';
+}
 $arrOut = array();
 $intRet = 0;
 exec('/usr/bin/df -P -T -B1 -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs -x nsfs -x configfs 2>/dev/null', $arrOut, $intRet);
-echo '<table border="1" cellpadding="4" class="ov"><tr><th>Mounted on</th><th>Device</th><th>Type</th><th>Size</th><th>Used</th><th>Free</th><th>Use</th></tr>';
+echo '<table border="1" cellpadding="4" class="ov"><tr><th>Mounted on</th><th>Device</th><th>Type</th><th>Size</th><th>Used</th><th>Free</th><th>Use</th><th>PRIMAL keeps there</th></tr>';
 foreach(array_slice($arrOut, 1) as $strLine) {
+	//Filesystem, Type, Size, Used, Available, Capacity (df's Use%, the figure prim_server uses), Mounted on.
 	$arrFields = preg_split('/\s+/', trim($strLine), 7);
 	if(count($arrFields) == 7) {
+		$arrStatus = $arrDiskStatus[$arrFields[6]] ?? null;
+		$strUses = '';
+		if($arrStatus !== null) {
+			$strUses = fOvH(str_replace('; ', "\n", (string)$arrStatus['uses']));
+			$strUses = nl2br($strUses);
+			if((int)$arrStatus['is_full'] == 1) {
+				$strUses = '<b style="color:#c00">At the stop level' . ($bDiskOverride ? ' (overridden)' : '') . '.</b>'
+					. ($arrStatus['paused'] != '' && !$bDiskOverride ? '<br>Waiting: ' . fOvH($arrStatus['paused']) : '') . '<br>' . $strUses;
+			}
+		}
 		echo '<tr><td>' . fOvH($arrFields[6]) . '</td><td>' . fOvH($arrFields[0]) . '</td><td>' . fOvH($arrFields[1]) . '</td>'
-			. fOvBytes($arrFields[2]) . fOvBytes($arrFields[3]) . fOvBytes($arrFields[4]) . fOvBar((float)$arrFields[3], (float)$arrFields[2]) . '</tr>';
+			. fOvBytes($arrFields[2]) . fOvBytes($arrFields[3]) . fOvBytes($arrFields[4]) . fOvDiskBar((int)rtrim($arrFields[5], '%'), $intDiskStop, $intDiskPrune)
+			. '<td style="font-size:smaller">' . $strUses . '</td></tr>';
 	}
 }
 echo '</table>';
