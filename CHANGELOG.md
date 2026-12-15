@@ -43,6 +43,22 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.04.01 (2026-12-14)
+
+- Server Overview (overview.php 1.00.01):
+  - Below the PRIMAL Service box, every DCMTK program running: storescp listeners (with their
+    receiver and port) and the copies receiving, and whatever prim_server or a page has started
+    (dcmsend, dcmodify, dcmj2pnm...), with how long each has run.  Hover over a program's name for
+    what it does.  The list comes from prim_service_web's new `dcmtk` option (1.00.01), so it works
+    with SELinux enforcing.
+  - PRIMAL Folders no longer lists the !Global! defaults, and says so when there are no DICOM
+    receivers.
+  - Database Tables shows only the Studies and Work groups.
+  - Headings, notes and buttons are centered, like the tables.
+- The menu on the right has a Setup link below Main Page, on every page but Setup itself, for
+  security level 250 and up (functions.php 1.00.28).
+- Tested on EL9 and EL10 with SELinux enforcing: no PHP warnings and no denials.
+
 ## 5.04.00 (2026-12-14)
 
 - New Server Overview page (overview.php 1.00.00, security level 254), linked from the menu

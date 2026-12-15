@@ -1,11 +1,11 @@
 <?php
 	//License GPLv3
-	//Version 1.00.00
+	//Version 1.00.01
 	//2026-12-14
-	//Server overview, for security level 254: prim_server's state (with Start, Stop and Restart), its queues,
-	//the system's load, memory and busiest processes (from top), disk space (df), the size of PRIMAL's
-	//folders (du), and the size of each table in the primal database.  Folders and tables are always shown
-	//in the same order, so two visits (or two servers) can be compared at a glance.
+	//Server overview, for security level 254: prim_server's state (with Start, Stop and Restart), the DCMTK
+	//programs running, its queues, the system's load, memory and busiest processes (from top), disk space (df),
+	//the size of each receiver's folders (du), and the size of the study and work tables in the primal database.
+	//Folders and tables are always shown in the same order, so two visits (or two servers) can be compared at a glance.
 session_start();
 require_once('config.php');
 require_once('functions.php');
@@ -204,6 +204,107 @@ function fOvDu($arrDirs, $intTimeout) {
 	return $arrSizes;
 }
 
+//The DCMTK programs running (through prim_service_web, which sees every process even with SELinux
+//enforcing).  Returns pid => [pid, comm, ppid, state, secs running, args], oldest first, or null when
+//the list can't be read.
+function fOvDcmtk() {
+	$arrOut = array();
+	$intRet = 0;
+	exec(PRIMAL_BIN . '/prim_service_web dcmtk 2>/dev/null', $arrOut, $intRet);
+	if($intRet != 0) {
+		return null;
+	}
+	$fltUptime = (float)@file_get_contents('/proc/uptime');
+	$arrProcs = array();
+	foreach($arrOut as $strLine) {
+		$arrParts = explode("\t", $strLine);
+		if(count($arrParts) < 4 || !ctype_digit($arrParts[0])) {
+			continue;
+		}
+		//The stat line after the name in brackets: state, ppid, ... and the start time (field 22, in
+		//clock ticks since boot: 100 a second on Linux).
+		$intClose = strrpos($arrParts[2], ')');
+		$arrStat = ($intClose === false) ? array() : explode(' ', trim(substr($arrParts[2], $intClose + 1)));
+		$intSecs = (isset($arrStat[19]) && $fltUptime > 0) ? max(0, (int)($fltUptime - (float)$arrStat[19] / 100)) : null;
+		$arrProcs[$arrParts[0]] = array('pid' => $arrParts[0], 'comm' => $arrParts[1], 'ppid' => $arrStat[1] ?? '',
+			'state' => $arrStat[0] ?? '?', 'secs' => $intSecs, 'args' => array_slice($arrParts, 3));
+	}
+	uasort($arrProcs, function($a, $b) {
+		return ($b['secs'] ?? 0) <=> ($a['secs'] ?? 0) ?: (int)$a['pid'] <=> (int)$b['pid'];
+	});
+	return $arrProcs;
+}
+
+//How long a process has been running: seconds, minutes, hours or days.
+function fOvElapsed($intSecs) {
+	if($intSecs < 60) {
+		return $intSecs . ' s';
+	}
+	if($intSecs < 3600) {
+		return intdiv($intSecs, 60) . ' min ' . ($intSecs % 60) . ' s';
+	}
+	return fOvDuration($intSecs);
+}
+
+//What each DCMTK program does, for the tooltip on its name.
+function fOvDcmtkWhat($strComm) {
+	$arrWhat = array(
+		'storescp' => 'DICOM receiver (Storage SCP).  prim_server keeps one listening for each active receiver; for each incoming association it forks a copy that writes the images into the receiver\'s inbound folder.',
+		'storescu' => 'DICOM sender (Storage SCU).  Sends images to a destination.',
+		'dcmsend' => 'DICOM sender.  prim_server runs one for each send of a study to a destination.',
+		'dcmrecv' => 'DICOM receiver (simpler Storage SCP).  Receives images into a folder.',
+		'echoscu' => 'DICOM echo (C-ECHO, a "ping").  Checks that a DICOM destination answers.',
+		'findscu' => 'DICOM query (C-FIND).  Asks a PACS or worklist which patients, studies or series it has.',
+		'movescu' => 'DICOM retrieve (C-MOVE).  Asks a PACS to send studies to a receiver, for example for a prefetch.',
+		'getscu' => 'DICOM retrieve (C-GET).  Pulls studies from a PACS over the same association.',
+		'termscu' => 'Tells a DCMTK DICOM server to shut down.',
+		'dcmqrscp' => 'DICOM query/retrieve server (an archive that answers C-FIND, C-MOVE and C-GET).',
+		'dcmqridx' => 'Adds images to, or lists, a dcmqrscp archive\'s index.',
+		'wlmscufs' => 'DICOM modality worklist server, answering from files.',
+		'dcmodify' => 'Changes DICOM tags in files: processing rules, tag edits and anonymizing.',
+		'dcmdump' => 'Reads a DICOM file\'s tags as text: the header page, and prim_server reading new images.',
+		'dcmconv' => 'Converts DICOM files between transfer syntaxes (encodings).',
+		'dcmj2pnm' => 'Makes a picture (JPEG, PNG...) from a DICOM image, including compressed ones: the image previews.',
+		'dcm2pnm' => 'Makes a picture (PNM, PNG...) from an uncompressed DICOM image.',
+		'dcml2pnm' => 'Makes a picture from a JPEG-LS compressed DICOM image.',
+		'dcm2img' => 'Makes a picture (JPEG, PNG...) from any DICOM image.',
+		'dcmcjpeg' => 'Compresses DICOM images with JPEG.',
+		'dcmdjpeg' => 'Decompresses JPEG compressed DICOM images.',
+		'dcmcjpls' => 'Compresses DICOM images with JPEG-LS.',
+		'dcmdjpls' => 'Decompresses JPEG-LS compressed DICOM images.',
+		'dcmcrle' => 'Compresses DICOM images with RLE.',
+		'dcmdrle' => 'Decompresses RLE compressed DICOM images.',
+		'dcmencap' => 'Wraps a document (PDF, CDA, STL...) in a DICOM file.',
+		'dcmdecap' => 'Takes the document out of an encapsulated DICOM file.',
+		'dcm2pdf' => 'Takes the PDF out of an encapsulated PDF DICOM file.',
+		'dcm2cda' => 'Takes the CDA document out of an encapsulated CDA DICOM file.',
+		'dcm2xml' => 'Writes a DICOM file as XML.',
+		'dcm2json' => 'Writes a DICOM file as JSON.',
+		'xml2dcm' => 'Makes a DICOM file from XML.',
+		'dump2dcm' => 'Makes a DICOM file from a text dump of its tags.',
+		'img2dcm' => 'Makes a DICOM file from a JPEG or BMP picture: the key image script.',
+		'dcmscale' => 'Resizes DICOM images.',
+		'dcmquant' => 'Turns colour DICOM images into palette colour.',
+		'dcmmkdir' => 'Makes a DICOMDIR (the index of a DICOM CD or DVD).',
+		'dcmgpdir' => 'Makes a general purpose DICOMDIR.',
+		'dcmsign' => 'Signs DICOM files, or checks their digital signatures.',
+		'dcmicmp' => 'Compares two DICOM images.',
+		'dcmprscp' => 'DICOM print server.',
+		'dcmprscu' => 'DICOM print client.',
+		'dcmpsrcv' => 'Receives DICOM images and presentation states for a viewer.',
+		'dcmpssnd' => 'Sends DICOM images and presentation states from a viewer\'s database.',
+		'dcmpsmk' => 'Makes a grayscale softcopy presentation state for an image.',
+		'dcmpschk' => 'Checks a grayscale softcopy presentation state.',
+		'dcmpsprt' => 'Prepares DICOM images for printing.',
+		'dcmp2pgm' => 'Makes a picture from an image with its presentation state.',
+		'dcmdspfn' => 'Exports the display curves of a monitor calibration file.',
+		'dcmmkcrv' => 'Adds a curve to a DICOM image.',
+		'dcmmklut' => 'Makes a look-up table for DICOM images.',
+		'dcmqrti' => 'Text terminal for sending images from a dcmqrscp archive.',
+		'dcmftest' => 'Checks whether files are DICOM files.');
+	return $arrWhat[$strComm] ?? 'A DCMTK program.';
+}
+
 $strServer = fPrimalServerName();
 $strServerQ = $conn->real_escape_string($strServer);
 
@@ -231,6 +332,7 @@ echo <<<EOT
       table.ov td.grp { background: #ddd; font-weight: bold; }
       table.ov td.dim { color: #888; }
       .ovnote { font-size: 12px; color: #555; }
+      h2, h3, p, form { text-align: center; }
     </style>
 
 EOT;
@@ -292,6 +394,45 @@ if(!$bInstalled) {
 		echo '<button type="submit" name="action" value="stop" onclick="return confirm(\'Stop prim_server?  This server stops receiving, processing and sending until it is started again.\');">Stop</button>';
 	}
 	echo ' &nbsp;<a href="setup_restart.php">Receivers and the log</a></form>';
+}
+
+//----- The DCMTK programs running now: the storescp listeners prim_server keeps up, and whatever it has
+//started for the studies at hand (storescu sending, dcmodify editing tags, dcmj2pnm making a preview...).
+$arrDcmtk = fOvDcmtk();
+echo '<p class="ovnote">DCMTK programs running now (hover over a name for what it does):</p>';
+if($arrDcmtk === null) {
+	echo '<p class="ovnote">The process list isn\'t available to the web server.</p>';
+} elseif(count($arrDcmtk) == 0) {
+	echo '<p>None.</p>';
+} else {
+	$arrRecNames = array();
+	foreach(fOvRows("SELECT conf_rec_id, conf_name FROM conf_rec;") ?? array() as $arrRow) {
+		$arrRecNames[(string)$arrRow['conf_rec_id']] = $arrRow['conf_name'];
+	}
+	echo '<table border="1" cellpadding="4" class="ov"><tr><th>PID</th><th>Program</th><th>Doing</th><th>Running for</th><th>State</th><th>Command line</th></tr>';
+	foreach($arrDcmtk as $arrProc) {
+		$strDoing = '';
+		if($arrProc['comm'] == 'storescp') {
+			$intPos = array_search('-ss', $arrProc['args'], true);
+			$strRecId = ($intPos !== false && isset($arrProc['args'][$intPos + 1])) ? $arrProc['args'][$intPos + 1] : '';
+			$strRec = ($strRecId !== '') ? 'receiver ' . $strRecId . (isset($arrRecNames[$strRecId]) ? ' ' . $arrRecNames[$strRecId] : '') : 'a receiver';
+			$strDoing = isset($arrDcmtk[$arrProc['ppid']]) && $arrDcmtk[$arrProc['ppid']]['comm'] == 'storescp'
+				? 'Receiving an association for ' . $strRec
+				: 'Listening for ' . $strRec . ' on port ' . end($arrProc['args']);
+		} elseif(isset($arrDcmtk[$arrProc['ppid']])) {
+			$strDoing = 'Started by ' . $arrDcmtk[$arrProc['ppid']]['comm'] . ' ' . $arrProc['ppid'];
+		} elseif($arrProc['ppid'] !== '' && $arrProc['ppid'] === (string)$arrStatus['MainPID']) {
+			$strDoing = 'Started by prim_server';
+		}
+		$strArgs = implode(' ', $arrProc['args']);
+		echo '<tr><td align="right">' . fOvH($arrProc['pid']) . '</td>'
+			. '<td><span title="' . fOvH(fOvDcmtkWhat($arrProc['comm'])) . '" style="border-bottom:1px dotted #555; cursor:help">' . fOvH($arrProc['comm']) . '</span></td>'
+			. '<td>' . fOvH($strDoing) . '</td>'
+			. '<td align="right">' . ($arrProc['secs'] === null ? '?' : fOvH(fOvElapsed($arrProc['secs']))) . '</td>'
+			. '<td align="center">' . fOvH($arrProc['state']) . '</td>'
+			. '<td title="' . fOvH($strArgs) . '"><code>' . fOvH(strlen($strArgs) > 110 ? substr($strArgs, 0, 107) . '...' : $strArgs) . '</code></td></tr>';
+	}
+	echo '</table>';
 }
 
 //----- Queues: always the same rows, in the same order.
@@ -398,11 +539,11 @@ foreach(array_slice($arrOut, 1) as $strLine) {
 }
 echo '</table>';
 
-//----- PRIMAL's folders (du): one row for each DICOM receiver, in receiver order, and the same six columns.
+//----- PRIMAL's folders (du): one row for each DICOM receiver (not the !Global! defaults), in receiver order, and the same six columns.
 echo '<H3>PRIMAL Folders</H3>';
 $arrFolderCols = array('rec_dir' => 'Inbound', 'proc_dir' => 'Processing', 'out_dir' => 'Outbound', 'sent_dir' => 'Sent', 'hold_dir' => 'Hold', 'error_dir' => 'Error');
 $arrReceivers = fOvRows("SELECT conf_rec_id, conf_name, active, " . implode(', ', array_keys($arrFolderCols))
-	. " FROM conf_rec WHERE rec_type <> '3' ORDER BY conf_rec_id;") ?? array();
+	. " FROM conf_rec WHERE rec_type <> '3' AND conf_name NOT LIKE '!%' ORDER BY conf_rec_id;") ?? array();
 $arrDirs = array();
 foreach($arrReceivers as $arrRec) {
 	foreach(array_keys($arrFolderCols) as $strCol) {
@@ -454,6 +595,9 @@ foreach($arrReceivers as $arrRec) {
 	$fltGrand += $fltRow;
 	echo '<td align="right"><b>' . fOvBytes($fltRow, false) . '</b></td></tr>';
 }
+if(count($arrReceivers) == 0) {
+	echo '<tr><td class="dim" colspan="8">No DICOM receivers are set up.</td></tr>';
+}
 echo '<tr><td><b>Total</b></td>';
 foreach($arrColTotals as $fltTotal) {
 	echo '<td align="right"><b>' . fOvBytes($fltTotal, false) . '</b></td>';
@@ -469,30 +613,15 @@ if(count($arrNotes) > 0) {
 }
 echo '</p>';
 
-//----- The primal database's tables, always in this order: grouped, and within a group by role.
+//----- The primal database's tables, always in this order: the studies and the work queues, and within a group by role.
 echo '<H3>Database Tables (primal)</H3>';
 $arrTableGroups = array(
 	'Studies' => array('patient', 'study', 'study_puid', 'series', 'image'),
-	'Work' => array('receive', 'process', 'send', 'reprocess', 'tag_edit', 'tag_edit_change', 'hl7msg'),
-	'Setup' => array('conf_rec', 'conf_proc', 'conf_send', 'config', 'server', 'procedure_matching'),
-	'Users' => array('user', 'user_columns', 'page_columns', 'ticket'),
-	'Other' => array('monitor', 'locker', 'QR', 'Prefetch'));
+	'Work' => array('receive', 'process', 'send', 'reprocess', 'tag_edit', 'tag_edit_change', 'hl7msg'));
 $arrInfo = array();
 foreach(fOvRows("SELECT TABLE_NAME, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, DATA_FREE FROM information_schema.TABLES"
 	. " WHERE TABLE_SCHEMA = 'primal' AND TABLE_TYPE = 'BASE TABLE';") ?? array() as $arrRow) {
 	$arrInfo[strtolower($arrRow['TABLE_NAME'])] = $arrRow;
-}
-//Tables in the database that aren't on the list (left over from older versions) go at the end, by name.
-$arrListed = array_map('strtolower', array_merge(...array_values($arrTableGroups)));
-$arrExtra = array();
-foreach($arrInfo as $strKey => $arrRow) {
-	if(!in_array($strKey, $arrListed, true)) {
-		$arrExtra[] = $arrRow['TABLE_NAME'];
-	}
-}
-sort($arrExtra);
-if(count($arrExtra) > 0) {
-	$arrTableGroups['Not in this version'] = $arrExtra;
 }
 echo '<table border="1" cellpadding="4" class="ov"><tr><th>Table</th><th>Rows (about)</th><th>Data</th><th>Indexes</th><th>Total</th><th>Free in file</th></tr>';
 $arrSum = array(0.0, 0.0, 0.0, 0.0);

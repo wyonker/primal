@@ -1,9 +1,10 @@
 #!/bin/bash
-# Version 1.00.00
+# Version 1.00.01
 # 2026-12-14
 # License GPLv3
 # What the PRIMAL web pages need from outside the web server's reach: prim_server's state, starting,
-# stopping and restarting it, and the system's processes (top, and the storescp receivers).
+# stopping and restarting it, and the system's processes (top, the storescp receivers and any other
+# DCMTK programs running).
 #
 # With SELinux enforcing, the web server (httpd_t) may not talk to systemd, run sudo, or see other
 # services' processes.  This one program is labeled httpd_unconfined_script_exec_t (by primal_selinux),
@@ -41,8 +42,28 @@ case "$1" in
 		done
 		exit 0
 		;;
+	dcmtk)
+		# Each DCMTK program running (storescp, storescu, dcmodify and the rest): its PID, its name, its /proc
+		# stat line and its arguments, tab separated.
+		for DIR in /proc/[0-9]*
+		do
+			COMM=$(cat "$DIR/comm" 2>/dev/null) || continue
+			case "$COMM" in
+				storescp|storescu|dcmsend|dcmrecv|echoscu|findscu|movescu|getscu|termscu|dcmqrscp|dcmqridx|wlmscufs|\
+				dcmodify|dcmdump|dcmconv|dcmj2pnm|dcm2pnm|dcml2pnm|dcm2img|dcmcjpeg|dcmdjpeg|dcmcjpls|dcmdjpls|dcmcrle|dcmdrle|\
+				dcmencap|dcmdecap|dcm2pdf|dcm2xml|dcm2json|xml2dcm|dump2dcm|img2dcm|dcmscale|dcmquant|dcmmkdir|dcmgpdir|\
+				dcmsign|dcmicmp|dcmprscp|dcmprscu|dcmpsrcv|dcmpssnd|dcm2cda|dcmdspfn|dcmpsmk|dcmpschk|dcmpsprt|dcmp2pgm|\
+				dcmmkcrv|dcmmklut|dcmqrti|dcmftest) ;;
+				*) continue ;;
+			esac
+			STAT=$(cat "$DIR/stat" 2>/dev/null) || continue
+			ARGS=$(tr '\0' '\t' < "$DIR/cmdline" 2>/dev/null)
+			printf '%s\t%s\t%s\t%s\n' "${DIR#/proc/}" "$COMM" "$STAT" "${ARGS%$'\t'}"
+		done
+		exit 0
+		;;
 	*)
-		echo "Usage: $0 status|start|stop|restart|top|storescp" >&2
+		echo "Usage: $0 status|start|stop|restart|top|storescp|dcmtk" >&2
 		exit 2
 		;;
 esac

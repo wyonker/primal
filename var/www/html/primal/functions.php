@@ -1,6 +1,6 @@
 <?php
 	// License GPLv3
-	//Version 1.00.27
+	//Version 1.00.28
 	//2026-12-14
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
@@ -98,7 +98,12 @@ function Display_Header2() {
 		{
 			echo '<br><a href="/primal/migration/index.php">Migration</a>';
 		}
-		echo '<br><a href="/primal/index.php">Main Page</a></div>';
+		echo '<br><a href="/primal/index.php">Main Page</a>';
+		//Setup, below Main Page, for those allowed to change it (level 250, as on the study list).
+		if((int)($_SESSION['login_sec_level'] ?? 0) >= 250 && $_SERVER['PHP_SELF'] != "/primal/setup.php") {
+			echo '<br><a href="/primal/setup.php">Setup</a>';
+		}
+		echo '</div>';
 	} else {
 		if($num_rows > 0 && substr($_SESSION['login_sec_bit'], 0, 1) == 1)
 		{
