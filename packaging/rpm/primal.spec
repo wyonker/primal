@@ -1,4 +1,4 @@
-# Version 1.00.09
+# Version 1.00.10
 # 2026-12-15
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
@@ -117,6 +117,9 @@ install -D -m 0440 packaging/rpm/primal.sudoers %{buildroot}%{_sysconfdir}/sudoe
 install -D -m 0755 packaging/rpm/prim_service_web %{buildroot}%{primal_root}/bin/prim_service_web
 # Browsers recheck default.css after an upgrade instead of keeping their cached copy.
 install -D -m 0644 packaging/rpm/primal-httpd.conf %{buildroot}%{_sysconfdir}/httpd/conf.d/primal.conf
+# What changed in each version, for the Change Log page (changelog.php); outside the web folder, so only
+# that page (after a login) shows it.
+install -D -m 0644 CHANGELOG.md %{buildroot}%{primal_root}/share/CHANGELOG.md
 
 %pre server
 # primal.db (database login) is readable by this group; primal-web adds apache to it.
@@ -184,6 +187,7 @@ systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
 %attr(0440,root,root) %config(noreplace) %{_sysconfdir}/sudoers.d/primal
 %{primal_root}/bin/prim_service_web
 %config(noreplace) %{_sysconfdir}/httpd/conf.d/primal.conf
+%doc %{primal_root}/share/CHANGELOG.md
 
 %changelog
 * Thu Dec 03 2026 Will Yonker - %{primal_version}-1

@@ -43,6 +43,15 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.05.04 (2026-12-15)
+
+- New Change Log page (changelog.php 1.00.00, security level 250), linked from Setup (setup.php
+  1.00.33).  It shows this file, every version on one page, newest first, with the version this server
+  runs marked.  primal-web now installs the file as /opt/primal/share/CHANGELOG.md (primal.spec 1.00.10,
+  build_rpms.bash 1.00.07), outside the web folder, so it is only seen after a login.
+- This file has a section for each release again: 5.05.01 (failed sends and resends) and 5.05.02 (the
+  disk space guard) had been added under 5.05.00.
+
 ## 5.05.03 (2026-12-15)
 
 - The study list's Page Size now has a default: 30 rows.
@@ -64,11 +73,77 @@ finds one.
     and XR alone.  It sorted by MOD, and the study page listed each series' modality.
   - No SELinux denials.
 
+## 5.05.02 (2026-12-15)
+
+The disk space guard.
+
+- The disk space guard (it was in the old age.bash, and was lost when that went).  prim_server (4.14.00)
+  checks every 15 seconds each disk PRIMAL uses on this server: the receivers' folders, the active
+  Archive destinations' folders, /var/log/primal, and the database's when it is local.  The figure is
+  df's Use%.
+  - When any of them reaches disk_stop_pct (default 95), PRIMAL stops on this server.  It logs an ERROR
+    saying which disk, how full, and why.  Then the receivers' listeners are stopped and their folders
+    no longer read.  Processing, sending, requests (reprocess, tag edits, restores, key moves, HL7
+    intake) and retention all wait.  A send that waits doesn't use up a retry.  Everything starts again
+    once every disk is below disk_resume_pct (default 90).
+  - The Server Overview page (overview.php 1.00.02) has a "Keep running" override (config
+    disk_override), for when the space can't be freed at once.  It ends by itself once no disk is at the
+    stop level.
+  - Before that, from disk_prune_pct (default 80; 0 turns it off), retention removes the oldest sent
+    studies of a receiver whose sent folder is on that disk, until it is below the level.  It never
+    removes a study with a send still waiting, never touches error_dir, and never touches a receiver
+    kept forever.
+  - Every page shows a red box, with the disk and what waits, while PRIMAL is stopped, and an orange
+    one while it is overridden (functions.php 1.00.31).  The overview's Disk Space bars have a red line
+    at the stop level and a dashed one at the pruning level, and say what PRIMAL keeps on each disk.
+  - Database step 11 (db/011.sql 1.00.00, install.sql 1.10.00, DBVER 11, functions.php PRIMAL_DBVER 11)
+    adds the config rows disk_stop_pct, disk_resume_pct, disk_prune_pct and disk_override, and the
+    disk_status table that prim_server fills for the pages.
+- Tested on EL10 with SELinux enforcing, with the stop level set below the disk's 16% to make it "full":
+  - PRIMAL stopped, logging the ERROR and why; the receiver's listener was stopped.
+  - A send queued meanwhile waited with its retries untouched.
+  - The pages showed the red box and the overview the "Keep running" button.
+  - Keep running started the listener again and the send went.
+  - Setting the stop level back to 95% ended the override by itself.
+  - Early pruning removed the oldest sent studies and kept the one with a send waiting.
+  - No SELinux denials.
+  EL9 was upgraded to DBVER 11 with prim_server 4.14.00 the same way.
+
+## 5.05.01 (2026-12-15)
+
+Failed sends and resends (prim_server 4.13.01).
+
+- A study no longer stays in out_dir for good when a destination fails.  Once its last send ends (sent,
+  or given up after the destination's retries), it moves to sent_dir if any destination got it (or it had
+  no sends), and to the receiver's error_dir if every send failed.  A resend from the study page finds it
+  there (out_dir, then error_dir), and a resend from error_dir that works moves it on to sent_dir.  Each
+  retention pass also moves studies left in out_dir from before: ones with a failed send and nothing
+  still waiting, at least 10 minutes old.
+- A manual resend no longer stays queued for good when the study has no image rows: it is sent from
+  its folder (out_dir, error_dir, or where the send row points) like any other, and fails (retried,
+  then given up) only if no folder is found.  A resend to a destination of another organization, or
+  whose image lookup fails, also fails instead of waiting forever.
+- Retention never removes from a receiver's sent_dir that is also an Archive destination's folder: the
+  archive copies (<send_arc_dir>/<PUID>) look just like sent studies.  It logs a warning once and
+  skips that receiver.
+- The study page's Resend list (resend.php 1.05.01) shows each destination once.  Destinations belong to
+  a receiver, so the same one set up on two receivers was listed twice; rows with the same name and
+  target are now one, using the study's own receiver's row.  Two with the same name but different
+  targets are both listed, each with its receiver's name.
+- Tested on EL10 with SELinux enforcing:
+  - A study with one failing and one working destination went to sent_dir; one whose only destination
+    failed went to error_dir, and a resend from there went to sent_dir; a study left in out_dir with a
+    failed send was moved to error_dir by the retention pass; a sent_dir that is an archive folder was
+    skipped with its warning; the Resend list showed a destination on two receivers once.
+  - A manual resend of a study with no image rows was sent from its folder (9 files) and moved to
+    sent_dir; one to another organization's destination failed, gave up and moved to error_dir.
+  - No SELinux denials.
+
 ## 5.05.00 (2026-12-15)
 
-The encryption key, the encrypted archive and the disk space guard.  Database step 10 (db/010.sql
-1.00.00, install.sql 1.09.00, DBVER 10, functions.php PRIMAL_DBVER 10) adds the request tables
-archive_restore and key_request; step 11 is for the disk space guard.
+The encryption key and the encrypted archive.  Database step 10 (db/010.sql 1.00.00, install.sql
+1.09.00, DBVER 10, functions.php PRIMAL_DBVER 10) adds the request tables archive_restore and
+key_request.
 
 - install.bash (31) checks for an encryption key (primal.config row MK, or a key server).  With none it
   asks to make one: 32 random bytes as 64 hex characters, then says to keep an offline copy and how to
@@ -97,7 +172,7 @@ archive_restore and key_request; step 11 is for the disk space guard.
     in both send paths.  The manual resend path no longer reads a NULL image location unsafely.
   - Viewing its images or header (resend.php), or editing its tags (tagedit.php 1.02.00), asks
     "Decrypt it?" first.  The page refreshes until it is done, and shows the reason if it fails.
-- Sending, by the destination's type, is one function (fSendStudy, prim_server 4.13.01) for both send
+- Sending, by the destination's type, is one function (fSendStudy, prim_server 4.12.02) for both send
   paths.  A manual resend to an Archive destination now archives it (before, it was sent as DICOM),
   and a manual resend to a DICOM destination decrypts any encrypted files first.
 - Archive destinations honor "Encrypt on store?": No copies the files as they are; Yes, or never set,
@@ -115,45 +190,6 @@ archive_restore and key_request; step 11 is for the disk space guard.
   (binding) and 11 (the CLI) rewritten.
 - prim_server's signal handler checks the result of its write() to stderr, which was the one compiler
   warning in the build.
-- A study no longer stays in out_dir for good when a destination fails.  Once its last send ends (sent,
-  or given up after the destination's retries), it moves to sent_dir if any destination got it (or it had
-  no sends), and to the receiver's error_dir if every send failed.  A resend from the study page finds it
-  there (out_dir, then error_dir), and a resend from error_dir that works moves it on to sent_dir.  Each
-  retention pass also moves studies left in out_dir from before: ones with a failed send and nothing
-  still waiting, at least 10 minutes old.
-- A manual resend no longer stays queued for good when the study has no image rows: it is sent from
-  its folder (out_dir, error_dir, or where the send row points) like any other, and fails (retried,
-  then given up) only if no folder is found.  A resend to a destination of another organization, or
-  whose image lookup fails, also fails instead of waiting forever.
-- Retention never removes from a receiver's sent_dir that is also an Archive destination's folder: the
-  archive copies (<send_arc_dir>/<PUID>) look just like sent studies.  It logs a warning once and
-  skips that receiver.
-- The study page's Resend list (resend.php 1.05.01) shows each destination once.  Destinations belong to
-  a receiver, so the same one set up on two receivers was listed twice; rows with the same name and
-  target are now one, using the study's own receiver's row.  Two with the same name but different
-  targets are both listed, each with its receiver's name.
-- The disk space guard (it was in the old age.bash, and was lost when that went).  prim_server (4.14.00)
-  checks every 15 seconds each disk PRIMAL uses on this server: the receivers' folders, the active
-  Archive destinations' folders, /var/log/primal, and the database's when it is local.  The figure is
-  df's Use%.
-  - When any of them reaches disk_stop_pct (default 95), PRIMAL stops on this server.  It logs an ERROR
-    saying which disk, how full, and why.  Then the receivers' listeners are stopped and their folders
-    no longer read.  Processing, sending, requests (reprocess, tag edits, restores, key moves, HL7
-    intake) and retention all wait.  A send that waits doesn't use up a retry.  Everything starts again
-    once every disk is below disk_resume_pct (default 90).
-  - The Server Overview page (overview.php 1.00.02) has a "Keep running" override (config
-    disk_override), for when the space can't be freed at once.  It ends by itself once no disk is at the
-    stop level.
-  - Before that, from disk_prune_pct (default 80; 0 turns it off), retention removes the oldest sent
-    studies of a receiver whose sent folder is on that disk, until it is below the level.  It never
-    removes a study with a send still waiting, never touches error_dir, and never touches a receiver
-    kept forever.
-  - Every page shows a red box, with the disk and what waits, while PRIMAL is stopped, and an orange
-    one while it is overridden (functions.php 1.00.31).  The overview's Disk Space bars have a red line
-    at the stop level and a dashed one at the pruning level, and say what PRIMAL keeps on each disk.
-  - Database step 11 (db/011.sql 1.00.00, install.sql 1.10.00, DBVER 11, functions.php PRIMAL_DBVER 11)
-    adds the config rows disk_stop_pct, disk_resume_pct, disk_prune_pct and disk_override, and the
-    disk_status table that prim_server fills for the pages.
 - Tested on EL10 with SELinux enforcing:
   - Created a key from the install prompt.
   - Archived a study, removed it as retention would, then decrypted it from the study page (files
@@ -165,21 +201,8 @@ archive_restore and key_request; step 11 is for the disk space guard.
     and with No (9 plain DICOM files), then a restore from the plain copy (files identical).
   - primal_crypt: a whole archived study folder decrypted (identical) and a single file round trip,
     with the key here and with it on EL9; a wrong CA refused; a non-root user refused.
-  - A study with one failing and one working destination went to sent_dir; one whose only destination
-    failed went to error_dir, and a resend from there went to sent_dir; a study left in out_dir with a
-    failed send was moved to error_dir by the retention pass; a sent_dir that is an archive folder was
-    skipped with its warning; the Resend list showed a destination on two receivers once.
-  - A manual resend of a study with no image rows was sent from its folder (9 files) and moved to
-    sent_dir; one to another organization's destination failed, gave up and moved to error_dir.
-  - The disk space guard, with the stop level set below the disk's 16% to make it "full":
-    - PRIMAL stopped, logging the ERROR and why; the receiver's listener was stopped.
-    - A send queued meanwhile waited with its retries untouched.
-    - The pages showed the red box and the overview the "Keep running" button.
-    - Keep running started the listener again and the send went.
-    - Setting the stop level back to 95% ended the override by itself.
-    - Early pruning removed the oldest sent studies and kept the one with a send waiting.
   - No SELinux denials.
-  EL9 was upgraded to DBVER 10 the same way, and then to DBVER 11 with prim_server 4.14.00.
+  EL9 was upgraded to DBVER 10 the same way.
 
 ## 5.04.01 (2026-12-14)
 
