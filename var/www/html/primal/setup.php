@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.33
-	//2026-12-15
+	//Version 1.01.00
+	//2026-12-18
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -9,11 +9,38 @@
     header( "Pragma: no-cache" );
     require_once('config.php');
     require_once('functions.php');
+//The page's view (?action=Rec, Rule, Dest, defaults...); none is the receiver table.
+$_GET['action'] = (string)($_GET['action'] ?? '');
 
-if ($_SESSION['active'] != '1')
-{
-    header("Location: login.php");
-    exit();
+fRequireLevel(PRIMAL_SETUP_LEVEL);
+//The receiver, rule and destination in a link, and the ids a form sends, are whole numbers (-1: a new receiver).
+foreach(array('rec', 'rule', 'dest') as $strIdArg) {
+	if(isset($_GET[$strIdArg])) {
+		$_GET[$strIdArg] = (string)(int)$_GET[$strIdArg];
+	}
+}
+foreach(array('conf_rec_id', 'conf_proc_id', 'conf_send_id') as $strIdArg) {
+	if(isset($_POST[$strIdArg])) {
+		$_POST[$strIdArg] = (string)(int)$_POST[$strIdArg];
+	}
+}
+//Text from the database, for the page.
+function fSH($strValue) {
+	return htmlspecialchars((string)$strValue, ENT_QUOTES);
+}
+//Saves the form's fields ($arrCols, each from $_POST) as query parameters: $strStart is "INSERT INTO t" or
+//"UPDATE t", and an UPDATE names the row by its id column.
+function fSetupSave($conn, $strStart, $arrCols, $strWhereCol = '', $intWhere = 0) {
+	$arrSet = array();
+	$arrVals = array();
+	foreach($arrCols as $strCol) {
+		$arrSet[] = $strCol . ' = ?';
+		$arrVals[] = (string)($_POST[$strCol] ?? '');
+	}
+	$strQuery = $strStart . ' SET ' . implode(', ', $arrSet) . ($strWhereCol != '' ? ' WHERE ' . $strWhereCol . ' = ' . (int)$intWhere . ' LIMIT 1' : '');
+	$stmt = mysqli_prepare($conn, $strQuery);
+	mysqli_stmt_bind_param($stmt, str_repeat('s', count($arrVals)), ...$arrVals);
+	return mysqli_stmt_execute($stmt);
 }
 
 $arrFiles = is_dir(PRIMAL_SCRIPTS) ? scandir(PRIMAL_SCRIPTS) : array();
@@ -274,35 +301,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			echo $strServerError;
 			exit();
 		}
-		$strQuery = "INSERT INTO conf_rec SET ";
-		$strQuery .= "conf_name = '" . $_POST['conf_name'] . "', ";
-		$strQuery .= "conf_server = '" . $_POST['conf_server'] . "', ";
-		$strQuery .= "rec_type = '" . $_POST['rec_type'] . "', ";
-		$strQuery .= "rec_port = '" . $_POST['rec_port'] . "', ";
-		$strQuery .= "rec_dir = '" . $_POST['rec_dir'] . "', ";
-		$strQuery .= "rec_log_full_path = '" . $_POST['rec_log_full_path'] . "', ";
-		$strQuery .= "rec_log_level = '" . $_POST['rec_log_level'] . "', ";
-		$strQuery .= "rec_aet = '" . $_POST['rec_aet'] . "', ";
-		$strQuery .= "rec_time_out = '" . $_POST['rec_time_out'] . "', ";
-		$strQuery .= "proc_dir = '" . $_POST['proc_dir'] . "', ";
-		$strQuery .= "proc_log_full_path = '" . $_POST['proc_log_full_path'] . "', ";
-		$strQuery .= "out_dir = '" . $_POST['out_dir'] . "', ";
-		$strQuery .= "out_log_full_path = '" . $_POST['out_log_full_path'] . "', ";
-		$strQuery .= "sent_dir = '" . $_POST['sent_dir'] . "', ";
-		$strQuery .= "hold_dir = '" . $_POST['hold_dir'] . "', ";
-		$strQuery .= "error_dir = '" . $_POST['error_dir'] . "', ";
-		$strQuery .= "dupe = '" . $_POST['dupe'] . "', ";
-		$strQuery .= "rec_comp_level = '" . $_POST['rec_comp_level'] . "', ";
-		$strQuery .= "pass_through = '" . $_POST['pass_through'] . "', ";
-		$strQuery .= "ret_period = '" . $_POST['ret_period'] . "', ";
-		$strQuery .= "active = '" . $_POST['active'] . "';";
-
-		$result = mysqli_query($conn, $strQuery);
+		$result = fSetupSave($conn, "INSERT INTO conf_rec", array('conf_name', 'conf_server', 'rec_type', 'rec_port', 'rec_dir', 'rec_log_full_path', 'rec_log_level', 'rec_aet', 'rec_time_out', 'proc_dir', 'proc_log_full_path', 'out_dir', 'out_log_full_path', 'sent_dir', 'hold_dir', 'error_dir', 'dupe', 'rec_comp_level', 'pass_through', 'ret_period', 'active'));
 		if($result) {
 			header("Location: setup.php");
 		} else {
-			echo "Error adding record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
+			echo "Error adding record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
 			exit();
 		}
 	} elseif(isset($_POST['btnUpdate'])) {
@@ -379,72 +382,34 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			echo "Error:  Invalid input for retention period...<br>";
 			exit();
 		}
-		$strQuery = "UPDATE conf_rec SET ";
-		$strQuery .= "conf_name = '" . $_POST['conf_name'] . "', ";
-		$strQuery .= "conf_server = '" . $_POST['conf_server'] . "', ";
-		$strQuery .= "rec_type = '" . $_POST['rec_type'] . "', ";
-		$strQuery .= "rec_port = '" . $_POST['rec_port'] . "', ";
-		$strQuery .= "rec_dir = '" . $_POST['rec_dir'] . "', ";
-		$strQuery .= "rec_log_full_path = '" . $_POST['rec_log_full_path'] . "', ";
-		$strQuery .= "rec_log_level = '" . $_POST['rec_log_level'] . "', ";
-		$strQuery .= "rec_aet = '" . $_POST['rec_aet'] . "', ";
-		$strQuery .= "rec_time_out = '" . $_POST['rec_time_out'] . "', ";
-		$strQuery .= "proc_dir = '" . $_POST['proc_dir'] . "', ";
-		$strQuery .= "proc_log_full_path = '" . $_POST['proc_log_full_path'] . "', ";
-		$strQuery .= "out_dir = '" . $_POST['out_dir'] . "', ";
-		$strQuery .= "out_log_full_path = '" . $_POST['out_log_full_path'] . "', ";
-		$strQuery .= "sent_dir = '" . $_POST['sent_dir'] . "', ";
-		$strQuery .= "hold_dir = '" . $_POST['hold_dir'] . "', ";
-		$strQuery .= "error_dir = '" . $_POST['error_dir'] . "', ";
-		$strQuery .= "dupe = '" . $_POST['dupe'] . "', ";
-		$strQuery .= "rec_comp_level = '" . $_POST['rec_comp_level'] . "', ";
-		$strQuery .= "pass_through = '" . $_POST['pass_through'] . "', ";
-		$strQuery .= "ret_period = '" . $_POST['ret_period'] . "', ";
-		$strQuery .= "active = '" . $_POST['active'] . "' ";
-		$strQuery .= "WHERE conf_rec_id = " . $_POST['conf_rec_id'] . " limit 1;";
-
-		$result = mysqli_query($conn, $strQuery);
+		$result = fSetupSave($conn, "UPDATE conf_rec", array('conf_name', 'conf_server', 'rec_type', 'rec_port', 'rec_dir', 'rec_log_full_path', 'rec_log_level', 'rec_aet', 'rec_time_out', 'proc_dir', 'proc_log_full_path', 'out_dir', 'out_log_full_path', 'sent_dir', 'hold_dir', 'error_dir', 'dupe', 'rec_comp_level', 'pass_through', 'ret_period', 'active'), 'conf_rec_id', $_POST['conf_rec_id']);
 		if($result) {
 			header("Location: setup.php");
 		} else {
-			echo "Error updating record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
+			echo "Error updating record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
 			exit();
 		}
 	} elseif(isset($_POST['btnDeleteRY'])) {
-		$strQuery = "DELETE FROM conf_rec WHERE conf_rec_id = " . $_POST['conf_rec_id'] . " limit 1;";
+		$strQuery = "DELETE FROM conf_rec WHERE conf_rec_id = " . (int)$_POST['conf_rec_id'] . " limit 1;";
 		$result = mysqli_query($conn, $strQuery);
 		if($result) {
-			$strQuery = "DELETE FROM conf_proc WHERE conf_rec_id = " . $_POST['conf_rec_id'] . ";";
+			$strQuery = "DELETE FROM conf_proc WHERE conf_rec_id = " . (int)$_POST['conf_rec_id'] . ";";
 			$result = mysqli_query($conn, $strQuery);
 			if($result) {
-				$strQuery = "DELETE FROM conf_send WHERE conf_rec_id = " . $_POST['conf_rec_id'] . ";";
+				$strQuery = "DELETE FROM conf_send WHERE conf_rec_id = " . (int)$_POST['conf_rec_id'] . ";";
 				$result = mysqli_query($conn, $strQuery);
 				if($result) {
 					header("Location: setup.php");
 				} else {
-					echo "Error deleting record: " . mysqli_error($conn) . "<br>";
-					echo "Query = " . $strQuery . "<br>";
+					echo "Error deleting record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
 					exit();
 				}
 			} else {
-				echo "Error deleting record: " . mysqli_error($conn) . "<br>";
-				echo "Query = " . $strQuery . "<br>";
+				echo "Error deleting record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
 				exit();
 			}
 		} else {
-			echo "Error deleting record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
-			exit();
-		}
-	} elseif(isset($_POST['btnDeleteRY'])) {
-		$strQuery = "DELETE FROM conf_rec WHERE conf_rec_id = " . $_POST['conf_rec_id'] . " limit 1;";
-		$result = mysqli_query($conn, $strQuery);
-		if($result) {
-			header("Location: setup.php");
-		} else {
-			echo "Error deleting record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
+			echo "Error deleting record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
 			exit();
 		}
 	} elseif(isset($_POST['btnAddR']) || isset($_POST['btnUpdateR'])) {
@@ -463,13 +428,12 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			exit();
 		}
 	} elseif(isset($_POST['btnDeleteR'])) {
-		$strQuery = "DELETE FROM conf_proc WHERE conf_proc_id = " . $_POST['conf_proc_id'] . " limit 1;";
+		$strQuery = "DELETE FROM conf_proc WHERE conf_proc_id = " . (int)$_POST['conf_proc_id'] . " limit 1;";
 		$result = mysqli_query($conn, $strQuery);
 		if($result) {
 			header("Location: setup.php");
 		} else {
-			echo "Error deleting record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
+			echo "Error deleting record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
 			exit();
 		}
 	} elseif(isset($_POST['btnMoveRule'])) {
@@ -511,28 +475,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			echo "Error:  Invalid input for destination Name...<br>";
 			exit();
 		}
-		$strQuery = "INSERT INTO conf_send SET ";
-		$strQuery .= "conf_rec_id = '" . $_POST['conf_rec_id'] . "', ";
-		$strQuery .= "send_name = '" . $_POST['send_name'] . "', ";
-		$strQuery .= "send_aet = '" . $_POST['send_aet'] . "', ";
-		$strQuery .= "send_aec = '" . $_POST['send_aec'] . "', ";
-		$strQuery .= "send_hip = '" . $_POST['send_hip'] . "', ";
-		$strQuery .= "send_type = '" . $_POST['send_type'] . "', ";
-		$strQuery .= "send_arc_dir = '" . $_POST['send_arc_dir'] . "', ";
-		$strQuery .= "send_encrypt = '" . $_POST['send_encrypt'] . "', ";
-		$strQuery .= "send_port = '" . $_POST['send_port'] . "', ";
-		$strQuery .= "send_time_out = '" . $_POST['send_time_out'] . "', ";
-		$strQuery .= "send_comp_level = '" . $_POST['send_comp_level'] . "', ";
-		$strQuery .= "send_retry = '" . $_POST['send_retry'] . "', ";
-		$strQuery .= "send_username = '" . $_POST['send_username'] . "', ";
-		$strQuery .= "send_password = '" . $_POST['send_password'] . "', ";
-		$strQuery .= "active = '" . $_POST['active'] . "';";
-		$result = mysqli_query($conn, $strQuery);
+		$result = fSetupSave($conn, "INSERT INTO conf_send", array('conf_rec_id', 'send_name', 'send_aet', 'send_aec', 'send_hip', 'send_type', 'send_arc_dir', 'send_encrypt', 'send_port', 'send_time_out', 'send_comp_level', 'send_retry', 'send_username', 'send_password', 'active'));
 		if($result) {
 			header("Location: setup.php");
 		} else {
-			echo "Error adding record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
+			echo "Error adding record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
 			exit();
 		}
 	} elseif(isset($_POST['btnUpdateD'])) {
@@ -541,40 +488,20 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			echo "Error:  Invalid input for destination Name...<br>";
 			exit();
 		}
-		$strQuery = "UPDATE conf_send SET ";
-		$strQuery .= "send_name = '" . $_POST['send_name'] . "', ";
-		$strQuery .= "send_aet = '" . $_POST['send_aet'] . "', ";
-		$strQuery .= "send_org = '" . $_POST['send_org'] . "', ";
-		$strQuery .= "send_aec = '" . $_POST['send_aec'] . "', ";
-		$strQuery .= "send_hip = '" . $_POST['send_hip'] . "', ";
-		$strQuery .= "send_type = '" . $_POST['send_type'] . "', ";
-		$strQuery .= "send_arc_dir = '" . $_POST['send_arc_dir'] . "', ";
-		$strQuery .= "send_encrypt = '" . $_POST['send_encrypt'] . "', ";
-		$strQuery .= "send_port = '" . $_POST['send_port'] . "', ";
-		$strQuery .= "send_time_out = '" . $_POST['send_time_out'] . "', ";
-		$strQuery .= "send_comp_level = '" . $_POST['send_comp_level'] . "', ";
-		$strQuery .= "send_retry = '" . $_POST['send_retry'] . "', ";
-		$strQuery .= "send_username = '" . $_POST['send_username'] . "', ";
-		$strQuery .= "send_password = '" . $_POST['send_password'] . "', ";
-		$strQuery .= "active = '" . $_POST['active'] . "' ";
-		$strQuery .= "WHERE conf_send_id = '" . $_POST['conf_send_id'] . "' limit 1;";
-
-		$result = mysqli_query($conn, $strQuery);
+		$result = fSetupSave($conn, "UPDATE conf_send", array('send_name', 'send_aet', 'send_org', 'send_aec', 'send_hip', 'send_type', 'send_arc_dir', 'send_encrypt', 'send_port', 'send_time_out', 'send_comp_level', 'send_retry', 'send_username', 'send_password', 'active'), 'conf_send_id', $_POST['conf_send_id']);
 		if($result) {
 			header("Location: setup.php");
 		} else {
-			echo "Error updating record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
+			echo "Error updating record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
 			exit();
 		}
 	} elseif(isset($_POST['btnDeleteD'])) {
-		$strQuery = "DELETE FROM conf_send WHERE conf_send_id = " . $_POST['conf_send_id'] . " limit 1;";
+		$strQuery = "DELETE FROM conf_send WHERE conf_send_id = " . (int)$_POST['conf_send_id'] . " limit 1;";
 		$result = mysqli_query($conn, $strQuery);
 		if($result) {
 			header("Location: setup.php");
 		} else {
-			echo "Error deleting record: " . mysqli_error($conn) . "<br>";
-			echo "Query = " . $strQuery . "<br>";
+			echo "Error deleting record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
 			exit();
 		}
 	} elseif(isset($_POST['btnReset'])) {
@@ -599,32 +526,35 @@ if((int)($_SESSION['login_sec_level'] ?? 0) >= 254) {
 	echo '<H3><a href="setup_key.php">Encryption Key (where it is, moving it to a key server)</a></H3>';
 }
 echo '<H3><a href="changelog.php">Change Log (what changed in each version)</a></H3>';
-if($_GET['action'] != 'defaults') {
-	echo '<H3><a href="setup.php?action=defaults">Modify Default Settings</a></H3>';
-} else {
-	echo '<H3><a href="setup.php">Normal</a></H3>';
-}
 
 if((!isset($_GET['rec'])) && (!isset($_GET['rule'])) && (!isset($_GET['dest']))) {
 	$arrRec = [];
-	echo '<table style="margin-right:auto;margin-left:0px;border="1">';
+	//The table, with the receiver buttons ($strRecButtons) beside it, lined up with the receiver boxes.
+	echo '<div class="setupgrid"><table>';
 	if($_GET['action'] == 'defaults') {
 		$strQuery = "SELECT * FROM conf_rec WHERE conf_name = \"!Global!\";";
 		$result = mysqli_query($conn, $strQuery);
 		$row = mysqli_fetch_assoc($result);
 		array_push($arrRec, $row['conf_rec_id']);
-		echo '<tr><td><div id="rec" class="fill"><br><br><a href="/primal/setup.php?action=Rec&rec=' . $row['conf_rec_id'] . '">' . $row['conf_name'] . '</a></div></td>';
+		echo '<tr><td><div id="rec" class="fill"><br><br><a href="/primal/setup.php?action=Rec&rec=' . (int)$row['conf_rec_id'] . '">' . fSH($row['conf_name']) . '</a></div></td></tr>';
+		//Back to the receivers.
+		$strRecButtons = '<a class="button" href="setup.php" title="Back to the receivers">Back</a>';
 	} else {
 		$strQuery = "SELECT * FROM conf_rec WHERE conf_name != \"!Global!\";";
 		$result = mysqli_query($conn, $strQuery);
 		$intNumRows = mysqli_num_rows($result);
+		echo '<tr>';
 		while($row = mysqli_fetch_assoc($result)) {
 			$intLC=1;
 			array_push($arrRec, $row['conf_rec_id']);
-			echo '<td><div id="rec" class="fill"><br><br><a href="/primal/setup.php?action=Rec&rec=' . $row['conf_rec_id'] . '">' . $row['conf_name'] . '</a></div></td>';
+			echo '<td><div id="rec" class="fill"><br><br><a href="/primal/setup.php?action=Rec&rec=' . (int)$row['conf_rec_id'] . '">' . fSH($row['conf_name']) . '</a></div></td>';
 		}
-		array_push($arrRec, "0");
-		echo '<td><div id="rec" class="fill"><br><br><a href="/primal/setup.php?action=Rec&rec=-1">Add Receiver</a></div></td></tr>';
+		echo '</tr>';
+		//Beside the receivers: + adds a receiver; Defaults opens the settings new receivers start with (the
+		//!Global! receiver).  (There used to be a whole column here, for a receiver 0 that doesn't exist: rules
+		//and destinations added in it never ran.)
+		$strRecButtons = '<a class="button round" href="/primal/setup.php?action=Rec&rec=-1" title="Add Receiver">+</a>'
+			. '<a class="button round letter" href="setup.php?action=defaults" title="Defaults: the settings new receivers start with">D</a>';
 	}
 	//A short row of down arrows between the receivers, their rules and their destinations: the way the
 	//studies go (tr.flow in default.css).
@@ -689,12 +619,13 @@ if((!isset($_GET['rec'])) && (!isset($_GET['rule'])) && (!isset($_GET['dest'])))
 		$result = mysqli_query($conn, $strQuery);
 		echo '<td><div id="rec" class="fill"><br><br>';
 		while($row = mysqli_fetch_assoc($result)) {
-			echo '<a href="/primal/setup.php?action=Dest&rec=' . $rec . '&dest=' . $row['conf_send_id'] . '">' . $row['send_name'] . '</a><br>';
+			echo '<a href="/primal/setup.php?action=Dest&rec=' . $rec . '&dest=' . (int)$row['conf_send_id'] . '">' . fSH($row['send_name']) . '</a><br>';
 		}
 		echo '<div id="rec"><a href="/primal/setup.php?action=Dest&rec=' . $rec . '&dest=0">Add Destination</a></div></td>';
 	}
 	echo "</tr>";
 	echo "</table>";
+	echo '<div class="recadd">' . $strRecButtons . '</div></div>';
 }
 if($_GET['action'] == 'Rec') {
 	if(isset($_GET['rec'])) {
@@ -709,14 +640,14 @@ if($_GET['action'] == 'Rec') {
 		if($_GET['rec'] == "-1") {
 			echo '<input type="hidden" name="conf_rec_id" value ="-1" />';
 		} else {
-			echo '<input type="hidden" name="conf_rec_id" value ="' . $row["conf_rec_id"] . '" />';
+			echo '<input type="hidden" name="conf_rec_id" value ="' . fSH($row["conf_rec_id"]) . '" />';
 		}
 		echo '<table border="1">';
 		echo '<tr><td>' . 'Config Name:</td>';
 		if($_GET['rec'] == "-1") {
 			echo '<td><input type="text" name="conf_name" value ="New Receiver" /></td></tr>';
 		} else {
-			echo '<td><input type="text" name="conf_name" value ="' . $row["conf_name"] . '" /></td></tr>';
+			echo '<td><input type="text" name="conf_name" value ="' . fSH($row["conf_name"]) . '" /></td></tr>';
 		}
 		echo '<tr><td>' . 'PRIMAL server' . '</td>';
 		echo '<td>' . fServerSelect($conn, $row["conf_server"] ?? '') . '</td></tr>';
@@ -728,12 +659,12 @@ if($_GET['action'] == 'Rec') {
 		if($_GET['rec'] == "-1") {
 			echo '<td><input type="text" name="rec_port" value ="0" /></td></tr>';
 		} else {
-			echo '<td><input type="text" name="rec_port" value ="' . $row["rec_port"] . '" /></td></tr>';
+			echo '<td><input type="text" name="rec_port" value ="' . fSH($row["rec_port"]) . '" /></td></tr>';
 		}
 		echo '<tr><td>' . 'Absolute directory path for receiver data' . '</td>';
-		echo '<td><input type="text" name="rec_dir" value ="' . $row["rec_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="rec_dir" value ="' . fSH($row["rec_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for receiver logs' . '</td>';
-		echo '<td><input type="text" name="rec_log_full_path" value ="' . $row["rec_log_full_path"] . '" /></td></tr>';
+		echo '<td><input type="text" name="rec_log_full_path" value ="' . fSH($row["rec_log_full_path"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="rec_log_level">Log Level:</label></td><td>';
 		echo '<select name="rec_log_level" id="rec_log_level">';
 		echo '<option value="fatal">fatal</option>';
@@ -744,23 +675,23 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="trace">trace</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'AET' . '</td>';
-		echo '<td><input type="text" name="rec_aet" value ="' . $row["rec_aet"] . '" /></td></tr>';
+		echo '<td><input type="text" name="rec_aet" value ="' . fSH($row["rec_aet"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Time Out (seconds)' . '</td>';
-		echo '<td><input type="text" name="rec_time_out" value ="' . $row["rec_time_out"] . '" /></td></tr>';
+		echo '<td><input type="text" name="rec_time_out" value ="' . fSH($row["rec_time_out"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for moving data to for processing' . '</td>';
-		echo '<td><input type="text" name="proc_dir" value ="' . $row["proc_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_dir" value ="' . fSH($row["proc_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for processing logs' . '</td>';
-		echo '<td><input type="text" name="proc_log_full_path" value ="' . $row["proc_log_full_path"] . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_log_full_path" value ="' . fSH($row["proc_log_full_path"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for moving outging data to' . '</td>';
-		echo '<td><input type="text" name="out_dir" value ="' . $row["out_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="out_dir" value ="' . fSH($row["out_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for outgoing logs' . '</td>';
-		echo '<td><input type="text" name="out_log_full_path" value ="' . $row["out_log_full_path"] . '" /></td></tr>';
+		echo '<td><input type="text" name="out_log_full_path" value ="' . fSH($row["out_log_full_path"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for sent files' . '</td>';
-		echo '<td><input type="text" name="sent_dir" value ="' . $row["sent_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="sent_dir" value ="' . fSH($row["sent_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for held files' . '</td>';
-		echo '<td><input type="text" name="hold_dir" value ="' . $row["hold_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="hold_dir" value ="' . fSH($row["hold_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for errored files' . '</td>';
-		echo '<td><input type="text" name="error_dir" value ="' . $row["error_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="error_dir" value ="' . fSH($row["error_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="dupe">Deduplication (WARNING!  This is a CPU hog):</label></td><td>';
 		echo '<select name="dupe" id="dupe">';
 		echo '<option value="1">Yes</option>';
@@ -784,7 +715,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="2" selected><b>No</b></option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Store sent files (minutes, 0=dont store, -1=store forever)' . '</td>';
-		echo '<td><input type="text" name="ret_period" value ="' . $row["ret_period"] . '" /></td></tr>';
+		echo '<td><input type="text" name="ret_period" value ="' . fSH($row["ret_period"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="active">Active?:</label></td><td>';
 		echo '<select name="active" id="active" default=1>';
 		echo '<option value="1"><b>Yes</b></option>';
@@ -898,9 +829,9 @@ if($_GET['action'] == 'Rec') {
 		$result = mysqli_query($conn, $strQuery);
 		$row = mysqli_fetch_assoc($result);
 		echo '<form action="setup.php" method="post">';
-		echo '<input type="hidden" name="conf_rec_id" value ="' . $row["conf_rec_id"] . '" />';
+		echo '<input type="hidden" name="conf_rec_id" value ="' . fSH($row["conf_rec_id"]) . '" />';
 		echo '<input type="hidden" name="conf_proc_id" value ="' . $_GET['rule'] . '" />';
-		echo '<input type="hidden" name="proc_result" id="proc_result" value ="' . $row["proc_tag"] . '" />';
+		echo '<input type="hidden" name="proc_result" id="proc_result" value ="' . fSH($row["proc_tag"]) . '" />';
 		echo '<table border="1">';
 		echo '<tr><td>' . 'Rule Name:</td>';
 		echo '<td><input type="text" name="proc_name" value="' . htmlspecialchars($row["proc_name"], ENT_QUOTES) . '" /></td></tr>';
@@ -947,13 +878,13 @@ if($_GET['action'] == 'Rec') {
 			echo '<td><span id="proc_tag1"><input type="text" name="proc_tag" value="' . htmlspecialchars($row["proc_tag"], ENT_QUOTES) . '"></span></td></tr>';
 		} elseif ($row["proc_type"] == "date") {
 			echo '<tr><td>' . '<span id="heading">Date:</span></td>';
-			echo '<td><span id="proc_tag1"><input type="date" name="proc_tag" value="' . $row["proc_tag"] . '"></span></td></tr>';
+			echo '<td><span id="proc_tag1"><input type="date" name="proc_tag" value="' . fSH($row["proc_tag"]) . '"></span></td></tr>';
 		} elseif ($row["proc_type"] == "time") {
 			echo '<tr><td>' . '<span id="heading">Time:</span></td>';
-			echo '<td><span id="proc_tag1"><input type="time" name="proc_tag" value="' . $row["proc_tag"] . '"></span></td></tr>';
+			echo '<td><span id="proc_tag1"><input type="time" name="proc_tag" value="' . fSH($row["proc_tag"]) . '"></span></td></tr>';
 		} elseif ($row["proc_type"] == "datetime") {
 			echo '<tr><td>' . '<span id="heading">Date:</span></td>';
-			echo '<td><span id="proc_tag1"><input type="date" name="proc_tag" value="' . $row["proc_tag"] . '"></span></td></tr>';
+			echo '<td><span id="proc_tag1"><input type="date" name="proc_tag" value="' . fSH($row["proc_tag"]) . '"></span></td></tr>';
 			//echo '<tr><td>' . '<span id="heading">Time:</span></td>';
 			//echo '<td><span id="proc_tag1"><input type="text" name="proc_tag"></span></td></tr>';
 		} elseif ($row["proc_type"] == "script") {
@@ -1029,9 +960,9 @@ if($_GET['action'] == 'Rec') {
 		echo '<td><input type="text" name="proc_action_value" id="proc_action_value" value="' . htmlspecialchars($row["proc_action_value"], ENT_QUOTES) . '" /></td></tr>';
 		echo $strActionHint;
 		echo '<tr><td>' . 'Order:</td>';
-		echo '<td><input type="text" name="proc_order" value ="' . $row["proc_order"] . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_order" value ="' . fSH($row["proc_order"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Destination (0 for all):</td>';
-		echo '<td><input type="text" name="proc_dest" value ="' . $row["proc_dest"] . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_dest" value ="' . fSH($row["proc_dest"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="active">Active?:</label></td><td>';
 		//prim_server runs a rule only when active = 1.
 		echo '<select name="proc_active" id="proc_active" default=1>';
@@ -1120,19 +1051,19 @@ if($_GET['action'] == 'Rec') {
 		$result = mysqli_query($conn, $strQuery);
 		$row = mysqli_fetch_assoc($result);
 		echo '<form action="setup.php" method="post">';
-		echo '<input type="hidden" name="conf_rec_id" value ="' . $row["conf_rec_id"] . '" />';
+		echo '<input type="hidden" name="conf_rec_id" value ="' . fSH($row["conf_rec_id"]) . '" />';
 		echo '<input type="hidden" name="conf_send_id" value ="' . $_GET['dest'] . '" />';
 		echo '<table border="1">';
 		echo '<tr><td>' . 'Destination Name:</td>';
-		echo '<td><input type="text" name="send_name" value ="' . $row["send_name"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_name" value ="' . fSH($row["send_name"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Destination Org Code:</td>';
-		echo '<td><input type="text" name="send_org" value ="' . $row["send_org"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_org" value ="' . fSH($row["send_org"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Destination AET:</td>';
-		echo '<td><input type="text" name="send_aet" value ="' . $row["send_aet"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_aet" value ="' . fSH($row["send_aet"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Destination AEC:</td>';
-		echo '<td><input type="text" name="send_aec" value ="' . $row["send_aec"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_aec" value ="' . fSH($row["send_aec"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Destination Hostname or IP:</td>';
-		echo '<td><input type="text" name="send_hip" value ="' . $row["send_hip"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_hip" value ="' . fSH($row["send_hip"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="send_type">Send Type:</label></td><td>';
 		echo '<select name="send_type" id="send_type">';
 		echo '<option value="1"';
@@ -1157,7 +1088,7 @@ if($_GET['action'] == 'Rec') {
 		echo '>Archive</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Directory Path for Archive:</td>';
-		echo '<td><input type="text" name="send_arc_dir" value ="' . $row["send_arc_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_arc_dir" value ="' . fSH($row["send_arc_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Encrypt on store? (Archive):</td><td>';
 		echo '<select name="send_encrypt" id="send_encrypt">';
 		echo '<option value="1"';
@@ -1172,9 +1103,9 @@ if($_GET['action'] == 'Rec') {
 		echo '>No</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Destination Port Number:</td>';
-		echo '<td><input type="text" name="send_port" value ="' . $row["send_port"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_port" value ="' . fSH($row["send_port"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Time Out (in seconds):</td>';
-		echo '<td><input type="text" name="send_time_out" value ="' . $row["send_time_out"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_time_out" value ="' . fSH($row["send_time_out"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="send_comp_level">Compression Level (lower is faster):</label></td><td>';
 		echo '<select name="send_comp_level" id="send_comp_level">';
 		echo '<option value="1"';
@@ -1224,11 +1155,11 @@ if($_GET['action'] == 'Rec') {
 		echo '>9</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Number of Retries:</td>';
-		echo '<td><input type="text" name="send_retry" value ="' . $row["send_retry"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_retry" value ="' . fSH($row["send_retry"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Username:</td>';
-		echo '<td><input type="text" name="send_username" value ="' . $row["send_username"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_username" value ="' . fSH($row["send_username"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Password:</td>';
-		echo '<td><input type="text" name="send_password" value ="' . $row["send_password"] . '" /></td></tr>';
+		echo '<td><input type="text" name="send_password" value ="' . fSH($row["send_password"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="active">Active?:</label></td><td>';
 		echo '<select name="active" id="active" default=1>';
 		echo '<option value="1"';
@@ -1326,7 +1257,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<form action="setup.php" method="post">';
 		echo '<table border="1">';
 		echo '<tr><td>' . 'Config Name:</td>';
-		echo '<td><input type="text" name="conf_name" value ="' . $row["conf_name"] . '" /></td></tr>';
+		echo '<td><input type="text" name="conf_name" value ="' . fSH($row["conf_name"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'PRIMAL server' . '</td>';
 		echo '<td>' . fServerSelect($conn, $row["conf_server"] ?? '') . '</td></tr>';
 		echo '<tr><td>' . '<label for="rec_type">Receiver Type:</label></td><td>';
@@ -1334,11 +1265,11 @@ if($_GET['action'] == 'Rec') {
 		echo fRecTypeOptions($row["rec_type"] ?? "1");
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Port number to listen on (DICOM type only)' . '</td>';
-		echo '<td><input type="text" name="rec_port" value ="' . $row["rec_port"] . '" /></td></tr>';
+		echo '<td><input type="text" name="rec_port" value ="' . fSH($row["rec_port"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for receiver data' . '</td>';
-		echo '<td><input type="text" name="rec_dir" value ="' . $row["rec_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="rec_dir" value ="' . fSH($row["rec_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for receiver logs' . '</td>';
-		echo '<td><input type="text" name="rec_log_full_path" value ="' . $row["rec_log_full_path"] . '" /></td></tr>';
+		echo '<td><input type="text" name="rec_log_full_path" value ="' . fSH($row["rec_log_full_path"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="rec_log_level">Log Level:</label></td><td>';
 		echo '<select name="rec_log_level" id="rec_log_level">';
 		echo '<option value="fatal">fatal</option>';
@@ -1349,23 +1280,23 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="trace">trace</option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'AET' . '</td>';
-		echo '<td><input type="text" name="rec_aet" value ="' . $row["rec_aet"] . '" /></td></tr>';
+		echo '<td><input type="text" name="rec_aet" value ="' . fSH($row["rec_aet"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Time Out' . '</td>';
 		echo '<td><input type="text" name="rec_time_out" value ="' . $_SESSION["rec_time_out"] . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for moving data to for processing' . '</td>';
-		echo '<td><input type="text" name="proc_dir" value ="' . $row["proc_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_dir" value ="' . fSH($row["proc_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for processing logs' . '</td>';
-		echo '<td><input type="text" name="proc_log_full_path" value ="' . $row["proc_log_full_path"] . '" /></td></tr>';
+		echo '<td><input type="text" name="proc_log_full_path" value ="' . fSH($row["proc_log_full_path"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for moving outging data to' . '</td>';
-		echo '<td><input type="text" name="out_dir" value ="' . $row["out_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="out_dir" value ="' . fSH($row["out_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for outgoing logs' . '</td>';
-		echo '<td><input type="text" name="out_log_full_path" value ="' . $row["out_log_full_path"] . '" /></td></tr>';
+		echo '<td><input type="text" name="out_log_full_path" value ="' . fSH($row["out_log_full_path"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for sent files' . '</td>';
-		echo '<td><input type="text" name="sent_dir" value ="' . $row["sent_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="sent_dir" value ="' . fSH($row["sent_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for held files' . '</td>';
-		echo '<td><input type="text" name="hold_dir" value ="' . $row["hold_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="hold_dir" value ="' . fSH($row["hold_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Absolute directory path for errored files' . '</td>';
-		echo '<td><input type="text" name="error_dir" value ="' . $row["error_dir"] . '" /></td></tr>';
+		echo '<td><input type="text" name="error_dir" value ="' . fSH($row["error_dir"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="dupe">Deduplication (WARNING!  This is a CPU hog):</label></td><td>';
 		echo '<select name="dupe" id="dupe">';
 		echo '<option value="1">Yes</option>';
@@ -1389,7 +1320,7 @@ if($_GET['action'] == 'Rec') {
 		echo '<option value="2" selected><b>No</b></option>';
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Minutes to store sent files' . '</td>';
-		echo '<td><input type="text" name="ret_period" value ="' . $row["ret_period"] . '" /></td></tr>';
+		echo '<td><input type="text" name="ret_period" value ="' . fSH($row["ret_period"]) . '" /></td></tr>';
 		echo '<tr><td>' . '<label for="active">Active?:</label></td><td>';
 		echo '<select name="active" id="active" default=1>';
 		echo '<option value="1"><b>Yes</b></option>';
@@ -1498,10 +1429,10 @@ function fSaveRule($conn, $intRuleId, $arrPost) {
 function fValidateInput($intType, $strUserInput) {
 	if($intType == 1) {
 		if(!preg_match("/^[a-zA-Z0-9_ \[\]\(\)\-\_\*\^]*$/", $strUserInput)) { // Alpha numeric
-			$strErrMsg = "Invalid input:  " . $strUserInput . "<br>";
+			$strErrMsg = "Invalid input:  " . htmlspecialchars((string)$strUserInput) . "<br>";
 			return 1;
 		} elseif($strUserInput == "!Global!") {
-			$strErrMsg = "Invalid input:  " . $strUserInput . ".  !Global! is a reserved name.<br>";
+			$strErrMsg = "Invalid input:  " . htmlspecialchars((string)$strUserInput) . ".  !Global! is a reserved name.<br>";
 			return 1;
 		} else {
 			return 0;
@@ -1567,15 +1498,5 @@ function fValidateInput($intType, $strUserInput) {
 			}
 		}
 	}
-}
-
-function pingAddress($ip) {
-    $pingresult = exec("/bin/ping -n 3 $ip", $outcome, $status);
-    if (0 == $status) {
-        $status = "alive";
-    } else {
-        $status = "dead";
-    }
-    echo "The IP address, $ip, is  ".$status;
 }
 ?>

@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.04
-	//2026-12-15
+	//Version 1.01.05
+	//2026-12-18
 	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
 	//and study-list columns.
     session_start();
@@ -15,6 +15,12 @@
 if ($_SESSION['active'] != '1')
 {
     header("Location: login.php");
+    exit();
+}
+//Editing users (and setting their passwords, password.php) is for Setup's level, 250 and up.
+if ((int)($_SESSION['login_sec_level'] ?? 0) < 250)
+{
+    header("Location: index.php");
     exit();
 }
 if (isset($_SESSION['obj']) || isset($_SESSION['obj1']))
@@ -89,6 +95,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	} else {
 		$_POST['add_page_size'] = fPageSizeInput($_POST['add_page_size'] ?? '');
 	}
+	if(fSessionTimeoutInput($_POST['add_session_timeout'] ?? '') === null) {
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Timeout must be 0 (never) or a number of minutes up to " . PRIMAL_SESSION_TIMEOUT_MAX . ".<br>";
+	} else {
+		$_POST['add_session_timeout'] = fSessionTimeoutInput($_POST['add_session_timeout'] ?? '');
+	}
     if($has_migration > 0) {
         if(isset($_POST['access_migration'])) {
             $_POST['access_migration'] = 1;
@@ -127,6 +138,16 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	}
 	if(!isset($_SESSION['orig_loginid'])) {
 		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Open the user from the Setup page first.<br>";
+	} else {
+		//The user being changed may not be above your own level (opening one shows an error, but the form could
+		//still be sent).
+		$stmt = $conn->prepare("SELECT login_sec_level FROM user WHERE loginid = ?");
+		$stmt->bind_param("s", $_SESSION['orig_loginid']);
+		$stmt->execute();
+		$rowOrig = $stmt->get_result()->fetch_assoc();
+		if(!$rowOrig || (int)$rowOrig['login_sec_level'] > (int)$_SESSION['login_sec_level']) {
+			$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Cannot modify a user with more permissions than yourself.<br>";
+		}
 	}
 	if(!isset($_SESSION['add_error'])) {
 		if(isset($_POST["update"])) {
@@ -143,8 +164,13 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			}
 			$query = "update user set loginid = " . fQ($_POST['add_loginid']) . ", login_sec_level = " . (int)$_POST['add_login_sec_level'] . ", ";
 			$query .= "username = " . fQ($_POST["add_user_name"]) . ", active = " . (int)$_POST["add_active"] . ", page_size = ";
-			$query .= (int)$_POST['add_page_size'] . ", sec_bit = " . fQ($sec_bit);
+			$query .= (int)$_POST['add_page_size'] . ", sec_bit = " . fQ($sec_bit) . ", session_timeout = " . (int)$_POST['add_session_timeout'];
 			$query .= ", rec_sec = " . fQ($strRecAccess) . ", ad_user = " . (int)$_POST['add_ad_user'];
+			//Unlock: the account takes logins again now (a lockout after failed logins, functions.php).
+			if(isset($_POST['unlock'])) {
+				$query .= ", failed_logins = 0, locked_until = NULL";
+				write_to_log("User " . $_SESSION['orig_loginid'] . " unlocked by " . $_SESSION['loginid'] . ".");
+			}
 			$query .= " where loginid = " . fQ($_SESSION['orig_loginid']) . ";";
 			$result = $conn->query($query);
 		}
@@ -171,6 +197,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$_POST["add_user_name"] = $row['username'];
 		$_POST["add_active"] = $row['active'];
 		$_POST['add_ad_user'] = $row['ad_user'] ?? 0;
+		$_POST['add_session_timeout'] = (int)($row['session_timeout'] ?? PRIMAL_SESSION_TIMEOUT_DEFAULT);
 		$_POST['add_page_size'] = fPageSize($row['page_size']);   //What the study list uses (30 if never set).
 		$_POST['access_migration'] = substr($row['sec_bit'], 0, 1);
 		$_POST['add_send_legacy'] = substr($row['sec_bit'], 1, 1);
@@ -188,7 +215,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	if($_POST['add_login_sec_level'] > $_SESSION['login_sec_level']) {
 		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Cannot modify a user with more permissions than yourself.  Please try again...<br>";
 	}
-	if (isset($_GET["c"])) {
+	if (isset($_GET["c"]) && fColumnArgsOk()) {
 		if (isset($_GET["h"])) {
 			#If c and h are set, then we want to hide (or unhide) a column.
 			$query="update user_columns set column" . $_GET["c"] . "_Visible = '" . $_GET["h"] . "' where user_id = " . fQ($strEditID) . ";";
@@ -378,8 +405,22 @@ echo '<td>' . 'Active' . '</td>';
 echo '<td>' . '<input type="text" name="add_active" value="' . htmlspecialchars((string)($_POST["add_active"] ?? ''), ENT_QUOTES) . '" />' . '</td></tr>';
 echo '<td>' . 'Page Size' . '</td>';
 echo '<td>' . '<input type="text" name="add_page_size" value="' . htmlspecialchars((string)($_POST["add_page_size"] ?? ''), ENT_QUOTES) . '" />' . '</td></tr>';
+echo '<tr><td>' . 'Timeout (minutes)' . '</td>';
+echo '<td>' . '<input type="text" name="add_session_timeout" value="' . htmlspecialchars((string)($_POST["add_session_timeout"] ?? PRIMAL_SESSION_TIMEOUT_DEFAULT), ENT_QUOTES) . '" />' . '</td></tr>';
+echo '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>Minutes without activity before'
+	. ' the user is logged out; 0 never logs them out (for a screen that shows the study list or Server Overview all day).</small></div></td></tr>';
 echo '<tr><td>' . 'AD User' . '</td>';
 echo '<td><input type="checkbox" name="add_ad_user" value="1"' . ((($_POST['add_ad_user'] ?? 0) == 1) ? ' checked' : '') . ' />' . '</td></tr>';
+//Locked after too many failed logins: until when, and a box to unlock it.
+$stmt = $conn->prepare("SELECT locked_until, failed_logins FROM user WHERE loginid = ? AND locked_until > NOW()");
+$strLockID = (string)($_SESSION['orig_loginid'] ?? '');
+$stmt->bind_param("s", $strLockID);
+$stmt->execute();
+$rowLock = $stmt->get_result()->fetch_assoc();
+if($rowLock) {
+	echo '<tr><td>Locked until ' . htmlspecialchars((string)$rowLock['locked_until']) . '</td>';
+	echo '<td><label><input type="checkbox" name="unlock" value="1" /> Unlock</label></td></tr>';
+}
 if($has_migration > 0)
 {
     echo '<tr><td>' . 'Can access the Migration pages' . '</td>';
@@ -448,19 +489,19 @@ while ($lc3 <= count($ucolumns)) {
 		if ( $ucolumns[$lc4]["order"] == $lc3 ) {
 			echo '<tr>';
 			if ( $ucolumns[$lc4]["visible"] == 1) {
-				echo '<td>Hidden: ' . $ucolumns[$lc4]["name"] . '</td>';
-				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '">Unhide</a></td>';
+				echo '<td>Hidden: ' . htmlspecialchars((string)$ucolumns[$lc4]["name"]) . '</td>';
+				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '&amp;' . fCsrfUrl() . '">Unhide</a></td>';
 			} else {
-				echo '<td>' . $ucolumns[$lc4]["name"] . '</td>';
-				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '">Hide</a></td>';
+				echo '<td>' . htmlspecialchars((string)$ucolumns[$lc4]["name"]) . '</td>';
+				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '&amp;' . fCsrfUrl() . '">Hide</a></td>';
 			}
 			if ($lc3 > 1) {
-				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=u">Up</a></td>';
+				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=u&amp;' . fCsrfUrl() . '">Up</a></td>';
 			} else {
 				echo '<td></td>';
 			}
 			if ($lc3 < count($ucolumns)) {
-				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=d">Down</a></td>';
+				echo '<td><a href="/primal/update_user.php?e=' . urlencode($strEditID) . '&c=' . $ucolumns[$lc4]["dorder"] . '&o=d&amp;' . fCsrfUrl() . '">Down</a></td>';
 			} else {
 				echo '<td></td>';
 			}

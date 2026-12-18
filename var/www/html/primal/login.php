@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-    //Version 1.10.01
-    //2025-07-31
+    //Version 1.10.02
+    //2026-12-18
     //Written by Will Yonker
     
     session_start();
@@ -49,8 +49,19 @@ if(isset($_SESSION['retry'])) {
         $err_msg = "Error:  Invalid username or password entered!";
     } elseif ($_SESSION['retry'] == 5) {
         $err_msg = "Error:  Not a member of a valid security group!";
+    } elseif ($_SESSION['retry'] == 6) {
+        $err_msg = "Password changed.  Log in with the new password.";
+    } elseif ($_SESSION['retry'] == 7) {
+        $intLockMinutes = max(1, (int)($_SESSION['lock_minutes'] ?? 1));
+        $err_msg = "Error:  Too many failed logins.  This account is locked for " . $intLockMinutes
+            . ($intLockMinutes == 1 ? " minute" : " minutes") . ", or until an administrator unlocks it.";
+    } elseif ($_SESSION['retry'] == 8) {
+        $intIdle = max(1, (int)($_SESSION['timeout_minutes'] ?? 1));
+        $err_msg = "Logged out after " . $intIdle . ($intIdle == 1 ? " minute" : " minutes") . " without activity.  Log in again.";
     }
-    echo '<div style="color:#FF0000;"><blink>' . $err_msg . "</blink></div><br>";
+    echo '<div style="color:#FF0000;"><blink>' . htmlspecialchars($err_msg ?? '') . "</blink></div><br>";
+    //Shown once.
+    unset($_SESSION['retry'], $_SESSION['lock_minutes'], $_SESSION['timeout_minutes']);
 }
 
 echo '   </form>';

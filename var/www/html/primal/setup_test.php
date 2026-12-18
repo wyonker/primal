@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.04
-	//2026-12-11
+	//Version 1.01.05
+	//2026-12-18
     //Rule test (setup.php's "test" link: setup_test.php?action=Rule&rec=<receiver>&rule=<rule>).  Shows the
     //rule's type, tag, operator, condition and action value, which can be changed here to try them out.
     //Nothing here is saved: the rule is changed only on setup.php.  The test is run by prim_server -testrule,
@@ -15,11 +15,8 @@
     require_once('config.php');
     require_once('functions.php');
 
-if ($_SESSION['active'] != '1')
-{
-    header("Location: login.php");
-    exit();
-}
+//Setup's level, like the rest of Setup.
+fRequireLevel(PRIMAL_SETUP_LEVEL);
 
 $intRec = (int)($_GET['rec'] ?? 0);
 $intRule = (int)($_GET['rule'] ?? 0);

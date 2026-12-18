@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.02
-	//2026-12-15
+	//Version 1.01.03
+	//2026-12-18
 	//The logged-in user's own settings: name, page size, how often the study list refreshes, and its columns.
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -22,6 +22,8 @@ if (isset($_SESSION['obj']) || isset($_SESSION['obj1']))
     unset($_SESSION['obj']);
     unset($_SESSION['obj1']);
 }
+//Your own login ID, quoted for the column queries below.
+$strMeQ = "'" . $conn->real_escape_string((string)($_SESSION['loginid'] ?? '')) . "'";
 $_SESSION['callerid']=$_SERVER['PHP_SELF'];
 $strErrors = '';
 if($_SERVER['REQUEST_METHOD'] == 'POST') {
@@ -65,10 +67,10 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
     }
     //Show the form again with what was entered.
     $_POST['add_refresh_delay'] = $strRefresh;
-} elseif (isset($_GET["c"])) {
+} elseif (isset($_GET["c"]) && fColumnArgsOk()) {
         if (isset($_GET["h"])) {
             #If c and h are set, then we want to hide (or unhide) a column.
-            $strQuery="update user_columns set column" . $_GET["c"] . "_Visible = '" . $_GET["h"] . "' where user_id = '" . $_SESSION['loginid'] . "';";
+            $strQuery="update user_columns set column" . $_GET["c"] . "_Visible = '" . $_GET["h"] . "' where user_id = " . $strMeQ . ";";
             $result = mysqli_query($conn, $strQuery);
         } elseif (isset($_GET["o"])) {
             $strQuery = "select count(*) from page_columns;";
@@ -76,7 +78,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
             while ($row = mysqli_fetch_assoc($result)) {
                 $num_columns = $row ['count(*)'];
             }
-            $strQuery="select Column" . $_GET["c"] . "_Order from user_columns where user_id = '" . $_SESSION['loginid'] . "';";
+            $strQuery="select Column" . $_GET["c"] . "_Order from user_columns where user_id = " . $strMeQ . ";";
             $result = mysqli_query($conn, $strQuery);
             if (!$result) {
                 echo "query = " . $strQuery . "<br>";
@@ -98,7 +100,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
                 $intFound=0;
                 #Search the database for any column that reports to be in the same position as where we want to move to.
                 while($lc5 < $num_columns) {
-                    $strQuery="select Column" . $lc5 . "_Order from user_columns where user_id = '" . $_SESSION['loginid'] . "';";
+                    $strQuery="select Column" . $lc5 . "_Order from user_columns where user_id = " . $strMeQ . ";";
                     $result = mysqli_query($conn, $strQuery);
                     while ($row = mysqli_fetch_assoc($result)) {
                         if($row['Column' . $lc5 . "_Order"] == $newpos) {
@@ -112,9 +114,9 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
                 }
                 if($intFound == 1 || $intFound == 0) {
                     #We only found one guy at this position (expected result).  Swap the found guy and the guy we want to move's positions.
-                    $strQuery1="update user_columns set column" . $intFoundID . "_Order = '" . $curpos . "' where user_id = '" . $_SESSION['loginid'] . "';";
+                    $strQuery1="update user_columns set column" . $intFoundID . "_Order = '" . $curpos . "' where user_id = " . $strMeQ . ";";
                     $result = mysqli_query($conn, $strQuery1);
-                    $strQuery1="update user_columns set column" . $_GET["c"] . "_Order = '" . $newpos . "' where user_id = '" . $_SESSION['loginid'] . "';";
+                    $strQuery1="update user_columns set column" . $_GET["c"] . "_Order = '" . $newpos . "' where user_id = " . $strMeQ . ";";
                     $result = mysqli_query($conn, $strQuery1);
                 } else {
                     #Uh oh found more than one guy at that position.
@@ -123,7 +125,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
                         $lc5=1;
                         while($lc5 < $num_columns) {
                             #Query the database and put each result in it's position in an array
-                            $strQuery="select Column" . $lc5 . "_Order from user_columns where user_id = '" . $_SESSION['loginid'] . "';";
+                            $strQuery="select Column" . $lc5 . "_Order from user_columns where user_id = " . $strMeQ . ";";
                             $result = mysqli_query($conn, $strQuery);
  #Increment the positions so we can see who gets hit more than once
                             $positions[$row['Column' . $lc5 . "_Order"]]++;
@@ -144,10 +146,10 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
                     while($is_resolved==0) {
                         unset($intPOS);
                         while($lc5 < $num_columns) {
-                            $strQuery="select Column" . $lc5 . "_Order from user_columns where user_id = '" . $_SESSION['loginid'] . "';";
+                            $strQuery="select Column" . $lc5 . "_Order from user_columns where user_id = " . $strMeQ . ";";
                             $result = mysqli_query($conn, $strQuery);
                             if(! is_numeric($row['Column' . $lc5 . "_Order"]) || $row['Column' . $lc5 . "_Order"] > $num_columns || $row['Column' . $lc5 . "_Order"] < 1) {
-                                $strQuery1="update user_columns set column" . $intFoundID . "_Order = '" . $lc5 . "' where user_id = '" . $_SESSION['loginid'] . "';";
+                                $strQuery1="update user_columns set column" . $intFoundID . "_Order = '" . $lc5 . "' where user_id = " . $strMeQ . ";";
                                 $result = mysqli_query($conn, $strQuery1);
                                 $is_resolved=1;
                             }
@@ -160,7 +162,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
                         $lc5 = 1;
                         $intFound=0;
                         while($lc5 < $num_columns) {
-                            $strQuery="select Column" . $lc5 . "_Order from user_columns where user_id = '" . $_SESSION['loginid'] . "';";
+                            $strQuery="select Column" . $lc5 . "_Order from user_columns where user_id = " . $strMeQ . ";";
                             $result = mysqli_query($conn, $strQuery);
                             while ($row = mysqli_fetch_assoc($result)) {
                                 if($row['Column' . $lc5 . "_Order"] == $newpos) {
@@ -206,17 +208,17 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	}
 	#Now that we have all the page columns, let's retrieve the user's settings for them
 	$lc2=0;
-	$strQuery="select * from user_columns where user_id = '" . $_SESSION['loginid'] . "';";
+	$strQuery="select * from user_columns where user_id = " . $strMeQ . ";";
 	$result = mysqli_query($conn, $strQuery);
 	$num_rows = mysqli_num_rows($result);
 	#If we didn't get any results, we need to add this user to the user_columns table.
 	#This will set default values for all columns.
 	if ($num_rows < 1) {
-		$strQuery="insert into user_columns (user_id) values ('" . $_SESSION['loginid'] . "');";
+		$strQuery="insert into user_columns (user_id) values (" . $strMeQ . ");";
 		$result2 = mysqli_query($conn, $strQuery);
 	}
 	#Now that the user is added, let's start over and query again so that we can get the default values
-	$strQuery="select * from user_columns where user_id = '" . $_SESSION['loginid'] . "';";
+	$strQuery="select * from user_columns where user_id = " . $strMeQ . ";";
 	$result = mysqli_query($conn, $strQuery);
 	$num_rows = mysqli_num_rows($result);
 	while($row = mysqli_fetch_assoc($result))
@@ -280,19 +282,19 @@ while ($lc3 <= count($ucolumns)) {
         if ( $ucolumns[$lc4]["order"] == $lc3 ) {
             echo '<tr>';
             if ( $ucolumns[$lc4]["visible"] == 1) {
-                echo '<td>Hidden: ' . $ucolumns[$lc4]["name"] . '</td>';
-                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '">Unhide</a></td>';
+                echo '<td>Hidden: ' . htmlspecialchars((string)$ucolumns[$lc4]["name"]) . '</td>';
+                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&h=0' . '&amp;' . fCsrfUrl() . '">Unhide</a></td>';
             } else {
-                echo '<td>' . $ucolumns[$lc4]["name"] . '</td>';
-                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '">Hide</a></td>';
+                echo '<td>' . htmlspecialchars((string)$ucolumns[$lc4]["name"]) . '</td>';
+                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&h=1' . '&amp;' . fCsrfUrl() . '">Hide</a></td>';
             }
             if ($lc3 > 1) {
-                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&o=u">Up</a></td>';
+                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&o=u&amp;' . fCsrfUrl() . '">Up</a></td>';
             } else {
                 echo '<td></td>';
             }
             if ($lc3 < count($ucolumns)) {
-                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&o=d">Down</a></td>';
+                echo '<td><a href="/primal/options.php?c=' . $ucolumns[$lc4]["dorder"] . '&o=d&amp;' . fCsrfUrl() . '">Down</a></td>';
             } else {
                 echo '<td></td>';
             }

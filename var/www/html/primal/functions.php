@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.32
-	//2026-12-15
+	//Version 1.00.33
+	//2026-12-18
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 12);
+define('PRIMAL_DBVER', 15);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.
@@ -32,6 +32,210 @@ function fPrimalServerName() {
 		return $arrMatch[1];
 	}
 	return gethostname();
+}
+
+//----- Shared by every page: access, headers, form tokens.
+//Setup and its pages (users, rules, the database settings, the service) need this security level.
+define('PRIMAL_SETUP_LEVEL', 250);
+//Logged in (else the login page) with at least this level (else the study list).
+function fRequireLevel($intLevel) {
+	if(($_SESSION['active'] ?? '') != '1') {
+		header('Location: login.php');
+		exit();
+	}
+	if((int)($_SESSION['login_sec_level'] ?? 0) < (int)$intLevel) {
+		header('Location: index.php');
+		exit();
+	}
+}
+//The session cookie: HttpOnly (page scripts can't read it), SameSite=Lax (another site's forms and frames don't
+//send it), and Secure over https (the browser never sends it over plain http).  Added to each Set-Cookie
+//header just before the headers go out, since the pages start their sessions before they load this file.
+header_register_callback(function() {
+	$arrCookies = array();
+	foreach(headers_list() as $strHeader) {
+		if(stripos($strHeader, 'Set-Cookie:') === 0) {
+			$arrCookies[] = $strHeader;
+		}
+	}
+	if(count($arrCookies) == 0) {
+		return;
+	}
+	$bHttps = !empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) != 'off';
+	header_remove('Set-Cookie');
+	foreach($arrCookies as $strHeader) {
+		if(stripos($strHeader, '; httponly') === false) {
+			$strHeader .= '; HttpOnly';
+		}
+		if(stripos($strHeader, '; samesite') === false) {
+			$strHeader .= '; SameSite=Lax';
+		}
+		if($bHttps && stripos($strHeader, '; secure') === false) {
+			$strHeader .= '; Secure';
+		}
+		header($strHeader, false);
+	}
+});
+
+//----- Logging out after a time without activity (user.session_timeout, database step 15).
+//Each user has a timeout in minutes (5 unless set on Add User or Edit User; 0 never logs them out, for a
+//screen that shows the study list or the Server Overview all day).  It is read at login.  The pages that
+//reload themselves (the study list, the Server Overview's "refresh every 30 seconds") add auto=1 to the
+//address, and those reloads don't count as activity, so a page left open still logs out.
+define('PRIMAL_SESSION_TIMEOUT_DEFAULT', 5);
+define('PRIMAL_SESSION_TIMEOUT_MAX', 1440);
+//Whether a Timeout typed on Add User or Edit User is valid: 0 to PRIMAL_SESSION_TIMEOUT_MAX minutes.
+function fSessionTimeoutInput($strValue) {
+	$strValue = trim((string)$strValue);
+	if($strValue === '') {
+		return PRIMAL_SESSION_TIMEOUT_DEFAULT;
+	}
+	if(!ctype_digit($strValue) || (int)$strValue > PRIMAL_SESSION_TIMEOUT_MAX) {
+		return null;
+	}
+	return (int)$strValue;
+}
+if(session_status() == PHP_SESSION_ACTIVE && (string)($_SESSION['loginid'] ?? '') !== ''
+	&& in_array((string)($_SESSION['active'] ?? ''), array('1', '-1'), true)
+	&& !in_array(basename($_SERVER['SCRIPT_NAME'] ?? ''), array('login.php', 'login2.php', 'logout.php'), true)) {
+	$intTimeout = (int)($_SESSION['session_timeout'] ?? PRIMAL_SESSION_TIMEOUT_DEFAULT);
+	$intLast = (int)($_SESSION['last_activity'] ?? time());
+	if($intTimeout > 0 && time() - $intLast > $intTimeout * 60) {
+		write_to_log("Logged out after " . $intTimeout . " minutes without activity.");
+		session_unset();
+		session_regenerate_id(true);
+		$_SESSION['retry'] = 8;
+		$_SESSION['timeout_minutes'] = $intTimeout;
+		header('Location: login.php');
+		exit();
+	}
+	if(($_GET['auto'] ?? '') !== '1' || !isset($_SESSION['last_activity'])) {
+		$_SESSION['last_activity'] = time();
+	}
+}
+
+//No other site may show these pages inside a frame of its own (where it could trick a user into pressing
+//their buttons), and the browser takes each response as the type it is served as.
+//PRIMAL's pages don't say which PHP version runs them (PHP's own expose_php setting is for the whole server,
+//so it is left as it is).
+if(!headers_sent()) {
+	header_remove('X-Powered-By');
+	header('X-Frame-Options: SAMEORIGIN');
+	header("Content-Security-Policy: frame-ancestors 'self'");
+	header('X-Content-Type-Options: nosniff');
+}
+//Form tokens (against forged posts): each session has a random token, every form sent with method post gets it
+//as a hidden field (added to the page as it goes out, fCsrfAddToForms), and every post must bring it back.
+//Another site can make a logged-in browser post to these pages, but it can't read the token.  The login form
+//(login2.php) is the one post without it.  Links that change something carry it too (fCsrfUrl, fCsrfGetValid).
+function fCsrfToken() {
+	if(session_status() != PHP_SESSION_ACTIVE) {
+		return '';
+	}
+	if(empty($_SESSION['csrf_token']) || !is_string($_SESSION['csrf_token'])) {
+		$_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+	}
+	return $_SESSION['csrf_token'];
+}
+function fCsrfValid($strToken) {
+	$strMine = fCsrfToken();
+	return $strMine !== '' && is_string($strToken) && hash_equals($strMine, $strToken);
+}
+//For a link that changes something: "csrf=<token>", to add to its query string.
+function fCsrfUrl() {
+	return 'csrf=' . urlencode(fCsrfToken());
+}
+function fCsrfGetValid() {
+	return fCsrfValid($_GET['csrf'] ?? '');
+}
+function fCsrfAddToForms($strHtml) {
+	foreach(headers_list() as $strHeader) {
+		if(stripos($strHeader, 'Content-Type:') === 0 && stripos($strHeader, 'text/html') === false) {
+			return $strHtml;
+		}
+	}
+	$strField = '<input type="hidden" name="csrf" value="' . htmlspecialchars($GLOBALS['strPrimalCsrf'] ?? '', ENT_QUOTES) . '">';
+	return preg_replace('/<form\b(?=[^>]*\bmethod\s*=\s*["\']?post\b)[^>]*>/i', '$0' . $strField, $strHtml);
+}
+//The column links on Options and the user page: c a column number, h 0 or 1 (or o u or d), and the token.
+//False (and nothing is done) for anything else.
+function fColumnArgsOk() {
+	if(!fCsrfGetValid() || !ctype_digit((string)($_GET['c'] ?? '')) || (int)$_GET['c'] < 1 || (int)$_GET['c'] > 99) {
+		return false;
+	}
+	if(isset($_GET['h'])) {
+		return $_GET['h'] === '0' || $_GET['h'] === '1';
+	}
+	return isset($_GET['o']) && ($_GET['o'] === 'u' || $_GET['o'] === 'd');
+}
+$strPrimalCsrf = fCsrfToken();
+if($strPrimalCsrf !== '') {
+	if(($_SERVER['REQUEST_METHOD'] ?? '') == 'POST' && basename($_SERVER['SCRIPT_NAME'] ?? '') != 'login2.php'
+		&& !fCsrfValid($_POST['csrf'] ?? '')) {
+		http_response_code(403);
+		echo '<!DOCTYPE html><HTML><HEAD><TITLE>PRIMAL Web Interface</TITLE><link rel="stylesheet" href="default.css"></HEAD><BODY>';
+		echo '<H1>PRIMAL Web Interface</H1><p>That form had expired, or it came from another site, so nothing was changed.</p>';
+		echo '<p><a href="index.php">Go back to PRIMAL</a>, open the page again and try again.</p></BODY></HTML>';
+		exit();
+	}
+	ob_start('fCsrfAddToForms');
+}
+
+//----- Login lockout (database step 14: user.failed_logins, lockouts, locked_until).
+//After PRIMAL_LOGIN_TRIES wrong passwords in a row an account is locked, first for 5 minutes, and each lockout
+//after that (without a good login between them) twice as long as the one before, up to a day.  A good login
+//starts it over; an administrator can unlock it on the user's page (or by setting a new password).
+define('PRIMAL_LOGIN_TRIES', 5);
+function fLockMinutes($intLockouts) {
+	return (int)min(5 * pow(2, max(0, min((int)$intLockouts, 20))), 1440);
+}
+
+//----- Local login passwords (user.password).
+//Stored as password_hash() hashes.  Before 5.05.05 they were base64 of the password, which anyone who could
+//read the user table could reverse: a login with one of those still works, and fPasswordCheck says to store
+//it again as a hash (login2.php does).  The install's primal account starts with the password primal, which
+//must be changed at the first login (active = -1, database step 13; login2.php also asks whenever it is used).
+define('PRIMAL_DEFAULT_PASSWORD', 'primal');
+//Whether a typed password matches the stored one.  $bRehash is set when it matched but should be stored
+//again (an old base64 one, or a hash made with older settings).  An empty stored password never matches.
+function fPasswordCheck($strTyped, $strStored, &$bRehash = null) {
+	$bRehash = false;
+	$strTyped = (string)$strTyped;
+	$strStored = (string)$strStored;
+	if($strStored === '' || $strTyped === '') {
+		return false;
+	}
+	$arrInfo = password_get_info($strStored);
+	if(!empty($arrInfo['algo'])) {
+		if(!password_verify($strTyped, $strStored)) {
+			return false;
+		}
+		$bRehash = password_needs_rehash($strStored, PASSWORD_DEFAULT);
+		return true;
+	}
+	if(hash_equals($strStored, base64_encode($strTyped))) {
+		$bRehash = true;
+		return true;
+	}
+	return false;
+}
+function fPasswordHash($strPassword) {
+	return password_hash((string)$strPassword, PASSWORD_DEFAULT);
+}
+//Why a new password can't be used, or '' if it can: at least 8 characters with a capital letter and a
+//number, and not the default password or the login ID.
+function fPasswordProblem($strPassword, $strLoginID = '') {
+	$strPassword = (string)$strPassword;
+	if(strlen($strPassword) < 8 || !preg_match('/[A-Z]/', $strPassword) || !preg_match('/[0-9]/', $strPassword)) {
+		return 'The password must be at least 8 characters, with a capital letter and a number.';
+	}
+	if(strcasecmp($strPassword, PRIMAL_DEFAULT_PASSWORD) == 0 || ($strLoginID !== '' && strcasecmp($strPassword, (string)$strLoginID) == 0)) {
+		return 'The password can\'t be the default password or the login ID.';
+	}
+	if(strlen($strPassword) > 72) {
+		return 'The password can be at most 72 characters.';
+	}
+	return '';
 }
 
 //Rows on each page of the study list: the user's Page Size (user.page_size, default 30, set on the Options page
@@ -155,8 +359,8 @@ function fDiskBanner() {
 function Display_Header2() {
 	global $conn;
 	echo '<H1>PRIMAL Web Interface</H1>';
-	echo '<H2>' . gethostname() . '</H2>';
-	echo '<div id="logout">' . $_SESSION['login_username'] . '<br><a href="/primal/logout.php">Logout</a>';
+	echo '<H2>' . htmlspecialchars(gethostname()) . '</H2>';
+	echo '<div id="logout">' . htmlspecialchars((string)($_SESSION['login_username'] ?? ''), ENT_QUOTES) . '<br><a href="/primal/logout.php">Logout</a>';
 	$query="SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'primalarc';";
 	$result=$conn->query($query);
 	$num_rows = $result->num_rows;
@@ -199,7 +403,7 @@ function Display_Servers() {
     echo '<h1>Select Servers to View</h1>';
 	echo '<select name="Servers" multiple required>';
 	foreach($_SESSION['SERVERS'] AS $strServerName=>$intServerList) {
-	  echo '<option value="' . $strServerName . '">' . $strServerName  . '</option>';
+	  echo '<option value="' . htmlspecialchars($strServerName, ENT_QUOTES) . '">' . htmlspecialchars($strServerName) . '</option>';
 	}
 	echo '</select>';
     echo '<button type="submit" class="btn">OK</button>';
@@ -215,9 +419,9 @@ function Display_Footer() {
 	$result = $conn->query($query);
 	while($row = mysqli_fetch_assoc($result)) {
 		if($row['status'] == "1") {
-			echo '<span class="recup">' . $row['SCP'] . '</span>';
+			echo '<span class="recup">' . htmlspecialchars((string)$row['SCP']) . '</span>';
 		} else {
-			echo '<span class="recdw">' . $row['SCP'] . '</span>';
+			echo '<span class="recdw">' . htmlspecialchars((string)$row['SCP']) . '</span>';
 		}
 	}
 	echo "<br>";
@@ -240,15 +444,6 @@ function Error_Message($ERR_NUM) {
 	echo 'testwindow.moveTo(0,0);';
 	echo '}';
    echo "</SCRIPT>";
-}
-
-function run_query($query) {
-    $result = $conn->query($query);
-    if (!$result) {
-        echo 'Could not run query: ' . $query . "<br />" . mysql_error();
-        exit;
-    }
-    return $result;
 }
 
 //Logins and user changes go to PHP's error log (php-fpm: /var/log/php-fpm/www-error.log), which the web

@@ -43,6 +43,118 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.05.05 (2026-12-18)
+
+- Setup (setup.php 1.01.00, default.css): the Add Receiver column is gone.  It was a column for a
+  receiver 0 that doesn't exist, so rules and destinations added under it never ran.  Beside the
+  receivers, a round + button adds one, and a round D button under it (Defaults) replaces the "Modify
+  Default Settings" link.  In the defaults view a Back button there replaces the "Normal" link.
+  It no longer logs a PHP warning when opened without a view (?action=).
+- Fixed: the login page (login2.php 1.00.12) put the typed login ID straight into its SQL, so anyone who
+  could reach the page could log in as any user without a password.  It is now sent as a parameter.
+  The session gets a new ID at each login.
+- Login passwords are stored hashed (PHP password_hash) instead of base64, which anyone who could read
+  the user table could turn back into the passwords.  An old password still works, and is stored hashed
+  the next time it is used to log in, so nobody has to reset theirs.  Shared helpers are in
+  functions.php (1.00.33): fPasswordCheck, fPasswordHash, fPasswordProblem.
+- The install's primal account has to get a new password at its first login: install.sql (1.12.00)
+  creates it with Active -1.  The login also asks for a new one whenever the default password is used,
+  on any account.  install.bash (32) says so at the end.
+- The password page (password.php 1.01.00):
+  - New passwords must be at least 8 characters, with a capital letter and a number.  They can't be the
+    default password or the login ID, and a changed password must be different from the old one.
+  - It stops at once for a visitor it wasn't meant for (it carried on before).  Only level 250 and up can
+    set another user's password, and only for a user whose level isn't above their own.
+  - After a change, the login page says to log in with the new password (login.php 1.10.02).
+- Add User (add_user.php 3.00.00) works again.  It still used PHP's old mysql_ functions, which PHP 7
+  removed, so adding a user failed.  It now also sets the new user's password, which it never did.
+  New users start at Active -1, so they choose their own password at their first login.  Add User and
+  Edit User (update_user.php 1.01.05) need security level 250, like the rest of Setup.
+- Fixed: Setup (setup.php 1.01.00) and its Setup User, Setup Database, rule test and PRIMAL Service
+  pages only checked that someone was logged in.  A user of any level could open them by their
+  address, change receivers, rules, destinations and settings, or stop PRIMAL.  They now need level
+  250 (functions.php fRequireLevel, PRIMAL_SETUP_LEVEL).
+- Login lockout: after 5 wrong passwords in a row an account is locked for 5 minutes.  Each lockout
+  after that is twice as long as the last (10, 20, 40 minutes, up to a day) until a good login starts
+  it over.  While it is locked the password isn't checked at all.  The login page says the account is
+  locked and for how long.  Failed logins and lockouts are logged.  An administrator can unlock an
+  account on its user page (an Unlock box shows while it's locked), or by setting a new password.
+- AD (LDAP) login (login2.php):
+  - An empty password is refused.  Many directory servers take a name with an empty password as an
+    anonymous login and report it as a success, so anyone could log in under any AD name.
+  - The name is escaped in the group search (ldap_escape) and may not hold the characters AD refuses
+    in account names.
+  - A failed AD login now shows the "invalid" message and is logged.
+- Forged posts: every form sent with method post now carries a per-session token that the page checks
+  (functions.php fCsrfToken; the field is added to each form as the page goes out).  Another site can no
+  longer make a logged-in browser add users, change rules or resend studies.  The links that hide or
+  move columns (Options, the user page) carry it too.  A post without it changes nothing and gets a page
+  saying so.
+- SQL built from typed text, now sent as query parameters or whole numbers:
+  - setup.php: receiver and destination saves and deletes, and the receiver, rule and destination ids
+    in its links.
+  - setup_user.php (1.01.00): the search.  Its User ID search never worked (it asked for a column that
+    doesn't exist), and the sort links went to the Setup page.
+  - setup_db.php (1.01.00): it also deleted any setting named by any form field.  The form now sends
+    the chosen settings as a list.
+  - options.php (1.01.03), update_user.php: the column links.
+  - The unused run_query and pingAddress helpers (pingAddress put its argument into a shell command)
+    are gone.
+- Text from the database or a link is escaped on the page: Setup's forms and lists, Setup User, Setup
+  Database, the column names, the user name and server names in the header and footer, and the login
+  page's messages.
+- Every page sends X-Frame-Options: SAMEORIGIN (and CSP frame-ancestors 'self'), so no other site can
+  show PRIMAL inside a frame, and X-Content-Type-Options: nosniff.
+  They no longer send X-Powered-By, which told every visitor the PHP version.  PHP's expose_php setting
+  is left alone, since it is for the whole server.
+- Edit User can no longer save a user above your own level (the form could still be sent before).
+- The login page shows its message once instead of on every later visit.
+- Logging out after a time without activity: each user has a Timeout in minutes, 5 unless set on Add
+  User or Edit User.  0 never logs them out, for a screen that shows the study list or the Server
+  Overview all day.  The study list's automatic reloads and the Server Overview's "refresh every 30
+  seconds" don't count as activity, so a page left open still logs out.  The login page says why.  A
+  changed Timeout applies from the user's next login, and AD users get 5 (functions.php,
+  index.php 1.04.05).
+- Plain http is sent on to https for the PRIMAL pages, when the web server has https (mod_ssl).  This
+  is in PRIMAL's own Apache file (primal-httpd.conf 1.01.00, /etc/httpd/conf.d/primal.conf) and covers
+  only /primal.  Without mod_ssl (as on the EL10 test server) the pages stay on http.
+- The session cookie is sent HttpOnly and SameSite=Lax, and Secure over https.
+- Tested on EL10 (http) and EL9 (https), both with SELinux enforcing:
+  - Setup: both views, the + and Defaults buttons, and saving, listing and deleting a receiver and a
+    destination with quotes in their values.
+  - Logins: the two injection attempts were refused.  An old base64 password logged in and was stored
+    hashed.  The default password forced a change, and weak passwords, the login ID and "primal" were
+    refused.  The lockout went 5, 10 and 20 minutes and Unlock cleared it.  Empty AD passwords were
+    refused.
+  - A level 100 user was sent away from every Setup page.  Posts without the token, or with a wrong one,
+    changed nothing.
+  - Timeouts: a 1-minute user whose page only reloaded itself was logged out, a user active 35 seconds
+    before was not, and a 0 user never was.
+  - http went to https on EL9 only.  PRIMAL's pages sent no PHP version, while another PHP page on the
+    same server still did.
+  - No PHP warnings, no SELinux denials.
+
+### Database
+
+DBVER 13 (db/013.sql 1.00.00, install.sql 1.12.00, functions.php 1.00.33 PRIMAL_DBVER 13): user.password
+is widened to 255 characters for the hashes, and the primal account is set to Active -1 if its password is
+still the default.
+
+DBVER 14 (db/014.sql 1.00.00, install.sql 1.12.00, functions.php 1.00.33 PRIMAL_DBVER 14): user.failed_logins,
+lockouts and locked_until for the login lockout.
+
+DBVER 15 (db/015.sql 1.00.00, install.sql 1.12.00, functions.php 1.00.33 PRIMAL_DBVER 15): user.session_timeout,
+default 5.
+
+### Upgrade notes
+
+Whoever logs in as primal with the default password is asked for a new one before anything else.
+Forms left open in a browser from before the upgrade have no token: sending one shows a page saying so,
+and reloading the page fixes it.
+
+A server with https now sends the PRIMAL pages from http to https.  If /etc/httpd/conf.d/primal.conf was
+edited by hand, the RPM leaves it as it is and puts the new one beside it as primal.conf.rpmnew.
+
 ## 5.05.04 (2026-12-15)
 
 - New Change Log page (changelog.php 1.00.00, security level 250), linked from Setup (setup.php

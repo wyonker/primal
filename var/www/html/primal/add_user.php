@@ -1,8 +1,10 @@
 <?php
-    //Version 2.99.04
+    //Version 3.00.00
     //Build 2
-    //2026-12-15
+    //2026-12-18
     //License GPLv3
+    //Add a user (security level 250 and up, from Setup User).  The new user's password is set here and stored
+    //hashed (fPasswordHash, functions.php); Active -1 (the default) makes them change it at their first login.
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -11,9 +13,14 @@
     require_once('config.php');
     require_once('functions.php');
 
-if ($_SESSION['active'] != '1')
+if (($_SESSION['active'] ?? '') != '1')
 {
     header("Location: login.php");
+    exit();
+}
+if ((int)($_SESSION['login_sec_level'] ?? 0) < 250)
+{
+    header("Location: index.php");
     exit();
 }
 if (isset($_SESSION['obj']) || isset($_SESSION['obj1']))
@@ -21,151 +28,98 @@ if (isset($_SESSION['obj']) || isset($_SESSION['obj1']))
     unset($_SESSION['obj']);
     unset($_SESSION['obj1']);
 }
+function fAuH($strValue) {
+	return htmlspecialchars((string)$strValue, ENT_QUOTES);
+}
 
 $query="SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'primalarc';";
 $result=$conn->query($query);
 $has_migration = $result->num_rows;
+$strErrors = '';
 if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	if(isset($_POST['cancel'])) {
 		header("Location: /primal/setup.php");
-		//http_redirect('http://' . $_SERVER['HTTP_HOST'] . '/setup.php', true, HTTP_REDIRECT_PERM);
+		exit();
 	}
 	if(isset($_POST['reset'])) {
-		unset($_POST['add_loginid']);
-		unset($_POST['add_login_sec_level']);
-		unset($_POST["add_user_name"]);
+		header("Location: add_user.php");
+		exit();
 	}
-	if (!ctype_alnum($_POST['add_loginid'])) {
-		$_SESSION['add_error'] .= "Error:  Login ID must contain only alpha/numeric characters.  Please try again...<br>";
-	} elseif(strlen($_POST['add_loginid']) > 63) {
-		$_SESSION['add_error'] .= "Error:  Login Id can not be longer than 63 characters.  Please try again...<br>";
+	$strLogin = (string)($_POST['add_loginid'] ?? '');
+	if (!ctype_alnum($strLogin)) {
+		$strErrors .= "Error:  Login ID must contain only alpha/numeric characters.  Please try again...<br>";
+	} elseif(strlen($strLogin) > 36) {
+		$strErrors .= "Error:  Login ID can not be longer than 36 characters.  Please try again...<br>";
 	} else {
-		$query="select count(*) as total from user where loginid = '" . $_POST['add_loginid'] . "';";
-		$result=mysql_query($query);
-		if ($result['total'] > 0 )
-		{
-			$_SESSION['add_error'] = "Error:  Username exists.  Please try again...<br>";
+		$stmt = $conn->prepare("SELECT COUNT(*) AS total FROM user WHERE loginid = ?");
+		$stmt->bind_param("s", $strLogin);
+		$stmt->execute();
+		$row = $stmt->get_result()->fetch_assoc();
+		if ((int)$row['total'] > 0) {
+			$strErrors .= "Error:  That Login ID exists.  Please try again...<br>";
 		}
 	}
-	if ($_POST['add_login_sec_level'] < 1 || $_POST['add_login_sec_level'] > 254 || !is_numeric($_POST['add_login_sec_level']))	{
-		$_SESSION['add_error'] .= "Error:  Secuirty Level must be a number from 1 - 254.  Please try again...<br>";
-	} elseif ($_POST['add_login_sec_level'] > $_SESSION['login_sec_level']) {
-		$_SESSION['add_error'] .= "Error:  Cannot grant a user more permissions than yourself.  Please try again...<br>";
+	$strLevel = (string)($_POST['add_login_sec_level'] ?? '');
+	if (!ctype_digit($strLevel) || (int)$strLevel < 1 || (int)$strLevel > 254) {
+		$strErrors .= "Error:  Security Level must be a number from 1 - 254.  Please try again...<br>";
+	} elseif ((int)$strLevel > (int)$_SESSION['login_sec_level']) {
+		$strErrors .= "Error:  Cannot grant a user more permissions than yourself.  Please try again...<br>";
 	}
-	if(!isset($_GET["e"])) {
-		$query = "select * from user where loginid = '" . trim($_GET["e"]) . "';";
-		$result = mysql_query($query);
-	    $num_rows = mysql_num_rows($result);
-		if($num_rows > 0)
-		{
-			$_SESSION['add_error'] .= "Error:  User Name exists.  Please try again...<br>";
-		}
-	}
-	$aValid = array('-', '_', ' ', '.'); 
+	$aValid = array('-', '_', ' ', '.');
 	if (!isset($_POST["add_user_name"]) || !ctype_alnum(str_replace($aValid, 'A', $_POST['add_user_name']))) {
-		$_SESSION['add_error'] .= "Error:  User Name can not be blank and must contain only alpha/number charcters (including -, _ and . .   Please try again...<br>";
-	} elseif (strlen($_POST["add_user_name"]) > 127) {
-		$_SESSION['add_error'] .= "Error:  User name can not be longer than 127 characters.  Please try again...<br>";
+		$strErrors .= "Error:  User Name can not be blank and must contain only letters, numbers, -, _, . and spaces.  Please try again...<br>";
+	} elseif (strlen($_POST["add_user_name"]) > 36) {
+		$strErrors .= "Error:  User Name can not be longer than 36 characters.  Please try again...<br>";
+	}
+	if(!in_array((string)($_POST["add_active"] ?? ''), ["-1", "0", "1"], true)) {
+		$strErrors .= "Error:  Active must be -1, 0 or 1.<br>";
 	}
 	if(fPageSizeInput($_POST['add_page_size'] ?? '') === null) {
-		$_SESSION['add_error'] .= fPageSizeError();
+		$strErrors .= fPageSizeError();
 	} else {
 		$_POST['add_page_size'] = fPageSizeInput($_POST['add_page_size'] ?? '');
 	}
-	if($has_migration > 0) {
-		if(isset($_POST['access_migration'])) {
-			$_POST['access_migration'] = 1;
-		} else {
-			$_POST['access_migration'] = 0;
-		}
-		if(isset($_POST['add_send_legacy'])) {
-			$_POST['add_send_legacy'] = 1;
-		} else {
-			$_POST['add_send_legacy'] = 0;
-		}
-		if(isset($_POST['add_send_smn02'])) {
-			$_POST['add_send_smn02'] = 1;
-		} else {
-			$_POST['add_send_smn02'] = 0;
-		}
-		if(isset($_POST['add_send_anywhere'])) {
-			$_POST['add_send_anywhere'] = 1;
-		} else {
-			$_POST['add_send_anywhere'] = 0;
-		}
-		if(isset($_POST['add_send_impax'])) {
-			$_POST['add_send_impax'] = 1;
-		} else {
-			$_POST['add_send_impax'] = 0;
-		}
-		if(isset($_POST['access_audit'])) {
-			$_POST['access_audit'] = 1;
-		} else {
-			$_POST['access_audit'] = 0;
-		}
+	if(fSessionTimeoutInput($_POST['add_session_timeout'] ?? '') === null) {
+		$strErrors .= "Error:  Timeout must be 0 (never) or a number of minutes up to " . PRIMAL_SESSION_TIMEOUT_MAX . ".<br>";
+	} else {
+		$_POST['add_session_timeout'] = fSessionTimeoutInput($_POST['add_session_timeout'] ?? '');
 	}
-	if(isset($_POST["add_password1"]) && $_POST["add_password1"] != "")
-	if(isset($_POST["add_password1"]) && $_POST["add_password1"] != "") {
-		if(strlen($_POST["add_password1"]) < 8) {
-			$_SESSION['add_error'] .= "Error:  Password must be a minimum of 8 characters, contain one capital and one number.  Please try again...<br>";
-		} elseif(preg_match_all('/[A-Z]/', $_POST["add_password1"], $matches) === FALSE) {
-			$_SESSION['add_error'] .= "Error:  Password must be a minimum of 8 characters, contain one capital and
-one number.  Please try again...<br>";
-		} elseif(preg_match_all('/[0-9]/', $_POST["add_password1"], $matches) === FALSE) {
-			$_SESSION['add_error'] .= "Error:  Password must be a minimum of 8 characters, contain one capital and
-one number.  Please try again...<br>";
-		}
+	foreach(array('access_migration', 'add_send_legacy', 'add_send_smn02', 'add_send_anywhere', 'add_send_impax', 'access_audit') as $strBit) {
+		$_POST[$strBit] = isset($_POST[$strBit]) ? 1 : 0;
 	}
-	if(!isset($_SESSION['add_error'])) {
+	$strPassword = (string)($_POST["add_password1"] ?? '');
+	if($strPassword !== (string)($_POST["add_password2"] ?? '')) {
+		$strErrors .= "Error:  The two passwords don't match.<br>";
+	} elseif(($strProblem = fPasswordProblem($strPassword, $strLogin)) !== '') {
+		$strErrors .= "Error:  " . fAuH($strProblem) . "<br>";
+	}
+	if($strErrors == '') {
 		if($has_migration > 0) {
 			$sec_bit = $_POST['access_migration'] . $_POST['add_send_legacy'] . $_POST['add_send_smn02'] . $_POST['add_send_anywhere'] . $_POST['add_send_impax'] . $_POST['access_audit'];
 		} else {
 			$sec_bit = "000000";
 		}
-		$query = "insert into user (loginid, login_sec_level, username, active, page_size, sec_bit) values('" . $_POST['add_loginid'] . "', '";
-		$query .= $_POST['add_login_sec_level'] . "', '" . $_POST["add_user_name"] . "', '" . $_POST["add_active"] . "', '";
-		$query .= $_POST['add_page_size'] . "', '" . $sec_bit . "')";
-		$result = mysql_query($query);
-		if(!$result)
-		{
-			echo 'Query = ' . $query . '<br>';
-			echo mysql_errno() . ": " . mysql_error(). "<br>";
+		$stmt = $conn->prepare("INSERT INTO user (loginid, login_sec_level, username, active, password, page_size, sec_bit, session_timeout) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+		$intLevel = (int)$strLevel;
+		$intActive = (int)$_POST["add_active"];
+		$strHash = fPasswordHash($strPassword);
+		$intPageSize = (int)$_POST['add_page_size'];
+		$strUserName = (string)$_POST["add_user_name"];
+		$intTimeout = (int)$_POST['add_session_timeout'];
+		$stmt->bind_param("sisisisi", $strLogin, $intLevel, $strUserName, $intActive, $strHash, $intPageSize, $sec_bit, $intTimeout);
+		if($stmt->execute()) {
+			write_to_log("User " . $strLogin . " added by " . $_SESSION['loginid'] . ".");
+			header("Location: /primal/setup_user.php");
+			exit();
 		}
-		header("Location: /primal/setup.php");
-	} else {
-		echo $_SESSION['add_error'] . '<br>';
-		unset($_SESSION['add_error']);
-	}
-} elseif(isset($_GET["e"])) {
-	$query = "select * from user where loginid = '" . trim($_GET["e"]) . "';";
-	$result = mysql_query($query);
-	$num_rows = mysql_num_rows($result);
-	if($num_rows > 1) {
-		$_SESSION['add_error'] .= "Error:  Multiple results found for selected user.  Please contact your administrator...<br>";
-	} elseif($num_rows < 1) {
-		$_SESSION['add_error'] .= "Error:  Username not found.  Please try again.  If this error persists, please contact your administrator.<br>";
-	}
-	if(!isset($_SESSION['add_error'])) {
-		$row = mysql_fetch_assoc($result);
-		$_POST['add_loginid'] = $row['loginid'];
-		$_POST['add_login_sec_level'] = $row['login_sec_level'];
-		$_POST["add_user_name"] = $row['username'];
-		$_POST["add_active"] = $row['active'];
-		$_POST['add_page_size'] = fPageSize($row['page_size']);   //What the study list uses (30 if never set).
-		unset($_POST["add_password1"]);
-		unset($_POST["add_password2"]);
-	} 
-	if($_POST['add_login_sec_level'] > $_SESSION['login_sec_level']) {
-		$_SESSION['add_error'] .= "Error:  Cannot modify a user with more permissions than yourself.  Please try again...<br>";
-	} 
-	if(isset($_SESSION['add_error'])) {
-		echo $_SESSION['add_error'] . '<br>';
+		$strErrors .= "Error:  The user could not be added: " . fAuH($conn->error) . "<br>";
 	}
 }
+unset($_POST["add_password1"], $_POST["add_password2"]);
 
 echo <<<EOT
 <HTML>
-<!DOCTYPE !DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
             "http://www.w3.org/TR/html4/loose.dtd">
 <HEAD>
     <!-- Written by Will Yonker-->
@@ -177,19 +131,31 @@ EOT;
 
 echo '<form action="add_user.php" method="post">';
 echo '<H1>PRIMAL Web Interface</H1>';
+if($strErrors != '') {
+	echo '<div style="color:#FF0000;">' . $strErrors . '</div><br>';
+}
 echo '<table border="1">';
 echo '<tr>';
 echo '<td>' . 'Login ID' . '</td>';
-echo '<td>' . '<input type="text" name="add_loginid" value="' . $_POST['add_loginid'] . '" />' . '</td></tr>';
+echo '<td>' . '<input type="text" name="add_loginid" value="' . fAuH($_POST['add_loginid'] ?? '') . '" />' . '</td></tr>';
 echo '<td>' . 'Security Level' . '</td>';
-echo '<td>' . '<input type="text" name="add_login_sec_level" value="' . $_POST['add_login_sec_level'] . '" />' . '</td></tr>';
+echo '<td>' . '<input type="text" name="add_login_sec_level" value="' . fAuH($_POST['add_login_sec_level'] ?? '') . '" />' . '</td></tr>';
 echo '<td>' . 'User Name' . '</td>';
-echo '<td>' . '<input type="text" name="add_user_name" value ="' . $_POST["add_user_name"] . '" />' . '</td></tr>';
+echo '<td>' . '<input type="text" name="add_user_name" value ="' . fAuH($_POST["add_user_name"] ?? '') . '" />' . '</td></tr>';
 echo '<td>' . 'Active' . '</td>';
-echo '<td>' . '<input type="text" name="add_active" value="' . $_POST["add_active"] . '" />' . '</td></tr>';
+//A new user starts at -1: they change the password set here at their first login.
+echo '<td>' . '<input type="text" name="add_active" value="' . fAuH($_POST["add_active"] ?? '-1') . '" />' . '</td></tr>';
+echo '<td>' . 'Password' . '</td>';
+echo '<td>' . '<input type="password" name="add_password1" autocomplete="new-password" />' . '</td></tr>';
+echo '<td>' . 'Password Again' . '</td>';
+echo '<td>' . '<input type="password" name="add_password2" autocomplete="new-password" />' . '</td></tr>';
 echo '<td>' . 'Page Size' . '</td>';
 //A new user starts at the default page size.
 echo '<td>' . '<input type="text" name="add_page_size" value="' . htmlspecialchars((string)($_POST["add_page_size"] ?? PRIMAL_PAGE_SIZE_DEFAULT), ENT_QUOTES) . '" />' . '</td></tr>';
+echo '<tr><td>' . 'Timeout (minutes)' . '</td>';
+echo '<td>' . '<input type="text" name="add_session_timeout" value="' . htmlspecialchars((string)($_POST["add_session_timeout"] ?? PRIMAL_SESSION_TIMEOUT_DEFAULT), ENT_QUOTES) . '" />' . '</td></tr>';
+echo '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>Minutes without activity before'
+	. ' the user is logged out; 0 never logs them out (for a screen that shows the study list or Server Overview all day).</small></div></td></tr>';
 if($has_migration > 0) {
 	echo '<tr><td>' . 'Can access the Migration pages' . '</td>';
 	if($_POST['access_migration'] == 1) {

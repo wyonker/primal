@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 31
-#2026-12-15
+#Version 32
+#2026-12-18
 # Author:  Will Yonker
 # License GPLv3
 
@@ -832,7 +832,7 @@ echo "Starting prim_server"
 if [ $ISNEW -eq 2 ]
 then
 	echo "PRIMAL installation is complete.  Set up receivers and destinations in the web interface:"
-	echo "http://`hostname`/primal/ (username and password primal/primal: change that password first)."
+	echo "http://`hostname`/primal/ (username and password primal/primal; it asks for a new password at the first login)."
 	echo "Their folders default to $PRIMAL_DATA."
 else
 	echo "PRIMAL upgrade complete."

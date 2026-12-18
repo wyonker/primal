@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 2.02.00
-	//2026-12-14
+	//Version 2.02.01
+	//2026-12-18
 	//Start, stop and restart prim_server (the prim_server.service systemd service) on this server, and show
 	//the storescp receivers that are running against the ones that should be.
 session_start();
@@ -13,11 +13,8 @@ header( "Pragma: no-cache" );
 require_once('config.php');
 require_once('functions.php');
 
-if ($_SESSION['active'] != '1')
-{
-    header("Location: login.php");
-    exit();
-}
+//Setup's level, like the rest of Setup.
+fRequireLevel(PRIMAL_SETUP_LEVEL);
 
 //Each form carries a per-session token, so another site can't make a logged-in browser press a button.
 if(empty($_SESSION['svc_token'])) {

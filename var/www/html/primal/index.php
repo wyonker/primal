@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.04.04
-	//2026-12-15
+	//Version 1.04.05
+	//2026-12-18
 	//The study list: one line per study and destination it was sent to (a study not sent yet has one line).
 	//A study is a group of receives (receive.group_puid): a sender that sends each series of a study in its
 	//own association makes one receive (PUID) per series, and prim_server puts those of one study that arrive
@@ -40,6 +40,8 @@ $arrReload = array('c' => isset($_GET['c']) ? (int)$_GET['c'] : 0, 'o' => isset(
 if($strGroupView !== '') {
 	$arrReload = array('g' => $strGroupView);
 }
+//auto=1: an automatic reload, which doesn't count as activity for the logout timeout (functions.php).
+$arrReload['auto'] = 1;
 $strReloadUrl = 'index.php?' . http_build_query($arrReload);
 
 function fH($strValue) {
