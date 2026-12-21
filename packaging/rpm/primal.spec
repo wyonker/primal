@@ -1,10 +1,13 @@
-# Version 1.00.10
-# 2026-12-15
+# Version 1.01.00
+# 2026-12-21
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
 
 %global primal_root /opt/primal
 %global primal_data /var/opt/primal
+# The web pages, served at /primal by an Alias in /etc/httpd/conf.d/primal.conf (before 5.07.00: /var/www/html/primal).
+%global primal_web %{_datadir}/primal/web
+%global primal_oldweb /var/www/html/primal
 %global dcmtk_version 3.7.1
 %global debug_package %{nil}
 # DCMTK's libraries are private to primal-dcmtk, which doesn't advertise them; prim_server requires
@@ -65,7 +68,7 @@ Requires:       php-mysqlnd
 Requires:       sudo
 
 %description web
-The PRIMAL web pages, in /var/www/html/primal: studies, receivers, destinations and rules, resending,
+The PRIMAL web pages, in %{primal_web} (served at /primal; settings in /etc/primal/config.php): studies, receivers, destinations and rules, resending,
 and starting and stopping prim_server.
 
 %prep
@@ -108,11 +111,13 @@ do
     install -d -m 0755 %{buildroot}%{primal_data}/$DIR
 done
 install -d -m 0755 %{buildroot}%{_localstatedir}/log/primal
-# Web
-install -d -m 0755 %{buildroot}/var/www/html/primal/tmp
-install -m 0644 var/www/html/primal/*.php var/www/html/primal/*.css %{buildroot}/var/www/html/primal/
-# The pages, except config.php (the database login, kept on upgrade).
-(cd %{buildroot} && ls var/www/html/primal/*.php var/www/html/primal/*.css | grep -v "/config.php$" | sed "s|^|/|") > web.files
+# Web: the pages, and their settings (the database login, kept on upgrade) in /etc/primal.
+install -d -m 0755 %{buildroot}%{primal_web}
+install -m 0644 var/www/html/primal/*.php var/www/html/primal/*.css %{buildroot}%{primal_web}/
+# The settings as packaged, copied to /etc/primal/config.php by %%post when it isn't there.  That file is a %%ghost:
+# the package owns it but never writes it, so an upgrade can't put the placeholder over a login.
+install -D -m 0644 etc/primal/config.php %{buildroot}%{_datadir}/primal/config.php.dist
+touch %{buildroot}%{_sysconfdir}/primal/config.php
 install -D -m 0440 packaging/rpm/primal.sudoers %{buildroot}%{_sysconfdir}/sudoers.d/primal
 install -D -m 0755 packaging/rpm/prim_service_web %{buildroot}%{primal_root}/bin/prim_service_web
 # Browsers recheck default.css after an upgrade instead of keeping their cached copy.
@@ -142,6 +147,21 @@ fi
 %systemd_postun_with_restart prim_server.service
 
 %post web
+# The pages' settings (the database login).  5.07.00 moved them from %{primal_oldweb}/config.php, which an
+# upgrade carries over as it is; a new install gets the packaged placeholder.  The old package's copy is still
+# in place here (it is set aside as config.php.rpmsave after this), and %%posttrans removes it.
+if [ ! -s %{_sysconfdir}/primal/config.php ]
+then
+    if [ -f %{primal_oldweb}/config.php ]
+    then
+        cp -p %{primal_oldweb}/config.php %{_sysconfdir}/primal/config.php
+    else
+        cp %{_datadir}/primal/config.php.dist %{_sysconfdir}/primal/config.php
+    fi
+fi
+chown root:apache %{_sysconfdir}/primal/config.php 2>/dev/null || :
+chmod 0640 %{_sysconfdir}/primal/config.php
+restorecon %{_sysconfdir}/primal/config.php >/dev/null 2>&1 || :
 # The web pages read primal.db (database version, data folder).
 if getent passwd apache >/dev/null && ! id -nG apache | grep -qw primal
 then
@@ -151,6 +171,27 @@ fi
 %{primal_root}/bin/primal_selinux || :
 # php-fpm runs the pages as apache: restart it so it picks up the primal group.
 systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
+
+%posttrans web
+# After the move: the old package's config.php was set aside as config.php.rpmsave (or, from an install that
+# copied the pages in by hand, left as it was).  A copy that matches /etc/primal/config.php goes.  Anything else
+# left in the old folder stays, with a note.
+for OLD in %{primal_oldweb}/config.php.rpmsave %{primal_oldweb}/config.php
+do
+    if [ -f "$OLD" ] && cmp -s "$OLD" %{_sysconfdir}/primal/config.php
+    then
+        rm -f "$OLD"
+    fi
+done
+if [ -d %{primal_oldweb} ] && [ ! -e %{primal_oldweb}/MOVED.txt ] && ! rmdir %{primal_oldweb} 2>/dev/null
+then
+    cat > %{primal_oldweb}/MOVED.txt <<'EOF'
+The PRIMAL web pages moved in 5.07.00: the pages are in %{primal_web} (still served at /primal), and their
+settings (the database login and the LDAP settings) are in /etc/primal/config.php.  Nothing in this folder is
+used any more: what is left here was not installed by PRIMAL's packages.
+EOF
+fi
+exit 0
 
 %files server
 %license LICENSE
@@ -180,15 +221,19 @@ systemctl try-restart php-fpm.service httpd.service >/dev/null 2>&1 || :
 %dir %{primal_data}/archive
 %dir %{_localstatedir}/log/primal
 
-%files web -f web.files
-%dir /var/www/html/primal
-%attr(0640,root,apache) %config(noreplace) /var/www/html/primal/config.php
-%attr(0755,apache,apache) %dir /var/www/html/primal/tmp
+%files web
+%dir %{_datadir}/primal
+%{primal_web}
+%{_datadir}/primal/config.php.dist
+%ghost %attr(0640,root,apache) %config(noreplace) %{_sysconfdir}/primal/config.php
 %attr(0440,root,root) %config(noreplace) %{_sysconfdir}/sudoers.d/primal
 %{primal_root}/bin/prim_service_web
 %config(noreplace) %{_sysconfdir}/httpd/conf.d/primal.conf
 %doc %{primal_root}/share/CHANGELOG.md
 
 %changelog
+* Mon Dec 21 2026 Will Yonker - %{primal_version}-1
+- The web pages move to %{primal_web}, their settings to /etc/primal/config.php.
+
 * Thu Dec 03 2026 Will Yonker - %{primal_version}-1
 - First packaged release: /opt/primal layout, prim_server with retention, web start/stop through systemd.

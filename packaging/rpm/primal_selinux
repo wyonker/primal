@@ -1,12 +1,13 @@
 #!/bin/bash
-# Version 1.00.00
-# 2026-12-14
+# Version 1.01.00
+# 2026-12-21
 # License GPLv3
 # SELinux labels for PRIMAL, so its web pages work with SELinux enforcing.  prim_server itself runs
 # unconfined (unconfined_service_t) and needs none of this; the web server (httpd_t) does:
 #   - the data folders: readable by the web pages (httpd_sys_content_t), for the image preview, the
 #     header dump, tag editing and the folder sizes on the overview page;
-#   - /var/log/primal: the web server's log type (httpd_log_t), so the service page can show the log
+#   - /usr/share/primal/web, the pages themselves (since 5.07.00): web content (httpd_sys_content_t);
+#   - /var/log/primal: the web server's log type (httpd_log_t), so the Logs page and the overview can show them
 #     and logrotate still rotates it;
 #   - /opt/primal/bin/prim_service_web: httpd_unconfined_script_exec_t (see that file).
 # The rules are recorded even while SELinux is disabled, so turning it on later (with a relabel) gives
@@ -36,7 +37,7 @@ DATA=${DATA:-/var/opt/primal}
 DATA=${DATA%/}
 
 # Folder (or file) and its type.
-RULES="$DATA:httpd_sys_content_t /var/opt/primal:httpd_sys_content_t /var/log/primal:httpd_log_t"
+RULES="$DATA:httpd_sys_content_t /var/opt/primal:httpd_sys_content_t /var/log/primal:httpd_log_t /usr/share/primal/web:httpd_sys_content_t"
 for EXTRA in "$@"
 do
 	EXTRA=${EXTRA%/}

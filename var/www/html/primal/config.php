@@ -1,24 +1,18 @@
 <?php
-//Version 1.01.02
-//Build 4
-//2026-05-07
+//Version 2.00.00
+//2026-12-21
 //License GPLv3
 //Written by Will Yonker
-    $DBHost = "localhost";
-    $DBUser = "test";
-    $DBPass = "test";
-    $DBName = "test";
-    $LDAPHost = "test";
-    $LDAPDomain = "test.com";
-    $LDAPBaseDN = "DC=test,DC=com";
-    $LDAPGroup = "End Users";
-    $LDAPDN = "test.com";
-    $LDAPShortName = "test";
-    if($DBUser == "test") {
-        //The config file has not be setup.  Need to redirect.
-        header("Location: newsetup.php");
-        exit();
-    } else {
+//The pages' settings are in /etc/primal/config.php (the database login and the LDAP settings), which each server
+//keeps on upgrade; this file only reads them and connects to the database.  Before 5.07.00 the settings and this
+//code were one file in the web folder; a file carried over from then connects by itself ($conn is set already).
+    require '/etc/primal/config.php';
+    if(!isset($conn)) {
+        if(($DBUser ?? "test") == "test") {
+            //The login isn't set up yet.
+            header("Location: newsetup.php");
+            exit();
+        }
         try {
             $conn = new mysqli($DBHost, $DBUser, $DBPass, $DBName);
         } catch (Exception $e) {

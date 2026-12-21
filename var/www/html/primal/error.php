@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-    //Version 1.02.00
-    //2026-12-08
+    //Version 1.02.01
+    //2026-12-21
     //Written by Will Yonker
     
     session_start();
@@ -27,7 +27,7 @@ if(isset($_GET['e'])) {
         echo '<h2>ERROR:  Unable to connect to the database with the login in config.php.</h2>';
         echo '<h3>To fix the login, run install.bash as root on the PRIMAL server, from the PRIMAL source folder.  It keeps what works and gives the login in config.php access, or sets one up:</h3>';
         echo '<pre>sudo ./install.bash</pre>';
-        echo '<h3>Or fix $DBUser, $DBPass and $DBName in ' . htmlspecialchars(__DIR__) . '/config.php by hand.  Also check that MariaDB is running and the login is not locked.  Then <a href="index.php">try again</a>.</h3>';
+        echo '<h3>Or fix $DBUser, $DBPass and $DBName in /etc/primal/config.php by hand.  Also check that MariaDB is running and the login is not locked.  Then <a href="index.php">try again</a>.</h3>';
         echo '</BODY>';
         echo '</HTML>';
         exit();

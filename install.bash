@@ -1,5 +1,5 @@
 #!/bin/bash
-#Version 33
+#Version 34
 #2026-12-21
 # Author:  Will Yonker
 # License GPLv3
@@ -18,13 +18,14 @@
 # Run it again to upgrade: it builds the packages from the source as it is now and installs them.
 # For an unattended run, set PRIMAL_USE_INSTALLED_DCMTK and PRIMAL_REUSE_DCMTK (yes or no),
 # PRIMAL_DCMTK_TGZ=<file>, PRIMAL_SERVERNAME=<name>, and PRIMAL_DBUSER and PRIMAL_DBPASS (the database login
-# to set up when neither /etc/primal/primal.db nor the web config.php has one).
+# to set up when neither /etc/primal/primal.db nor /etc/primal/config.php has one).
 #
 # Layout (version 22 and later):
 #   /opt/primal          programs: bin/ (prim_server and the DCMTK tools), lib64/, etc/dcmtk, share/,
 #                        scripts/ (script rules)
 #   /var/opt/primal      study data: inbound/, processing/, outbound/, sent/, hold/, error/, archive/
-#   /etc/primal          configuration;  /var/log/primal  logs
+#   /etc/primal          configuration (config.php: the web pages' database login);  /var/log/primal  logs
+#   /usr/share/primal/web the web pages, served at /primal (version 34 and later; before, /var/www/html/primal)
 # A server set up by an older install.bash (everything under /home/dicom) is moved with
 # migrate_layout.bash, run once after this script.
 
@@ -431,12 +432,13 @@ echo "Installing the PRIMAL packages"
 	do
 		echo "  `rpm -q $PKG`"
 	done
-	#Earlier versions copied the web pages in themselves: remove pages no package installs any more (a
-	#file a package owns stays, and so does the database login in config.php).
+	#The pages were in /var/www/html/primal before 5.07.00 (and earlier versions copied them in themselves):
+	#remove what is left there that no package installs (primal-web carries config.php over to /etc/primal;
+	#a config.php still there is kept, and so are the archive migration pages, served from there).
 	for FILE in /var/www/html/primal/*
 	do
 		case "`basename "$FILE"`" in
-			config.php|config.php.rpmnew|config.php.rpmsave|tmp) continue ;;
+			config.php|config.php.rpmnew|config.php.rpmsave|migration|MOVED.txt) continue ;;
 		esac
 		if ! rpm -qf "$FILE" >/dev/null 2>&1
 		then
@@ -450,6 +452,12 @@ echo "Installing the PRIMAL packages"
 	chmod 755 /etc/primal
 	chown root:primal /etc/primal/primal.db
 	chmod 640 /etc/primal/primal.db
+	#The web pages' database login: root and apache only.
+	if [ -f /etc/primal/config.php ]
+	then
+		chown root:apache /etc/primal/config.php
+		chmod 640 /etc/primal/config.php
+	fi
 
 #This server's name in the PRIMAL database (SERVERNAME in /etc/primal/primal.db).  Several servers can
 #share one database, so each needs its own name, and it must not change once the server is in use
@@ -584,7 +592,7 @@ echo "Restarting Apache"
 #(DBHOST localhost or 127.0.0.1).  The database must be primal (DBNAME, $DBName): it is the one PRIMAL
 #creates and upgrades, and nothing else is ever granted.
 PRIMAL_DB_FILE=/etc/primal/primal.db
-PRIMAL_WEB_CONF=/var/www/html/primal/config.php
+PRIMAL_WEB_CONF=/etc/primal/config.php
 #KEY= from primal.db.
 fDbConf() { sed -n "s/^[[:space:]]*$1[[:space:]]*=//p" "$PRIMAL_DB_FILE" 2>/dev/null | tr -d '\r' | head -1; }
 #$Name = "value"; from config.php, with PHP's \\, \" and \$ undone.

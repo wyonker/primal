@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 1.00.07
-#2026-12-15
+#Version 1.00.08
+#2026-12-21
 # Author:  Will Yonker
 # License GPLv3
 #
@@ -126,7 +126,7 @@ then
 fi
 
 #The files the packages are built from, as they are in this working tree.
-FILES="LICENSE CHANGELOG.md etc/primal/primal.db etc/primal/primal.version etc/primal/keyimage.conf.example
+FILES="LICENSE CHANGELOG.md etc/primal/primal.db etc/primal/primal.version etc/primal/keyimage.conf.example etc/primal/config.php
 	home/source/prim_server.cpp home/source/file_crypto.cpp home/source/file_crypto.h home/source/get_key_image.bash
 	home/dicom/install/install.sql home/dicom/install/db home/dicom/install/primal_db.bash var/www/html/primal
 	packaging/rpm/prim_server.service packaging/rpm/primal.sudoers packaging/rpm/primal.logrotate

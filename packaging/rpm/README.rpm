@@ -1,12 +1,14 @@
 PRIMAL from RPM packages
-Version 1.00.09, 2026-12-21
+Version 1.00.10, 2026-12-21
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
   primal-server  prim_server (/opt/primal/bin), script rules (/opt/primal/scripts), the prim_server
                  service, /etc/primal, study folders in /var/opt/primal, logs in /var/log/primal.
-  primal-web     The web pages in /var/www/html/primal and the sudo rule that lets them start, stop
-                 and restart prim_server.
+  primal-web     The web pages in /usr/share/primal/web (served at /primal by /etc/httpd/conf.d/primal.conf),
+                 their settings in /etc/primal/config.php, and the sudo rule that lets them start, stop
+                 and restart prim_server.  Before 5.07.00 the pages were in /var/www/html/primal; the
+                 upgrade carries config.php over to /etc/primal.
 
 Building the RPMs
   Build on an AlmaLinux or RHEL 9/10 machine (one machine can build for both).  The packages are built
@@ -56,7 +58,7 @@ New server
      With Mirth Connect, also grant its login the HL7 database:
        mysql -e "GRANT ALL ON mirth_primal.* TO 'mirth'@'localhost';"
   3. Put the first login in /etc/primal/primal.db (DBUSER, DBPASS) and the second in
-     /var/www/html/primal/config.php ($DBUser, $DBPass, and $DBName = "primal"), along with the LDAP
+     /etc/primal/config.php ($DBUser, $DBPass, and $DBName = "primal"), along with the LDAP
      settings.  The web pages show a "Not set up yet" page until config.php has a login.  Don't use
      MariaDB's root login in either file: the web pages can't log in as root without a password.
   4. Several servers sharing one database: give each a SERVERNAME= in /etc/primal/primal.db before

@@ -43,6 +43,34 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.07.00 (2026-12-21)
+
+- The web pages moved out of the web server's own folder, to where packaged web applications go (primal.spec
+  1.01.00, primal-httpd.conf 1.02.00).  Their address is still /primal.
+  - The pages are in /usr/share/primal/web, served at /primal by an Alias in /etc/httpd/conf.d/primal.conf.
+    Before, they were in /var/www/html/primal.
+  - Their settings (the database login and the LDAP settings) are in /etc/primal/config.php (root:apache,
+    0640), outside any folder the web server serves.  The config.php with the pages (2.00.00) only reads it
+    and connects to the database.
+  - The upgrade carries an existing /var/www/html/primal/config.php over to /etc/primal unchanged, then
+    removes the old copy.  Anything else left in /var/www/html/primal wasn't installed by PRIMAL's packages;
+    it stays, with a MOVED.txt saying where things went.
+  - A new install gets the placeholder settings from /usr/share/primal/config.php.dist.  The package owns
+    /etc/primal/config.php but never writes it (an RPM %ghost file), so no upgrade can put the placeholder over
+    a login.  Removing primal-web removes it.
+  - The archive migration pages (/primal/migration) aren't part of the packages.  Where a server has them,
+    they stay in /var/www/html/primal/migration and keep their address.
+  - The empty, unused web tmp folder is gone.
+- primal_selinux 1.01.00 labels /usr/share/primal/web as web content.
+- install.bash 34 reads and sets the web login in /etc/primal/config.php.  error.php, newsetup.php and
+  README.rpm say where it is now.
+
+### Upgrade notes
+
+- Edit the web pages' database login and LDAP settings in /etc/primal/config.php from now on.
+- Anything outside PRIMAL that points at /var/www/html/primal (notes, backups, monitoring) needs the new
+  places.
+
 ## 5.06.02 (2026-12-21)
 
 - New Logs page (logs.php 1.00.00), for security level 254, linked from the Server Overview and Setup.
