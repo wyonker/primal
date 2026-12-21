@@ -43,6 +43,24 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.06.01 (2026-12-21)
+
+- Sends that could never go no longer fill primal.log (prim_server 4.15.01).
+  - A send to a destination that was deleted on the Setup page stayed queued.  prim_server logged "No
+    destination found.  Not sending." for it every 3 seconds, for good.  It now fails on the first try
+    ("its destination ... no longer exists"), and the study moves on: to sent_dir if another destination
+    got it, otherwise to error_dir.  Sends already stuck like this are cleared the same way after the
+    upgrade.
+  - A destination with no receiver fails the same way.
+  - A send to an inactive destination still waits until the destination is made active again, but is
+    logged once instead of every 3 seconds.
+  - A send held for its HL7 final (key images) is no longer logged every 3 seconds while it waits.  The
+    "waiting to send" line still appears about every 5 minutes.
+  - "Processing send for" is logged once a send is going, and now names the destination and its AET
+    (the separate "Sending to AET" line is gone).
+  - The HL7 branch now reads the send's start time correctly.  The old check only worked by accident,
+    and a blank time would have stopped prim_server.
+
 ## 5.06.00 (2026-12-21)
 
 - AD (LDAP) logins use the PRIMAL account (login2.php 1.02.00).  Every login, AD or local, now needs an

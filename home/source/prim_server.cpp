@@ -91,7 +91,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.15.00";
+const std::string strVersionNum = "4.15.01";
 const std::string strVersionDate = "2026-12-21";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -8841,15 +8841,15 @@ void fSend() {
                     strComplete = row[6];
                     const std::string strSLocation = fRowStr(row, 7);
                     fSendStudyInfo(mconnect, strPUID, strStudyID, strAccn, strOrg);
-                    strLogMessage = strPUID + " SEND  Processing send for " + strAccn + ".";
-                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                     if(strAccn.size() > 3) {
                         strNewAccn = strAccn.substr(0, strAccn.size()-3);
                     }
                     strCMD = "date +\%s -d \"" + strStartSend + "\"";
                     strDate = exec(strCMD.c_str());
+                    //Without the newline date prints (the old test was the wrong way round, and stoi("") throws).
+                    strDate.erase(std::remove_if(strDate.begin(), strDate.end(), ::isspace), strDate.end());
                     intDateCheck = !strDate.empty() && std::all_of(strDate.begin(), strDate.end(), ::isdigit);
-                    if (intDateCheck == 0) {
+                    if (intDateCheck == 1) {
                         intStartSec = stoi(strDate.c_str());
                     } else {
                         strLogMessage = strPUID + " SEND  WARN: Unable to determine start time.  Skipping...";
@@ -8945,14 +8945,12 @@ void fSend() {
                                         strSendOrder = mapSend["send_order"];
                                         strSendActive = mapSend["active"];
                                         sendTarget = fSendTarget(mapSend);
-                                        strLogMessage = strPUID + " SEND  " + strAccn + " Sending to AET " + strSendAET;
-                                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                     }
                                     mysql_free_result(result2);
                                 } else {
-                                    strLogMessage = strPUID + " SEND  " + strAccn + " No destination found.  Not sending.";
-                                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                    //Its destination was deleted (Setup): it can never go, so it fails now instead of being looked at every pass.
                                     mysql_free_result(result2);
+                                    fSendFailed(mconnect, strID, strPUID, strAccn, strDest, "1", "its destination (number " + strDestNum + ", " + strDest + ") no longer exists");
                                     continue;
                                 }
                             } else {
@@ -8961,13 +8959,15 @@ void fSend() {
                                 continue;                               
                             }
                             if(strSendActive == "0") {
-                                strLogMessage = strPUID + " SEND  " + strAccn + " " + strSendName + " is not active.  Not sending.";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                //Waits until the destination is made active again; logged once while it waits.
+                                fDiskWaitLog("inactive:" + strID, strPUID + " SEND  " + strAccn + " " + strSendName + " is not active.  The send waits until it is made active again.");
                                 continue;
                             }
+                            fDiskWaitOver("inactive:" + strID);
+                            //Logged once it is going: one held for the HL7 final or waiting for an inactive destination is looked at every pass.
+                            fWriteLog(strPUID + " SEND  Processing send for " + strAccn + " to " + strSendName + " (AET " + strSendAET + ").", "/var/log/primal/primal.log");
                             if(strRecId.empty()) {
-                                strLogMessage = strPUID + " SEND  " + strAccn + " No receiving configuration assigned.  Not sending.";
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, "1", "the destination " + strSendName + " has no receiver");
                                 continue;
                             }
                             strQuery3 = "SELECT DISTINCT ilocation FROM image WHERE puid = '" + strPUID + "';";
@@ -9090,8 +9090,9 @@ void fSend() {
                         }
                     }
 
-                    strLogMessage = strPUID + " SEND  Send processing complete.";
-                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                    if(intSend > 0) {
+                        fWriteLog(strPUID + " SEND  Send processing complete.", "/var/log/primal/primal.log");
+                    }
                 }
             }
             mysql_free_result(result);
@@ -9121,8 +9122,6 @@ void fSend() {
                     strComplete = row[6];
                     fSendStudyInfo(mconnect, strPUID, strStudyID, strAccn, strOrg);
 
-                    strLogMessage = strPUID + " SEND  Processing send for " + strAccn + ".";
-                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                     if(strAccn.size() > 3) {
                         strNewAccn = strAccn.substr(0, strAccn.size()-3);
                     }
@@ -9161,14 +9160,12 @@ void fSend() {
                                 strSendEncrypt = mapSend["send_encrypt"];
                                 sendTarget = fSendTarget(mapSend);
                                 strSendActive = mapSend["active"];
-                                strLogMessage = strPUID + " SEND  " + strAccn + " Sending to AET " + strSendAET;
-                                fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                             }
                             mysql_free_result(result2);
                         } else {
-                            strLogMessage = strPUID + " SEND  " + strAccn + " No destination found.  Not sending.";
-                            fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                            //Its destination was deleted (Setup): it can never go, so it fails now instead of being looked at every pass.
                             mysql_free_result(result2);
+                            fSendFailed(mconnect, strID, strPUID, strAccn, strDest, "1", "its destination (number " + strDestNum + ", " + strDest + ") no longer exists");
                             continue;
                         }
                     } else {
@@ -9177,13 +9174,15 @@ void fSend() {
                         continue;                               
                     }
                     if(strSendActive == "0") {
-                        strLogMessage = strPUID + " SEND  " + strAccn + " " + strSendName + " is not active.  Not sending.";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                        //Waits until the destination is made active again; logged once while it waits.
+                        fDiskWaitLog("inactive:" + strID, strPUID + " SEND  " + strAccn + " " + strSendName + " is not active.  The send waits until it is made active again.");
                         continue;
                     }
+                    fDiskWaitOver("inactive:" + strID);
+                    //Logged once it is going: one waiting for an inactive destination is looked at every pass.
+                    fWriteLog(strPUID + " SEND  Processing send for " + strAccn + " to " + strSendName + " (AET " + strSendAET + ").", "/var/log/primal/primal.log");
                     if(strRecId.empty()) {
-                        strLogMessage = strPUID + " SEND  " + strAccn + " No receiving configuration assigned.  Not sending.";
-                        fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                        fSendFailed(mconnect, strID, strPUID, strAccn, strSendName, "1", "the destination " + strSendName + " has no receiver");
                         continue;
                     }
                     //Send from the folder recorded for this destination (send.slocation).  Rows without
