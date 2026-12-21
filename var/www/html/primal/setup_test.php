@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.05
-	//2026-12-18
+	//Version 1.01.06
+	//2026-12-21
     //Rule test (setup.php's "test" link: setup_test.php?action=Rule&rec=<receiver>&rule=<rule>).  Shows the
     //rule's type, tag, operator, condition and action value, which can be changed here to try them out.
     //Nothing here is saved: the rule is changed only on setup.php.  The test is run by prim_server -testrule,
@@ -218,7 +218,9 @@ Display_Header2();
 echo "<H2>System Setup</H2>";
 echo '<H3><a href="setup_user.php">Setup User</a></H3>';
 echo '<H3><a href="setup_db.php">Setup Database</a></H3>';
-echo '<H3><a href="setup_restart.php">PRIMAL Service (start, stop, restart)</a></H3>';
+if((int)($_SESSION['login_sec_level'] ?? 0) >= 254) {
+	echo '<H3><a href="overview.php">Server Overview (start, stop and restart)</a></H3>';
+}
 echo '<H3><a href="setup.php?action=defaults">Modify Default Settings</a></H3>';
 echo '<H3>Rule test: ' . fH($arrSaved['proc_name']) . ' (changes here are not saved)</H3>';
 

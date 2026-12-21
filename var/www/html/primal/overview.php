@@ -1,9 +1,10 @@
 <?php
 	//License GPLv3
-	//Version 1.00.02
-	//2026-12-15
+	//Version 1.01.00
+	//2026-12-21
 	//Server overview, for security level 254: prim_server's state (with Start, Stop and Restart), the DCMTK
-	//programs running, its queues, the system's load, memory and busiest processes (from top), disk space (df)
+	//programs running, each receiver's storescp listener against its settings, the end of primal.log (with a link
+	//to the Logs page, logs.php), its queues, the system's load, memory and busiest processes (from top), disk space (df)
 	//with the disk space guard's levels, what PRIMAL keeps on each disk (disk_status) and its Keep running override,
 	//the size of each receiver's folders (du), and the size of the study and work tables in the primal database.
 	//Folders and tables are always shown in the same order, so two visits (or two servers) can be compared at a glance.
@@ -29,7 +30,7 @@ if($strLocalTime !== false && ($intPos = strpos($strLocalTime, 'zoneinfo/')) !==
 	@date_default_timezone_set(substr($strLocalTime, $intPos + 9));
 }
 
-//Start, stop and restart: the same per-session token and sudo commands as setup_restart.php.
+//Start, stop and restart: a per-session token, and fPrimServerControl (functions.php) runs the command.
 if(empty($_SESSION['svc_token'])) {
 	$_SESSION['svc_token'] = bin2hex(random_bytes(16));
 }
@@ -256,6 +257,126 @@ function fOvDcmtk() {
 	return $arrProcs;
 }
 
+//The receivers prim_server starts on this server: active, DICOM (rec_type 1), not !Global!, and with Server
+//set to this server's name.  Without SERVERNAME in primal.db, also those left at blank or localhost (as prim_server does).
+function fOvExpectedReceivers() {
+	global $conn;
+	$strName = fPrimalServerName();
+	$bConfigured = (bool)preg_match('/^[ \t]*SERVERNAME[ \t]*=[ \t]*[A-Za-z0-9._-]{1,64}[ \t\r]*$/m', (string)@file_get_contents('/etc/primal/primal.db'));
+	$strCond = "conf_server = '" . $conn->real_escape_string($strName) . "'";
+	if(!$bConfigured) {
+		$strCond = "(" . $strCond . " OR conf_server IS NULL OR TRIM(conf_server) IN ('', 'localhost'))";
+	}
+	return fOvRows("SELECT conf_rec_id, conf_name, rec_port, rec_aet FROM conf_rec WHERE active = 1 AND rec_type = 1 AND conf_name NOT LIKE '!%' AND "
+		. $strCond . " ORDER BY conf_rec_id;") ?? array();
+}
+
+//The receivers table: for each receiver, whether its storescp listener is running with its settings.  prim_server
+//starts one per receiver (storescp --fork ... -aet <AET> ... -ss <conf_rec_id> ... <port>); a listener is a storescp
+//whose parent isn't one (with --fork each association is a child storescp).
+function fOvReceivers($arrDcmtk, $strState) {
+	$arrRecs = fOvExpectedReceivers();
+	echo '<p class="ovnote">Receivers (the storescp listener prim_server keeps up for each):</p>';
+	if($arrDcmtk === null) {
+		echo '<p class="ovnote">The process list isn\'t available to the web server.</p>';
+		return;
+	}
+	$arrListeners = array();
+	foreach($arrDcmtk as $arrProc) {
+		if($arrProc['comm'] != 'storescp' || (isset($arrDcmtk[$arrProc['ppid']]) && $arrDcmtk[$arrProc['ppid']]['comm'] == 'storescp')) {
+			continue;
+		}
+		$arrArgs = $arrProc['args'];
+		$arrL = array('pid' => $arrProc['pid'], 'aet' => '', 'recid' => '', 'port' => '', 'secs' => $arrProc['secs'], 'children' => 0);
+		for($i = 1; $i < count($arrArgs); $i++) {
+			$strNext = $arrArgs[$i + 1] ?? '';
+			if($arrArgs[$i] == '-aet' || $arrArgs[$i] == '--aetitle') {
+				$arrL['aet'] = $strNext;
+			} elseif($arrArgs[$i] == '-ss' || $arrArgs[$i] == '--sort-on-study-uid') {
+				$arrL['recid'] = $strNext;
+			}
+		}
+		$strLast = (string)end($arrArgs);
+		$arrL['port'] = ctype_digit($strLast) ? $strLast : '';
+		foreach($arrDcmtk as $arrChild) {
+			if($arrChild['ppid'] === $arrProc['pid']) {
+				$arrL['children']++;
+			}
+		}
+		$arrListeners[$arrProc['pid']] = $arrL;
+	}
+	$fnText = function($arrL) {
+		$strText = 'PID ' . $arrL['pid'] . ', ' . $arrL['aet'] . ' : ' . $arrL['port'];
+		if($arrL['secs'] !== null) {
+			$strText .= ', for ' . fOvElapsed($arrL['secs']);
+		}
+		if($arrL['children'] > 0) {
+			$strText .= ', ' . $arrL['children'] . ' open connection' . ($arrL['children'] == 1 ? '' : 's');
+		}
+		return fOvH($strText);
+	};
+	$bRestart = false;
+	echo '<table border="1" cellpadding="4" class="ov"><tr><th>Receiver</th><th>Should listen on</th><th>Status</th><th>Running storescp</th></tr>';
+	if(empty($arrRecs)) {
+		echo '<tr><td colspan="4">No active DICOM receivers are set up for ' . fOvH(fPrimalServerName()) . '.</td></tr>';
+	}
+	foreach($arrRecs as $arrRec) {
+		//The listener prim_server started for this receiver carries its id (-ss); failing that, one on its port.
+		$strFound = '';
+		foreach($arrListeners as $strPID => $arrL) {
+			if($arrL['recid'] === (string)$arrRec['conf_rec_id']) {
+				$strFound = (string)$strPID;
+				break;
+			}
+		}
+		if($strFound === '') {
+			foreach($arrListeners as $strPID => $arrL) {
+				if($arrL['port'] === trim((string)$arrRec['rec_port'])) {
+					$strFound = (string)$strPID;
+					break;
+				}
+			}
+		}
+		echo '<tr><td>' . fOvH($arrRec['conf_rec_id'] . ' - ' . $arrRec['conf_name']) . '</td>';
+		echo '<td>' . fOvH(trim((string)$arrRec['rec_aet']) . ' : ' . trim((string)$arrRec['rec_port'])) . '</td>';
+		if($strFound === '') {
+			echo '<td><b style="color:red">Not running</b></td><td></td></tr>';
+			$bRestart = true;
+			continue;
+		}
+		$arrL = $arrListeners[$strFound];
+		unset($arrListeners[$strFound]);
+		$arrDiff = array();
+		if($arrL['port'] !== trim((string)$arrRec['rec_port'])) {
+			$arrDiff[] = 'port';
+		}
+		if($arrL['aet'] !== trim((string)$arrRec['rec_aet'])) {
+			$arrDiff[] = 'AE title';
+		}
+		if($arrL['recid'] !== (string)$arrRec['conf_rec_id']) {
+			$arrDiff[] = 'receiver';
+		}
+		if(empty($arrDiff)) {
+			echo '<td><b style="color:green">Running</b></td>';
+		} else {
+			echo '<td><b style="color:orange">Running, different ' . implode(', ', $arrDiff) . '</b></td>';
+			$bRestart = true;
+		}
+		echo '<td>' . $fnText($arrL) . '</td></tr>';
+	}
+	foreach($arrListeners as $arrL) {
+		echo '<tr><td>' . ($arrL['recid'] !== '' ? 'Receiver ' . fOvH($arrL['recid']) : '(unknown)') . '</td><td></td>';
+		echo '<td><b style="color:orange">Running, not expected</b></td><td>' . $fnText($arrL) . '</td></tr>';
+	}
+	echo '</table>';
+	if($bRestart && $strState == 'active') {
+		echo '<p class="ovnote">A receiver that is not running, or runs with old settings, starts with the new ones when prim_server is restarted.  If it still does not start, see the log below.</p>';
+	}
+	if(!empty($arrListeners)) {
+		echo '<p class="ovnote">"Not expected" is a storescp for a receiver that is inactive, belongs to another server or was removed, or one prim_server did not start (an old PRIMAL install, or started by hand).</p>';
+	}
+}
+
 //How long a process has been running: seconds, minutes, hours or days.
 function fOvElapsed($intSecs) {
 	if($intSecs < 60) {
@@ -414,7 +535,7 @@ if(!$bInstalled) {
 		echo '<button type="submit" name="action" value="restart" onclick="return confirm(\'Restart prim_server?  Receiving pauses for a few seconds.\');">Restart</button> ';
 		echo '<button type="submit" name="action" value="stop" onclick="return confirm(\'Stop prim_server?  This server stops receiving, processing and sending until it is started again.\');">Stop</button>';
 	}
-	echo ' &nbsp;<a href="setup_restart.php">Receivers and the log</a></form>';
+	echo ' &nbsp;<a href="logs.php">Logs</a></form>';
 }
 
 //----- The DCMTK programs running now: the storescp listeners prim_server keeps up, and whatever it has
@@ -454,6 +575,27 @@ if($arrDcmtk === null) {
 			. '<td title="' . fOvH($strArgs) . '"><code>' . fOvH(strlen($strArgs) > 110 ? substr($strArgs, 0, 107) . '...' : $strArgs) . '</code></td></tr>';
 	}
 	echo '</table>';
+}
+
+//----- Each receiver prim_server should be listening for, against the storescp listeners running.
+if($bInstalled) {
+	fOvReceivers($arrDcmtk, $strState);
+}
+
+//----- The end of primal.log, with a link to the Logs page.
+$strLogFile = '/var/log/primal/primal.log';
+if(is_readable($strLogFile) && ($fpLog = @fopen($strLogFile, 'r')) !== false) {
+	$intLogSize = (int)fstat($fpLog)['size'];
+	$intRead = min($intLogSize, 8192);
+	fseek($fpLog, $intLogSize - $intRead);
+	$arrLogLines = explode("\n", rtrim((string)fread($fpLog, $intRead)));
+	fclose($fpLog);
+	if($intRead < $intLogSize) {
+		array_shift($arrLogLines);   //Probably a partial line.
+	}
+	echo '<H3>Recent log (primal.log) &nbsp;<a class="button" href="logs.php">All logs</a></H3>';
+	echo '<pre style="text-align:left; font-size:12px; white-space:pre-wrap; word-break:break-all; border:1px solid #ccc; padding:6px;">'
+		. fOvH(implode("\n", array_slice($arrLogLines, -20))) . '</pre>';
 }
 
 //----- Queues: always the same rows, in the same order.

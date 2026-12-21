@@ -43,6 +43,26 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.06.02 (2026-12-21)
+
+- New Logs page (logs.php 1.00.00), for security level 254, linked from the Server Overview and Setup.
+  - Pick any log in /var/log/primal: the current ones (primal.log, receive.log, prim_server_out.log and the
+    rest) and logrotate's .gz copies.
+  - Newest lines first, 100 a page, with Newest, Newer and Older.  Only as much of the file as the page needs
+    is read, so a 1 GB log opens quickly.  A .gz copy is read from its start, so a big one takes longer.
+  - Search is case sensitive; tick "Ignore case" for any case.  "Errors and warnings only" shows just the
+    lines with ERROR, Error or WARN.  Matches are highlighted, errors are red and warnings orange.  The search
+    is kept for the session and never put in the page's address.
+  - Follow reloads the newest page every 5 seconds.
+- The PRIMAL Service page (setup_restart.php) is gone.  Start, Stop and Restart are on the Server Overview
+  (overview.php 1.01.00), which now also has:
+  - the receiver check that was on that page: each receiver's storescp listener, flagged when it is not
+    running or runs with old settings;
+  - the last 20 lines of primal.log, with a link to the Logs page.
+- Starting, stopping and restarting prim_server from the web now needs security level 254 (the Server
+  Overview's), not 250.  Setup links to the Server Overview and the Logs page for level 254 only.
+- prim_service_web 1.00.02: the storescp command, used only by the old page, is removed.
+
 ## 5.06.01 (2026-12-21)
 
 - Sends that could never go no longer fill primal.log (prim_server 4.15.01).

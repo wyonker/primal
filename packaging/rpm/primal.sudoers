@@ -1,4 +1,4 @@
-# PRIMAL web interface: start, stop and restart prim_server (setup_restart.php).  Packaged by primal-web.
+# PRIMAL web interface: start, stop and restart prim_server (the Server Overview, overview.php).  Packaged by primal-web.
 Cmnd_Alias PRIMAL_SERVICE = /usr/bin/systemctl --no-block start prim_server.service, \
                             /usr/bin/systemctl --no-block stop prim_server.service, \
                             /usr/bin/systemctl --no-block restart prim_server.service, \

@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.02.00
+	//Version 1.02.01
 	//2026-12-21
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -535,9 +535,9 @@ $resReq = mysqli_query($conn, "SELECT COUNT(*) AS n FROM access_request WHERE st
 $intReq = $resReq ? (int)mysqli_fetch_assoc($resReq)['n'] : 0;
 echo '<H3><a href="setup_user.php">Setup User</a>' . ($intReq > 0 ? ' (' . $intReq . ($intReq == 1 ? ' access request' : ' access requests') . ' waiting)' : '') . '</H3>';
 echo '<H3><a href="setup_db.php">Setup Database</a></H3>';
-echo '<H3><a href="setup_restart.php">PRIMAL Service (start, stop, restart)</a></H3>';
 if((int)($_SESSION['login_sec_level'] ?? 0) >= 254) {
-	echo '<H3><a href="overview.php">Server Overview (status, queues, load, disk and table sizes)</a></H3>';
+	echo '<H3><a href="overview.php">Server Overview (start, stop and restart, receivers, queues, load, disk and table sizes)</a></H3>';
+	echo '<H3><a href="logs.php">Logs</a></H3>';
 	echo '<H3><a href="setup_key.php">Encryption Key (where it is, moving it to a key server)</a></H3>';
 }
 echo '<H3><a href="changelog.php">Change Log (what changed in each version)</a></H3>';
