@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
-	//2026-12-18
+	//Version 1.02.00
+	//2026-12-21
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -475,7 +475,8 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			echo "Error:  Invalid input for destination Name...<br>";
 			exit();
 		}
-		$result = fSetupSave($conn, "INSERT INTO conf_send", array('conf_rec_id', 'send_name', 'send_aet', 'send_aec', 'send_hip', 'send_type', 'send_arc_dir', 'send_encrypt', 'send_port', 'send_time_out', 'send_comp_level', 'send_retry', 'send_username', 'send_password', 'active'));
+		$_POST['email_on_fail'] = isset($_POST['email_on_fail']) ? '1' : '0';
+		$result = fSetupSave($conn, "INSERT INTO conf_send", array('conf_rec_id', 'send_name', 'send_aet', 'send_aec', 'send_hip', 'send_type', 'send_arc_dir', 'send_encrypt', 'send_port', 'send_time_out', 'send_comp_level', 'send_retry', 'send_username', 'send_password', 'active', 'email_on_fail'));
 		if($result) {
 			header("Location: setup.php");
 		} else {
@@ -488,7 +489,8 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			echo "Error:  Invalid input for destination Name...<br>";
 			exit();
 		}
-		$result = fSetupSave($conn, "UPDATE conf_send", array('send_name', 'send_aet', 'send_org', 'send_aec', 'send_hip', 'send_type', 'send_arc_dir', 'send_encrypt', 'send_port', 'send_time_out', 'send_comp_level', 'send_retry', 'send_username', 'send_password', 'active'), 'conf_send_id', $_POST['conf_send_id']);
+		$_POST['email_on_fail'] = isset($_POST['email_on_fail']) ? '1' : '0';
+		$result = fSetupSave($conn, "UPDATE conf_send", array('send_name', 'send_aet', 'send_org', 'send_aec', 'send_hip', 'send_type', 'send_arc_dir', 'send_encrypt', 'send_port', 'send_time_out', 'send_comp_level', 'send_retry', 'send_username', 'send_password', 'active', 'email_on_fail'), 'conf_send_id', $_POST['conf_send_id']);
 		if($result) {
 			header("Location: setup.php");
 		} else {
@@ -518,7 +520,20 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 
 Display_Header2();
 echo "<H2>System Setup</H2>";
-echo '<H3><a href="setup_user.php">Setup User</a></H3>';
+//Email: whether PRIMAL can send its notices, and access requests waiting.
+$arrMailNotes = array();
+if(!fMailInstalled()) {
+	$arrMailNotes[] = 'This server has no mail server (Postfix), so PRIMAL can\'t send its emails.  See README.rpm, "Email".';
+}
+if(fPrimalEmail() === '') {
+	$arrMailNotes[] = 'The primal account has no email address, so PRIMAL\'s emails have nowhere to go.  Log in as primal, or set it on Setup User.';
+}
+foreach($arrMailNotes as $strMailNote) {
+	echo '<p style="color:#FF0000">' . htmlspecialchars($strMailNote, ENT_QUOTES) . '</p>';
+}
+$resReq = mysqli_query($conn, "SELECT COUNT(*) AS n FROM access_request WHERE status = 0");
+$intReq = $resReq ? (int)mysqli_fetch_assoc($resReq)['n'] : 0;
+echo '<H3><a href="setup_user.php">Setup User</a>' . ($intReq > 0 ? ' (' . $intReq . ($intReq == 1 ? ' access request' : ' access requests') . ' waiting)' : '') . '</H3>';
 echo '<H3><a href="setup_db.php">Setup Database</a></H3>';
 echo '<H3><a href="setup_restart.php">PRIMAL Service (start, stop, restart)</a></H3>';
 if((int)($_SESSION['login_sec_level'] ?? 0) >= 254) {
@@ -987,7 +1002,7 @@ if($_GET['action'] == 'Rec') {
 		echo '</form>';
 } else {
 		echo '<form action="setup.php" method="post">';
-		echo '<input type="hidden" name="conf_rec_id" value ="' . $_GET["rec"] . '" />';
+		echo '<input type="hidden" name="conf_rec_id" value ="' . (int)($_GET["rec"] ?? 0) . '" />';
 		echo '<input type="hidden" name="conf_proc_id" value ="0" />';
 		echo '<input type="hidden" name="proc_result" id="proc_result" value ="tag" />';
 		echo '<table border="1">';
@@ -1156,6 +1171,10 @@ if($_GET['action'] == 'Rec') {
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Number of Retries:</td>';
 		echo '<td><input type="text" name="send_retry" value ="' . fSH($row["send_retry"]) . '" /></td></tr>';
+		echo '<tr><td>' . 'Email when a send gives up:</td>';
+		echo '<td><input type="checkbox" name="email_on_fail" value="1"' . (((string)($row['email_on_fail'] ?? '1')) === '0' ? '' : ' checked') . ' /></td></tr>';
+		echo $strNoteStart . 'After the last retry, an email to the primal account\'s address (at most one every 30 minutes, listing them all).'
+			. '  Untick it for a destination where failures are normal, such as a test one.' . $strNoteEnd;
 		echo '<tr><td>' . 'Username:</td>';
 		echo '<td><input type="text" name="send_username" value ="' . fSH($row["send_username"]) . '" /></td></tr>';
 		echo '<tr><td>' . 'Password:</td>';
@@ -1183,7 +1202,7 @@ if($_GET['action'] == 'Rec') {
 		echo '</form>';
 	} else {
 		echo '<form action="setup.php" method="post">';
-		echo '<input type="hidden" name="conf_rec_id" value ="' . $_GET["rec"] . '" />';
+		echo '<input type="hidden" name="conf_rec_id" value ="' . (int)($_GET["rec"] ?? 0) . '" />';
 		echo '<input type="hidden" name="conf_send_id" />';
 		echo '<table border="1">';
 		echo '<tr><td>' . 'Destination Name:</td>';
@@ -1228,6 +1247,10 @@ if($_GET['action'] == 'Rec') {
 		echo '</select></td></tr>';
 		echo '<tr><td>' . 'Number of Retries:</td>';
 		echo '<td><input type="text" name="send_retry" value="3" /></td></tr>';
+		echo '<tr><td>' . 'Email when a send gives up:</td>';
+		echo '<td><input type="checkbox" name="email_on_fail" value="1" checked /></td></tr>';
+		echo $strNoteStart . 'After the last retry, an email to the primal account\'s address (at most one every 30 minutes, listing them all).'
+			. '  Untick it for a destination where failures are normal, such as a test one.' . $strNoteEnd;
 		echo '<tr><td>' . 'Username:</td>';
 		echo '<td><input type="text" name="send_username" /></td></tr>';
 		echo '<tr><td>' . 'Password:</td>';

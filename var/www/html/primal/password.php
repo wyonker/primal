@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
-	//2026-12-18
+	//Version 1.01.01
+	//2026-12-21
 	//Change a password.  Reached three ways ($_SESSION['callerid']):
 	//  - login2.php: a password that must be changed (active = -1, or the default password); the session isn't
 	//    logged in yet (active is -1), so this is the only page it can use.
@@ -37,7 +37,7 @@ $strTarget = $bAdminReset ? (string)$_SESSION['orig_loginid'] : (string)$_SESSIO
 //The user's row, or null.
 function fPwUser($strLoginID) {
 	global $conn;
-	$stmt = $conn->prepare("SELECT loginid, login_sec_level, active, password FROM user WHERE loginid = ?");
+	$stmt = $conn->prepare("SELECT loginid, login_sec_level, active, password, ad_user FROM user WHERE loginid = ?");
 	$stmt->bind_param("s", $strLoginID);
 	$stmt->execute();
 	$result = $stmt->get_result();
@@ -57,6 +57,9 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$_SESSION['perror'] = 2;
 	} elseif($strNew !== $strNew2) {
 		$_SESSION['perror'] = 1;
+	} elseif((int)($row['ad_user'] ?? 0) == 1) {
+		//An AD user's password is AD's: PRIMAL has none to change.
+		$_SESSION['perror'] = 8;
 	} elseif($bAdminReset && (int)$row['login_sec_level'] > (int)($_SESSION['login_sec_level'] ?? 0)) {
 		$_SESSION['perror'] = 7;
 	} elseif(!$bAdminReset && !fPasswordCheck($strCurrent, $row['password'])) {
@@ -122,6 +125,8 @@ if ($intError == 1) {
     $err_msg = "Error:  " . (string)($_SESSION['perror_text'] ?? '');
 } elseif ($intError == 7) {
     $err_msg = "Error:  You can't set the password of a user with a higher security level than yours.";
+} elseif ($intError == 8) {
+    $err_msg = "Error:  This is an AD user: their password is changed in AD, not here.";
 }
 echo '<div style="color:#FF0000;">' . htmlspecialchars($err_msg, ENT_QUOTES) . "</div><br>";
 echo '<form name="form1" method="post" action="password.php">';

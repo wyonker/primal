@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 32
-#2026-12-18
+#Version 33
+#2026-12-21
 # Author:  Will Yonker
 # License GPLv3
 
@@ -845,5 +845,12 @@ else
 			break
 		fi
 	done
+fi
+# Email: PRIMAL sends its notices through the mail server's sendmail (Postfix), which it doesn't install
+# (it serves the whole machine).  Just say so when there is none.
+if [ ! -x /usr/sbin/sendmail ]
+then
+	echo "This server has no mail server (/usr/sbin/sendmail), so PRIMAL can't email its notices yet.  See"
+	echo "packaging/rpm/README.rpm, \"Email\", to set up Postfix."
 fi
 echo "The packages are in $RPM_OUT: install them on other RHEL $OSVER servers with dnf (see packaging/rpm/README.rpm)."

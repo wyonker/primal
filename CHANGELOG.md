@@ -43,6 +43,85 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.06.00 (2026-12-21)
+
+- AD (LDAP) logins use the PRIMAL account (login2.php 1.02.00).  Every login, AD or local, now needs an
+  account in the user table.  For an AD user, AD only checks the password.  The account, with AD User
+  ticked, supplies the security level, receivers, permissions, page size and timeout.
+  - AD groups are no longer looked at.  Before, Primal_Admin gave level 250 and Primal_User level 100,
+    every AD user got receivers 1 to 9 and a 5-minute timeout, and the local account was ignored.
+  - An AD login whose PRIMAL account doesn't have AD User ticked is refused with a message saying so
+    (login.php 1.10.03).  One with no PRIMAL account goes to Request access (below).
+  - An AD account has no local password.  Its AD password can't be used without the AD box, and the
+    password page and its Reset Password links don't offer one (password.php 1.01.01, options.php
+    1.01.04).  Ticking AD User on Edit User clears any local password.  The primal account can't be
+    made an AD user, so there is always a way in without AD.
+  - Add User has an AD User box.  With it ticked no password is asked for.
+  - Active -1 (change the password) doesn't apply to an AD user: they log in as active.
+  - AD logins count toward the lockout like local ones.  A locked account isn't sent to AD at all.
+  - Login IDs may now hold dots, dashes and underscores as well as letters and numbers, for AD names
+    such as john.smith (functions.php 1.00.34 fLoginIDValid, the same rule on the login page, Add User
+    and Edit User).  Up to 36 characters, the column's size.
+  - If PHP's LDAP module isn't installed, AD logins are refused and the log says why.
+- Request access (request_access.php 1.00.00).  Someone AD accepts who has no PRIMAL account can ask
+  for one.  Only they can: the page takes a request for the AD name just accepted, within 10 minutes
+  of the login, so nobody can ask in someone else's name or fill the list from outside.
+  - Their name and email are filled in from their own AD entry (displayName, mail), and they can add
+    a note saying what they need.  Asking again while it waits updates the request.
+  - Setup User (setup_user.php 1.02.00) lists waiting requests, and Setup (setup.php 1.02.00) shows
+    how many.  Create account opens Add User (add_user.php 3.02.00) filled in as an AD user; adding
+    the account closes the request.  Decline takes an optional reason, for administrators only.
+  - A declined request is kept, and they can't ask again: their next AD login says the request was
+    declined, without the reason.  Setup User lists declined requests (folded away) with Allow
+    again, which lets them ask once more, and Create account.
+  - Each request, decline and allow-again is logged with who did it.
+- Email.  PRIMAL emails the primal account's address (prim_server 4.15.00):
+  - access requests, as they come in;
+  - PRIMAL stopping because a disk is full, and carrying on again;
+  - sends that gave up after their last retry, at most one email every 30 minutes listing them all.
+    Each destination has "Email when a send gives up" in Setup (ticked by default); untick it for one
+    where failures are normal, such as a test destination;
+  - the key server holding the master key can't be reached, and can again (checked every 10 minutes);
+  - prim_server starting again after it stopped without shutting down (a crash or a power loss).  It
+    keeps /var/opt/primal/prim_server.running while it runs and removes it when it stops cleanly.
+  No patient information goes in them: studies are named by their PUID.  The pages add emails to
+  mail_queue and prim_server's new mail thread hands them to the mail server's /usr/sbin/sendmail, so
+  the web server never sends mail itself and needs no SELinux change.  PRIMAL doesn't install or set up
+  the mail server (Postfix); install.bash (33) and Setup say when there is none, and README.rpm
+  (1.00.09) has an Email section on setting up Postfix.  What waits more than a day (no mail server or
+  no address yet) isn't sent.  Each email sent is logged in primal.log.
+- The primal account must have an email address.  A primal login without one goes to a page asking
+  for it (primal_email.php 1.00.00) and can't open any other until it is set.  Edit User
+  (update_user.php 1.01.07) shows Email for primal only, and won't save primal without one.  Nobody
+  else has an email address: AD users have theirs in AD.
+- Tested on EL10 (http) and EL9 (https), both with SELinux enforcing, with a stand-in for AD (the test
+  servers have none):
+  - Request access: offered only after an AD login with no account, filled in from AD, refused
+    without one.  Decline, the declined message (without the reason), Allow again, and Create account
+    closing the request.  An AD login to a local account got its message.
+  - Primal's email: asked for at login, every other page held back until set, bad addresses refused,
+    Edit User refusing primal without one.
+  - The destination's email box saved both ways.  A send that gave up, the disk guard stopping and
+    carrying on, and a killed prim_server each queued their email.
+  - On EL10, with Postfix delivering only on the server itself: the emails were delivered, the two
+    failed sends came as one email, a third within 30 minutes waited, and a line break in a subject
+    couldn't add a header.  The key server check wasn't tested: neither server uses a key server.
+  - No PHP warnings, no SELinux denials.  The 5.05.05 security tests passed again.
+
+### Database
+
+DBVER 16 (db/016.sql 1.00.00, install.sql 1.13.00, functions.php 1.00.34 PRIMAL_DBVER 16): user.email,
+conf_send.email_on_fail (default 1), and the access_request and mail_queue tables.
+
+### Upgrade notes
+
+AD users need a PRIMAL account now: add one for each (Add User, AD User ticked, the Login ID their AD
+name), or let them ask with Request access at their next login.  The AD groups Primal_Admin and
+Primal_User no longer matter.
+
+The next login as primal asks for its email address.  For the emails to go out, the server needs a mail
+server: see README.rpm, "Email".
+
 ## 5.05.05 (2026-12-18)
 
 - Setup (setup.php 1.01.00, default.css): the Add Receiver column is gone.  It was a column for a

@@ -91,8 +91,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.14.00";
-const std::string strVersionDate = "2026-12-15";
+const std::string strVersionNum = "4.15.00";
+const std::string strVersionDate = "2026-12-21";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -1316,6 +1316,7 @@ static void fRestoreRequests(MYSQL* mconnect);
 static void fKeyRequests(MYSQL* mconnect);
 static void fHL7Intake(MYSQL* mconnect);
 static void fDiskWatch(MYSQL* mconnect);
+static void fQueueMail(MYSQL* mconnect, const std::string& strKind, const std::string& strSubject, const std::string& strBody);
 static bool fDirRecPaused(const std::string& strRecID);
 
 void fEndReceive() {
@@ -3852,9 +3853,15 @@ static void fDiskWatch(MYSQL* mconnect) {
         const bool bStopped = fDiskStopped(&strWhy);
         if(bStopped && !bWasStopped) {
             fWriteLog("DISK  ERROR: " + strWhy + ".  Receiving, processing, sending, requests and retention wait.", "/var/log/primal/primal.log");
+            fQueueMail(mconnect, "disk", "PRIMAL on " + fServerName() + " stopped: a disk is full",
+                       "PRIMAL on " + fServerName() + " has stopped receiving, processing, sending, requests and retention:\n\n  " + strWhy
+                       + ".\n\nIt carries on by itself once every disk it uses is below " + std::to_string(g_intDiskResumePct)
+                       + "% full.  Server Overview shows the disks, and has Keep running to carry on anyway.  Another email follows when it carries on.\n");
         } else if(!bStopped && bWasStopped) {
             fWriteLog("DISK  PRIMAL carries on: " + std::string(g_bDiskOverride ? "overridden (Keep running)." : "every disk is below the resume level."),
                       "/var/log/primal/primal.log");
+            fQueueMail(mconnect, "disk", "PRIMAL on " + fServerName() + " carries on",
+                       "PRIMAL on " + fServerName() + " carries on: " + std::string(g_bDiskOverride ? "Keep running was turned on." : "every disk it uses is below the resume level.") + "\n");
         }
         bWasStopped = bStopped;
         if(g_bDiskOverride && !bAnyFull) {
@@ -7997,6 +8004,313 @@ static void fKeyRequests(MYSQL* mconnect) {
     }
 }
 
+//----- Email (database step 16; 4.15.00).
+//PRIMAL's notices go to the primal account's email address (user.email).  They are added to mail_queue (by
+//prim_server, and by the web pages for access requests), and the mail thread (fMail) hands each to the mail
+//server through its sendmail command, which Postfix provides; PRIMAL doesn't install or set up the mail
+//server.  Nothing here puts patient information in an email: studies are named by PUID only.
+//  - access_request: sent at once (request_access.php queues it).
+//  - disk: PRIMAL stopped for a full disk, or carries on (fDiskWatch); sent at once.
+//  - send_failed: a send gave up after its last retry, for destinations with email_on_fail (fSendFailed).
+//    At most one email every PRIM_MAIL_DIGEST_MINUTES, listing every one since the last.
+//  - key: the key server can't be reached, or can again (fKeyCheck); sent at once.
+//  - restart: prim_server started again after stopping unexpectedly (main); sent at once.
+static const char* PRIM_SENDMAIL = "/usr/sbin/sendmail";
+static const int PRIM_MAIL_DIGEST_MINUTES = 30;
+static const char* PRIM_RUNNING_MARK = "/var/opt/primal/prim_server.running";
+static std::mutex g_mtxMail;                 //Guards g_strMailTo.
+static std::string g_strMailTo;              //The primal account's email address, as the mail thread last read it.
+static std::string g_strUncleanStop;         //Set by main when the last run didn't stop cleanly.
+
+//An address that is safe to put in a To: header: one address, no spaces, commas or line breaks.
+static bool fMailAddressOk(const std::string& strAddr) {
+    if(strAddr.empty() || strAddr.size() > 254 || strAddr.find('@') == std::string::npos || strAddr.front() == '-') {
+        return false;
+    }
+    for(unsigned char c : strAddr) {
+        if(c <= ' ' || c == ',' || c == ';' || c == '<' || c == '>' || c == '"' || c == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+//Hands one email to the mail server.  False (strWhy says why) if it couldn't.
+static bool fSendMail(const std::string& strTo, const std::string& strSubject, const std::string& strBody, std::string& strWhy) {
+    if(access(PRIM_SENDMAIL, X_OK) != 0) {
+        strWhy = std::string("no mail server: ") + PRIM_SENDMAIL + " isn't installed (install and set up Postfix)";
+        return false;
+    }
+    if(!fMailAddressOk(strTo)) {
+        strWhy = "the primal account's email address isn't a usable address";
+        return false;
+    }
+    std::string strSubj = strSubject;
+    for(char& c : strSubj) {
+        if(c == '\r' || c == '\n' || c == '\t') {
+            c = ' ';
+        }
+    }
+    std::string strMessage = "To: " + strTo + "\nSubject: " + strSubj.substr(0, 200)
+                           + "\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n"
+                           + "Auto-Submitted: auto-generated\n\n" + strBody;
+    if(strMessage.empty() || strMessage.back() != '\n') {
+        strMessage += "\n";
+    }
+    //A sendmail that stops reading early would end prim_server with SIGPIPE: blocked in this thread while
+    //writing (the write fails with EPIPE instead), and any SIGPIPE left pending is taken off again after.
+    sigset_t setPipe, setOld;
+    sigemptyset(&setPipe);
+    sigaddset(&setPipe, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &setPipe, &setOld);
+    //-t: the recipient is the To: header; -oi: a line with a single dot doesn't end the message.
+    FILE* pipe = popen((std::string(PRIM_SENDMAIL) + " -t -oi").c_str(), "w");
+    bool bOK = false;
+    if(!pipe) {
+        strWhy = std::string("couldn't start ") + PRIM_SENDMAIL + ": " + strerror(errno);
+    } else {
+        const bool bWritten = (fwrite(strMessage.data(), 1, strMessage.size(), pipe) == strMessage.size());
+        const int intStatus = pclose(pipe);
+        if(!bWritten) {
+            strWhy = std::string(PRIM_SENDMAIL) + " didn't take the whole message";
+        } else if(intStatus == -1 || !WIFEXITED(intStatus) || WEXITSTATUS(intStatus) != 0) {
+            strWhy = std::string(PRIM_SENDMAIL) + " failed (exit " + (WIFEXITED(intStatus) ? std::to_string(WEXITSTATUS(intStatus)) : "abnormal")
+                   + "); see the mail server's log";
+        } else {
+            bOK = true;
+        }
+    }
+    struct timespec tsZero = {0, 0};
+    while(sigtimedwait(&setPipe, nullptr, &tsZero) > 0) {
+        //A SIGPIPE from the write: taken off.
+    }
+    pthread_sigmask(SIG_SETMASK, &setOld, nullptr);
+    return bOK;
+}
+
+//Adds an email for the primal account to mail_queue (sent by the mail thread).  If it can't be queued (the
+//database's own disk full, say), it is sent straight away instead, to the address last read.
+static void fQueueMail(MYSQL* mconnect, const std::string& strKind, const std::string& strSubject, const std::string& strBody) {
+    if(!mconnect) {
+        fWriteLog("MAIL  ERROR: couldn't queue \"" + strSubject + "\": no database connection.", "/var/log/primal/primal.log");
+        return;
+    }
+    const std::string strQuery = "INSERT INTO mail_queue (kind, subject, body, servername, tqueued) VALUES (" + fSqlStr(mconnect, strKind, 32) + ", "
+                               + fSqlStr(mconnect, strSubject, 200) + ", " + fSqlStr(mconnect, strBody, 60000) + ", "
+                               + fSqlStr(mconnect, fServerName(), 64) + ", NOW());";
+    if(mysql_query(mconnect, strQuery.c_str()) == 0) {
+        return;
+    }
+    const std::string strSqlError = mysql_error(mconnect);
+    std::string strTo;
+    {
+        std::lock_guard<std::mutex> lock(g_mtxMail);
+        strTo = g_strMailTo;
+    }
+    std::string strWhy;
+    if(strTo.empty()) {
+        fWriteLog("MAIL  ERROR: couldn't queue \"" + strSubject + "\" (" + strSqlError + "), and no address to send it to.", "/var/log/primal/primal.log");
+    } else if(fSendMail(strTo, strSubject, strBody, strWhy)) {
+        fWriteLog("MAIL  Sent \"" + strSubject + "\" to " + strTo + " straight away: it couldn't be queued (" + strSqlError + ").", "/var/log/primal/primal.log");
+    } else {
+        fWriteLog("MAIL  ERROR: couldn't queue or send \"" + strSubject + "\": " + strSqlError + "; " + strWhy + ".", "/var/log/primal/primal.log");
+    }
+}
+
+//Says something about the mail once, until it changes (the same message isn't logged every pass).
+static void fMailState(const std::string& strState) {
+    static std::string strLast;
+    if(strState != strLast) {
+        if(!strState.empty()) {
+            fWriteLog("MAIL  " + strState, "/var/log/primal/primal.log");
+        } else if(!strLast.empty()) {
+            fWriteLog("MAIL  Email can be sent again.", "/var/log/primal/primal.log");
+        }
+        strLast = strState;
+    }
+}
+
+//Claims a queued email for this server (so two servers sharing the database don't both send it).
+static bool fMailClaim(MYSQL* mconnect, const std::string& strID) {
+    const std::string strQuery = "UPDATE mail_queue SET status = 1, tsent = NOW(), sent_by = " + fSqlStr(mconnect, fServerName(), 64)
+                               + " WHERE id = " + strID + " AND status = 0;";
+    return mysql_query(mconnect, strQuery.c_str()) == 0 && mysql_affected_rows(mconnect) == 1;
+}
+static void fMailFailed(MYSQL* mconnect, const std::string& strID, const std::string& strWhy) {
+    fProcQuery(mconnect, "UPDATE mail_queue SET status = 2, message = " + fSqlStr(mconnect, strWhy, 256) + " WHERE id = " + strID + ";");
+}
+
+//One pass: sends what is waiting in mail_queue.
+static void fMailPass(MYSQL* mconnect) {
+    std::vector<std::vector<std::string>> vecRows;
+    if(!fQueryRows(mconnect, "SELECT email FROM user WHERE loginid = 'primal';", vecRows)) {
+        fMailState("mail_queue or user.email isn't there yet (run primal_db upgrade); nothing is emailed.");
+        return;
+    }
+    //What waited more than a day (no address or no mail server yet) isn't sent: a pile of old notices all at
+    //once would only hide the new ones.  Access requests still wait on Setup User.
+    fProcQuery(mconnect, "UPDATE mail_queue SET status = 2, message = 'Not sent: waited more than a day.' WHERE status = 0 AND tqueued < NOW() - INTERVAL 1 DAY;");
+    std::string strTo = (!vecRows.empty() && !vecRows[0].empty()) ? vecRows[0][0] : "";
+    trim(strTo);
+    {
+        std::lock_guard<std::mutex> lock(g_mtxMail);
+        g_strMailTo = strTo;
+    }
+    if(strTo.empty()) {
+        fMailState("The primal account has no email address, so nothing is emailed.  Log in as primal to set one.");
+        return;
+    }
+    if(access(PRIM_SENDMAIL, X_OK) != 0) {
+        fMailState(std::string("This server has no mail server (") + PRIM_SENDMAIL + "), so nothing is emailed.  Install and set up Postfix;"
+                   " what is waiting is sent then.");
+        return;
+    }
+    fMailState("");
+
+    std::vector<std::vector<std::string>> vecMail;
+    if(!fQueryRows(mconnect, "SELECT id, kind, subject, body, tqueued FROM mail_queue WHERE status = 0 ORDER BY id LIMIT 500;", vecMail)) {
+        return;
+    }
+    std::vector<std::vector<std::string>> vecFailed;
+    for(const auto& row : vecMail) {
+        if(row.size() < 5) {
+            continue;
+        }
+        if(row[1] == "send_failed") {
+            vecFailed.push_back(row);
+            continue;
+        }
+        if(!fMailClaim(mconnect, row[0])) {
+            continue;
+        }
+        std::string strWhy;
+        if(fSendMail(strTo, row[2], row[3], strWhy)) {
+            fWriteLog("MAIL  Sent \"" + row[2] + "\" to " + strTo + ".", "/var/log/primal/primal.log");
+        } else {
+            fWriteLog("MAIL  ERROR: \"" + row[2] + "\" not sent: " + strWhy + ".", "/var/log/primal/primal.log");
+            fMailFailed(mconnect, row[0], strWhy);
+        }
+    }
+
+    //Failed sends: one email for all of them, at most every PRIM_MAIL_DIGEST_MINUTES.
+    static time_t tLastDigest = 0;
+    const time_t tNow = time(nullptr);
+    if(!vecFailed.empty() && tNow - tLastDigest >= PRIM_MAIL_DIGEST_MINUTES * 60) {
+        std::vector<std::vector<std::string>> vecMine;
+        for(const auto& row : vecFailed) {
+            if(fMailClaim(mconnect, row[0])) {
+                vecMine.push_back(row);
+            }
+        }
+        if(!vecMine.empty()) {
+            tLastDigest = tNow;
+            std::string strBody = std::to_string(vecMine.size()) + (vecMine.size() == 1 ? " send has" : " sends have")
+                                + " given up after the last retry:\n\n";
+            for(size_t i = 0; i < vecMine.size() && i < 100; i++) {
+                strBody += vecMine[i][4] + "  " + vecMine[i][3] + "\n";
+            }
+            if(vecMine.size() > 100) {
+                strBody += "... and " + std::to_string(vecMine.size() - 100) + " more.\n";
+            }
+            strBody += "\nResend them from each study's page once the problem is fixed.  This email is sent at most every "
+                     + std::to_string(PRIM_MAIL_DIGEST_MINUTES) + " minutes.  To stop these emails for a destination (a test one),"
+                     " untick \"Email when a send gives up\" on it in Setup.\n";
+            const std::string strSubject = "PRIMAL: " + std::to_string(vecMine.size()) + (vecMine.size() == 1 ? " send" : " sends") + " failed";
+            std::string strWhy;
+            if(fSendMail(strTo, strSubject, strBody, strWhy)) {
+                fWriteLog("MAIL  Sent \"" + strSubject + "\" to " + strTo + ".", "/var/log/primal/primal.log");
+            } else {
+                fWriteLog("MAIL  ERROR: \"" + strSubject + "\" not sent: " + strWhy + ".", "/var/log/primal/primal.log");
+                for(const auto& row : vecMine) {
+                    fMailFailed(mconnect, row[0], strWhy);
+                }
+            }
+        }
+    }
+
+    //Sent and failed emails are kept for 30 days (for looking back), then removed.
+    static time_t tLastClean = 0;
+    if(tNow - tLastClean >= 3600) {
+        tLastClean = tNow;
+        fProcQuery(mconnect, "DELETE FROM mail_queue WHERE status <> 0 AND tqueued < NOW() - INTERVAL 30 DAY;");
+    }
+}
+
+//Every 10 minutes, when the master key is on a key server: whether it can be read.  Emails when it stops
+//being readable and when it can be read again.
+static void fKeyCheck(MYSQL* mconnect) {
+    static time_t tLast = 0;
+    static bool bWasDown = false;
+    const time_t tNow = time(nullptr);
+    if(tNow - tLast < 600) {
+        return;
+    }
+    tLast = tNow;
+    bool bRemote = false;
+    std::string strWhy;
+    bool bDown = false;
+    try {
+        MasterKeyDbConfig cfg = fMasterKeyConfig(mconnect, &bRemote);
+        if(!bRemote) {
+            bWasDown = false;
+            return;
+        }
+        std::vector<unsigned char> vecKey = loadMasterKey(cfg);
+        std::fill(vecKey.begin(), vecKey.end(), 0);
+    } catch(const std::exception& e) {
+        bDown = true;
+        strWhy = e.what();
+    }
+    if(!bRemote) {
+        return;
+    }
+    if(bDown && !bWasDown) {
+        fWriteLog("KEY  ERROR: the key server can't be reached: " + strWhy, "/var/log/primal/primal.log");
+        fQueueMail(mconnect, "key", "PRIMAL on " + fServerName() + ": the key server can't be reached",
+                   "PRIMAL on " + fServerName() + " can't read the encryption key from its key server:\n\n  " + strWhy
+                   + "\n\nUntil it can, encrypted studies can't be sent, archived or restored.  Another email follows when it can again.\n");
+    } else if(!bDown && bWasDown) {
+        fWriteLog("KEY  The key server can be reached again.", "/var/log/primal/primal.log");
+        fQueueMail(mconnect, "key", "PRIMAL on " + fServerName() + ": the key server can be reached again",
+                   "PRIMAL on " + fServerName() + " can read the encryption key from its key server again.\n");
+    }
+    bWasDown = bDown;
+}
+
+//The mail thread: the key server check and the mail queue, every 15 seconds.
+void fMail() {
+    fWriteLog("Starting the mail thread.", "/var/log/primal/primal.log");
+    MYSQL* mconnect = nullptr;
+    bool bRestartQueued = false;
+    while(!do_shutdown) {
+        if(mconnect && mysql_ping(mconnect) != 0) {
+            mysql_close(mconnect);
+            mconnect = nullptr;
+        }
+        if(!mconnect) {
+            mconnect = connectMainDB("", "MAIL");
+        }
+        if(mconnect) {
+            if(!bRestartQueued && !g_strUncleanStop.empty()) {
+                bRestartQueued = true;
+                fQueueMail(mconnect, "restart", "PRIMAL on " + fServerName() + ": prim_server restarted after stopping unexpectedly",
+                           "prim_server on " + fServerName() + " started again after stopping without shutting down (it was last started "
+                           + g_strUncleanStop + ").  It may have crashed, or the server lost power.\n\n"
+                           "PRIMAL's log, /var/log/primal/primal.log, shows what it was doing before it stopped.\n");
+            }
+            fKeyCheck(mconnect);
+            fMailPass(mconnect);
+        }
+        for(int i = 0; i < 15 && !do_shutdown; i++) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    }
+    if(mconnect) {
+        mysql_close(mconnect);
+    }
+    mysql_thread_end();
+}
+
 static std::string fSendDir(MYSQL* mconnect, const std::string& strPUID, const std::string& strDestNum) {
     RecDirs dirs;
     std::string strRecID = fRecIdFromPUID(strPUID);
@@ -8208,6 +8522,17 @@ static void fSendFailed(MYSQL* mconnect, const std::string& strID, const std::st
         strLogMessage += "  Trying again in " + std::to_string(PRIM_SEND_RETRY_MINUTES) + " minutes.";
     }
     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+    if(bGiveUp) {
+        //An email for primal, unless the destination has "Email when a send gives up" unticked (email_on_fail).
+        //The study is named by its PUID only: no patient information in email.
+        std::vector<std::vector<std::string>> vecDest;
+        if(fQueryRows(mconnect, "SELECT c.email_on_fail FROM send s JOIN conf_send c ON c.conf_send_id = s.tdestnum WHERE s.id = '"
+                                + fSqlEscape(mconnect, strID) + "';", vecDest)
+           && !vecDest.empty() && !vecDest[0].empty() && vecDest[0][0] == "1") {
+            fQueueMail(mconnect, "send_failed", "PRIMAL: a send failed", strPUID + " to " + strSendName + " on " + fServerName()
+                       + ", after " + std::to_string(intTries) + (intTries == 1 ? " attempt: " : " attempts: ") + fTrunc(strWhy, 300));
+        }
+    }
     if(bGiveUp) {
         //That may have been its last send: on to sent_dir if another destination got it, else to error_dir.
         std::vector<std::vector<std::string>> vecServer;
@@ -9313,12 +9638,29 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    //Whether the last run stopped cleanly: the mark is there while prim_server runs and removed when it stops
+    //cleanly.  Found at the start, it stopped without shutting down (a crash, a power loss): the mail thread
+    //emails about it.
+    {
+        struct stat stMark;
+        if(stat(PRIM_RUNNING_MARK, &stMark) == 0) {
+            char szWhen[64] = "";
+            struct tm tmWhen;
+            localtime_r(&stMark.st_mtime, &tmWhen);
+            strftime(szWhen, sizeof(szWhen), "%Y-%m-%d %H:%M:%S", &tmWhen);
+            g_strUncleanStop = szWhen;
+            fWriteLog(std::string("prim_server didn't stop cleanly last time (started ") + szWhen + ").", "/var/log/primal/primal.log");
+        }
+        std::ofstream ofMark(PRIM_RUNNING_MARK, std::ios::trunc);
+        ofMark << getpid() << std::endl;
+    }
     fStartReceivers();
     //DCMTK will get the DICOM, just need to start working on it when it's done.
     std::thread receive(fEndReceive);
     std::thread process(fProcess);
     std::thread send(fSend);
     std::thread age(fAge);
+    std::thread mail(fMail);
 
     while( !do_shutdown ) {
         std::this_thread::sleep_for(std::chrono::seconds(3));
@@ -9330,6 +9672,8 @@ int main(int argc, char* argv[]) {
     process.join();
     send.join();
     age.join();
+    mail.join();
+    std::remove(PRIM_RUNNING_MARK);
     fWriteLog("prim_server stopped.", "/var/log/primal/primal.log");
 
     mysql_library_end();

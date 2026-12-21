@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.00.08, 2026-12-15
+Version 1.00.09, 2026-12-21
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -109,6 +109,27 @@ Encrypted files
        /opt/primal/bin/primal_crypt encrypt <file | folder>
   It reads the master key from wherever PRIMAL keeps it (this server's database, or the key server it
   was moved to on Setup, Encryption Key), so nobody handles the key itself.
+
+Email
+  PRIMAL emails the primal account's address (which it must have: it is asked for at primal's login,
+  and can be changed on Setup User, Edit User).  It sends:
+       access requests       an AD user with no PRIMAL account asks for one (Setup User lists them)
+       disk                  PRIMAL stopped because a disk is full, and when it carries on
+       failed sends          a send gave up after its last retry (at most one email every 30 minutes);
+                             per destination: "Email when a send gives up" on it in Setup
+       key server            the master key's key server can't be reached, and when it can again
+       restart               prim_server started again after stopping unexpectedly
+  No patient information is put in these emails: studies are named by their PUID.
+  prim_server hands each email to the mail server's /usr/sbin/sendmail, which Postfix provides.
+  PRIMAL doesn't install or set up a mail server, since it serves the whole machine.  Until there is
+  one, the emails wait (up to a day) and Setup says so.  Most networks only take mail through their
+  own mail server, so Postfix usually needs a relay host.  As root:
+       dnf install postfix s-nail
+       postconf -e 'relayhost = [mail.example.org]:25'     (your mail server)
+       postconf -e 'inet_interfaces = loopback-only'
+       systemctl enable --now postfix
+       echo test | mail -s "PRIMAL mail test" primal-team@example.org
+  Postfix's log is journalctl -u postfix; PRIMAL logs each email it sends to /var/log/primal/primal.log.
 
 SELinux
   PRIMAL runs with SELinux enforcing; install.bash no longer turns it off.  prim_server runs unconfined.

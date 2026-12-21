@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.33
-	//2026-12-18
+	//Version 1.00.34
+	//2026-12-21
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 15);
+define('PRIMAL_DBVER', 16);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.
@@ -114,6 +114,14 @@ if(session_status() == PHP_SESSION_ACTIVE && (string)($_SESSION['loginid'] ?? ''
 	}
 }
 
+//The primal account must have an email address (PRIMAL's notices go there).  Until it does, a primal login
+//goes to primal_email.php and nowhere else (login2.php sets need_email).
+if(session_status() == PHP_SESSION_ACTIVE && !empty($_SESSION['need_email']) && ($_SESSION['active'] ?? '') == '1'
+	&& !in_array(basename($_SERVER['SCRIPT_NAME'] ?? ''), array('primal_email.php', 'login.php', 'login2.php', 'logout.php'), true)) {
+	header('Location: primal_email.php');
+	exit();
+}
+
 //No other site may show these pages inside a frame of its own (where it could trick a user into pressing
 //their buttons), and the browser takes each response as the type it is served as.
 //PRIMAL's pages don't say which PHP version runs them (PHP's own expose_php setting is for the whole server,
@@ -196,6 +204,40 @@ function fLockMinutes($intLockouts) {
 //it again as a hash (login2.php does).  The install's primal account starts with the password primal, which
 //must be changed at the first login (active = -1, database step 13; login2.php also asks whenever it is used).
 define('PRIMAL_DEFAULT_PASSWORD', 'primal');
+//A login ID: 1 to 36 letters, numbers, dots, dashes and underscores (an AD account's ID is its AD name, such as
+//john.smith).  The same rule on the login page, Add User and Edit User.
+function fLoginIDValid($strLoginID) {
+	return is_string($strLoginID) && preg_match('/^[A-Za-z0-9._-]{1,36}$/', $strLoginID) === 1;
+}
+
+//----- Email (database step 16).  PRIMAL's notices go to the primal account's email address.  The pages
+//don't send mail: they add it to mail_queue, and prim_server hands it to the mail server (sendmail, which
+//Postfix provides).  No patient information goes in any email.
+//An email address: one address, no spaces or line breaks, at most 254 characters.
+function fEmailValid($strEmail) {
+	return is_string($strEmail) && strlen($strEmail) <= 254 && !preg_match('/[\s,;<>"]/', $strEmail)
+		&& filter_var($strEmail, FILTER_VALIDATE_EMAIL) !== false;
+}
+//The primal account's email address ('' if none).
+function fPrimalEmail() {
+	global $conn;
+	$result = mysqli_query($conn, "SELECT email FROM user WHERE loginid = 'primal'");
+	$row = $result ? mysqli_fetch_assoc($result) : null;
+	return (string)($row['email'] ?? '');
+}
+//Adds an email for primal to the queue.  $strKind says what it is about (access_request, ...).
+function fQueueMail($strKind, $strSubject, $strBody) {
+	global $conn;
+	$stmt = mysqli_prepare($conn, "INSERT INTO mail_queue (kind, subject, body, servername, tqueued) VALUES (?, ?, ?, ?, NOW())");
+	$strSubject = substr(preg_replace('/[\r\n\t]+/', ' ', (string)$strSubject), 0, 200);
+	$strServer = fPrimalServerName();
+	mysqli_stmt_bind_param($stmt, 'ssss', $strKind, $strSubject, $strBody, $strServer);
+	return mysqli_stmt_execute($stmt);
+}
+//Whether this server can send mail: the mail server's sendmail command (Postfix) is installed.
+function fMailInstalled() {
+	return is_executable('/usr/sbin/sendmail');
+}
 //Whether a typed password matches the stored one.  $bRehash is set when it matched but should be stored
 //again (an old base64 one, or a hash made with older settings).  An empty stored password never matches.
 function fPasswordCheck($strTyped, $strStored, &$bRehash = null) {

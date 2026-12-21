@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.03
-	//2026-12-18
+	//Version 1.01.04
+	//2026-12-21
 	//The logged-in user's own settings: name, page size, how often the study list refreshes, and its columns.
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -243,7 +243,10 @@ echo <<<EOT
 EOT;
 echo '<form action="options.php" method="post">';
 Display_Header2();
-echo '<a href="/primal/password.php">Reset Password</a><br><br>';
+//An AD login's password is AD's, so there is none to change here.
+if(($_SESSION['login_type'] ?? '') != 'AD') {
+	echo '<a href="/primal/password.php">Reset Password</a><br><br>';
+}
 if(isset($_SESSION['options_message'])) {
 	echo htmlspecialchars($_SESSION['options_message']) . '<br><br>';
 	unset($_SESSION['options_message']);

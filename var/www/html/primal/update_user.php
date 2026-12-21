@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.05
-	//2026-12-18
+	//Version 1.01.07
+	//2026-12-21
 	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
 	//and study-list columns.
     session_start();
@@ -48,7 +48,7 @@ while($result && ($row = mysqli_fetch_assoc($result))) {
 }
 
 //The user being edited, and the column being changed.
-$strEditID = (isset($_GET["e"]) && ctype_alnum(trim($_GET["e"]))) ? trim($_GET["e"]) : "";
+$strEditID = (isset($_GET["e"]) && fLoginIDValid(trim((string)$_GET["e"]))) ? trim((string)$_GET["e"]) : "";
 if(isset($_GET["e"]) && $strEditID == "") {
 	$_SESSION['add_error'] = "Error:  Invalid login ID.<br>";
 	unset($_GET["e"]);
@@ -73,10 +73,8 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		unset($_POST['add_login_sec_level']);
 		unset($_POST["add_user_name"]);
 	}
-	if (!ctype_alnum($_POST['add_loginid'])) {
-		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Login ID must contain only alpha/numeric characters.  Please try again...<br>";
-	} elseif(strlen($_POST['add_loginid']) > 63) {
-		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Login Id can not be longer than 63 characters.  Please try again...<br>";
+	if (!fLoginIDValid((string)($_POST['add_loginid'] ?? ''))) {
+		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Login ID must be 1 to 36 letters, numbers, dots, dashes or underscores (for an AD user, their AD name).  Please try again...<br>";
 	}
 	if ($_POST['add_login_sec_level'] < 1 || $_POST['add_login_sec_level'] > 254 || !is_numeric($_POST['add_login_sec_level'])) {
 		if($_POST['add_login_sec_level'] > 254 && $_POST['add_loginid'] != 'primal')
@@ -141,12 +139,23 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	} else {
 		//The user being changed may not be above your own level (opening one shows an error, but the form could
 		//still be sent).
-		$stmt = $conn->prepare("SELECT login_sec_level FROM user WHERE loginid = ?");
+		$stmt = $conn->prepare("SELECT login_sec_level, ad_user FROM user WHERE loginid = ?");
 		$stmt->bind_param("s", $_SESSION['orig_loginid']);
 		$stmt->execute();
 		$rowOrig = $stmt->get_result()->fetch_assoc();
 		if(!$rowOrig || (int)$rowOrig['login_sec_level'] > (int)$_SESSION['login_sec_level']) {
 			$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Cannot modify a user with more permissions than yourself.<br>";
+		}
+		//The install's primal account stays a local one, so there is always a way in without AD.
+		if((int)$_POST['add_ad_user'] == 1 && (strcasecmp($_SESSION['orig_loginid'], 'primal') == 0 || strcasecmp((string)($_POST['add_loginid'] ?? ''), 'primal') == 0)) {
+			$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  The primal account can't be an AD user.<br>";
+		}
+		//The primal account must have an email address: PRIMAL's notices go there.
+		if(strcasecmp($_SESSION['orig_loginid'], 'primal') == 0) {
+			$_POST['add_email'] = trim((string)($_POST['add_email'] ?? ''));
+			if(!fEmailValid($_POST['add_email'])) {
+				$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  The primal account needs an email address (PRIMAL's notices go there).<br>";
+			}
 		}
 	}
 	if(!isset($_SESSION['add_error'])) {
@@ -166,6 +175,14 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			$query .= "username = " . fQ($_POST["add_user_name"]) . ", active = " . (int)$_POST["add_active"] . ", page_size = ";
 			$query .= (int)$_POST['add_page_size'] . ", sec_bit = " . fQ($sec_bit) . ", session_timeout = " . (int)$_POST['add_session_timeout'];
 			$query .= ", rec_sec = " . fQ($strRecAccess) . ", ad_user = " . (int)$_POST['add_ad_user'];
+			if(strcasecmp($_SESSION['orig_loginid'], 'primal') == 0) {
+				$query .= ", email = " . fQ($_POST['add_email']);
+			}
+			//Made an AD user: its local password goes (AD checks the password now).
+			if((int)$_POST['add_ad_user'] == 1 && (int)($rowOrig['ad_user'] ?? 0) == 0) {
+				$query .= ", password = ''";
+				write_to_log("User " . $_SESSION['orig_loginid'] . " made an AD user by " . $_SESSION['loginid'] . ".");
+			}
 			//Unlock: the account takes logins again now (a lockout after failed logins, functions.php).
 			if(isset($_POST['unlock'])) {
 				$query .= ", failed_logins = 0, locked_until = NULL";
@@ -197,6 +214,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$_POST["add_user_name"] = $row['username'];
 		$_POST["add_active"] = $row['active'];
 		$_POST['add_ad_user'] = $row['ad_user'] ?? 0;
+		$_POST['add_email'] = $row['email'] ?? '';
 		$_POST['add_session_timeout'] = (int)($row['session_timeout'] ?? PRIMAL_SESSION_TIMEOUT_DEFAULT);
 		$_POST['add_page_size'] = fPageSize($row['page_size']);   //What the study list uses (30 if never set).
 		$_POST['access_migration'] = substr($row['sec_bit'], 0, 1);
@@ -392,7 +410,10 @@ EOT;
 
 echo '<form action="update_user.php" method="post">';
 Display_Header2();
-echo '<a href="/primal/password.php">Reset Password</a><br><br>';
+//An AD user's password is AD's, so there is none to set here.
+if(($_POST['add_ad_user'] ?? 0) != 1) {
+	echo '<a href="/primal/password.php">Reset Password</a><br><br>';
+}
 echo '<table border="1">';
 echo '<tr>';
 echo '<td>' . 'Login ID' . '</td>';
@@ -409,6 +430,13 @@ echo '<tr><td>' . 'Timeout (minutes)' . '</td>';
 echo '<td>' . '<input type="text" name="add_session_timeout" value="' . htmlspecialchars((string)($_POST["add_session_timeout"] ?? PRIMAL_SESSION_TIMEOUT_DEFAULT), ENT_QUOTES) . '" />' . '</td></tr>';
 echo '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>Minutes without activity before'
 	. ' the user is logged out; 0 never logs them out (for a screen that shows the study list or Server Overview all day).</small></div></td></tr>';
+//Only the primal account has an email address (required: PRIMAL's notices go there).
+if(strcasecmp((string)($_SESSION['orig_loginid'] ?? ''), 'primal') == 0) {
+	echo '<tr><td>' . 'Email' . '</td>';
+	echo '<td><input type="text" name="add_email" size="30" maxlength="254" value="' . htmlspecialchars((string)($_POST['add_email'] ?? ''), ENT_QUOTES) . '" /></td></tr>';
+	echo '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>Required for primal: PRIMAL\'s notices'
+		. ' (access requests, disk, failed sends, the key server) go here.  A mailbox the administrators all read is best.</small></div></td></tr>';
+}
 echo '<tr><td>' . 'AD User' . '</td>';
 echo '<td><input type="checkbox" name="add_ad_user" value="1"' . ((($_POST['add_ad_user'] ?? 0) == 1) ? ' checked' : '') . ' />' . '</td></tr>';
 //Locked after too many failed logins: until when, and a box to unlock it.

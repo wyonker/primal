@@ -1,5 +1,5 @@
--- Version 1.12.00
--- 2026-12-18
+-- Version 1.13.00
+-- 2026-12-21
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
 --
@@ -100,6 +100,30 @@ create table disk_status (servername varchar(64) not null,
 	paused varchar(1024),
 	tchecked datetime not null,
 	primary key (servername, mount));
+-- AD users asking for a PRIMAL account (request_access.php); status 0 waiting, 1 declined.
+-- Emails waiting for prim_server to hand to the mail server; status 0 waiting, 1 sent, 2 failed.
+create table access_request (loginid varchar(36) not null primary key,
+	username varchar(64) not null default '',
+	email varchar(254) not null default '',
+	note varchar(500) not null default '',
+	status tinyint(1) not null default 0,
+	trequest datetime not null,
+	tdecided datetime null default null,
+	decided_by varchar(36) not null default '',
+	reason varchar(500) not null default '',
+	index status (status));
+create table mail_queue (id bigint(10) UNSIGNED not null AUTO_INCREMENT,
+	kind varchar(32) not null,
+	subject varchar(200) not null,
+	body text not null,
+	servername varchar(64) not null default '',
+	tqueued datetime not null,
+	status tinyint(1) not null default 0,
+	tsent datetime null default null,
+	sent_by varchar(64) not null default '',
+	message varchar(256) not null default '',
+	primary key (id),
+	index status (status, kind));
 -- Requests to edit DICOM tags (tagedit.php); prim_server makes or changes an edited copy (receive.edit_of).
 -- action: 1 edit tags, 2 delete an unsent edited or anonymized copy, 3 anonymize (options: its settings).
 -- status: 0 queued, 1 working, 2 done
@@ -168,7 +192,8 @@ create table user (loginid varchar(36) not null primary key,
 	failed_logins int not null default 0,
 	lockouts int not null default 0,
 	locked_until datetime null default null,
-	session_timeout int not null default 5);
+	session_timeout int not null default 5,
+	email varchar(254) not null default '');
 create table study (ID bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
     SIUID varchar(68) not null,
 	upid int(10) UNSIGNED,
@@ -328,6 +353,7 @@ create table conf_send (conf_send_id int(10) UNSIGNED UNIQUE not null AUTO_INCRE
 	send_password varchar(32) not null default 'primal',
 	send_order int(5) not null default 1,
 	send_encrypt int(1) not null default 0,
+	email_on_fail int(1) not null default 1,
 	active int(1) not null default 1,
 	primary key (conf_send_id));
 create table config (id int UNSIGNED UNIQUE not null AUTO_INCREMENT,
@@ -411,7 +437,7 @@ insert into config (conf_name, conf_value) values ('disk_stop_pct', '95');
 insert into config (conf_name, conf_value) values ('disk_resume_pct', '90');
 insert into config (conf_name, conf_value) values ('disk_prune_pct', '80');
 insert into config (conf_name, conf_value) values ('disk_override', '0');
-insert into config (conf_name, conf_value) values ('DBVER', '15');
+insert into config (conf_name, conf_value) values ('DBVER', '16');
 INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
 INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = '1', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;

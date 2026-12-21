@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-    //Version 1.10.02
-    //2026-12-18
+    //Version 1.10.03
+    //2026-12-21
     //Written by Will Yonker
     
     session_start();
@@ -47,8 +47,6 @@ if(isset($_SESSION['retry'])) {
         $err_msg = "Error:  Database inconsistancy!  Please contact your administrator.";
     } elseif ($_SESSION['retry'] == 4) {
         $err_msg = "Error:  Invalid username or password entered!";
-    } elseif ($_SESSION['retry'] == 5) {
-        $err_msg = "Error:  Not a member of a valid security group!";
     } elseif ($_SESSION['retry'] == 6) {
         $err_msg = "Password changed.  Log in with the new password.";
     } elseif ($_SESSION['retry'] == 7) {
@@ -58,6 +56,12 @@ if(isset($_SESSION['retry'])) {
     } elseif ($_SESSION['retry'] == 8) {
         $intIdle = max(1, (int)($_SESSION['timeout_minutes'] ?? 1));
         $err_msg = "Logged out after " . $intIdle . ($intIdle == 1 ? " minute" : " minutes") . " without activity.  Log in again.";
+    } elseif ($_SESSION['retry'] == 9) {
+        $err_msg = "Error:  AD accepted your login, but there is no PRIMAL account for it.  Ask a PRIMAL administrator to add one with AD User ticked.";
+    } elseif ($_SESSION['retry'] == 10) {
+        $err_msg = "Your request for PRIMAL access was declined.  If you think that's wrong, contact your PRIMAL administrator.";
+    } elseif ($_SESSION['retry'] == 11) {
+        $err_msg = "Error:  Your PRIMAL account isn't set up for AD logins.  Log in without the AD box, or ask a PRIMAL administrator.";
     }
     echo '<div style="color:#FF0000;"><blink>' . htmlspecialchars($err_msg ?? '') . "</blink></div><br>";
     //Shown once.

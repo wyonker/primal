@@ -1,10 +1,12 @@
 <?php
-    //Version 3.00.00
+    //Version 3.02.00
     //Build 2
-    //2026-12-18
+    //2026-12-21
     //License GPLv3
     //Add a user (security level 250 and up, from Setup User).  The new user's password is set here and stored
     //hashed (fPasswordHash, functions.php); Active -1 (the default) makes them change it at their first login.
+    //?ar=<AD login> (Create account on Setup User): filled in from that access request, as an AD user; the
+    //request is removed once the account is added.
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -46,10 +48,8 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		exit();
 	}
 	$strLogin = (string)($_POST['add_loginid'] ?? '');
-	if (!ctype_alnum($strLogin)) {
-		$strErrors .= "Error:  Login ID must contain only alpha/numeric characters.  Please try again...<br>";
-	} elseif(strlen($strLogin) > 36) {
-		$strErrors .= "Error:  Login ID can not be longer than 36 characters.  Please try again...<br>";
+	if (!fLoginIDValid($strLogin)) {
+		$strErrors .= "Error:  Login ID must be 1 to 36 letters, numbers, dots, dashes or underscores (for an AD user, their AD name).  Please try again...<br>";
 	} else {
 		$stmt = $conn->prepare("SELECT COUNT(*) AS total FROM user WHERE loginid = ?");
 		$stmt->bind_param("s", $strLogin);
@@ -87,8 +87,12 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	foreach(array('access_migration', 'add_send_legacy', 'add_send_smn02', 'add_send_anywhere', 'add_send_impax', 'access_audit') as $strBit) {
 		$_POST[$strBit] = isset($_POST[$strBit]) ? 1 : 0;
 	}
+	//An AD user's password is checked by AD: no local password is set (an empty one never matches).
+	$bAdUser = isset($_POST['add_ad_user']);
 	$strPassword = (string)($_POST["add_password1"] ?? '');
-	if($strPassword !== (string)($_POST["add_password2"] ?? '')) {
+	if($bAdUser) {
+		//Nothing to check.
+	} elseif($strPassword !== (string)($_POST["add_password2"] ?? '')) {
 		$strErrors .= "Error:  The two passwords don't match.<br>";
 	} elseif(($strProblem = fPasswordProblem($strPassword, $strLogin)) !== '') {
 		$strErrors .= "Error:  " . fAuH($strProblem) . "<br>";
@@ -99,16 +103,24 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		} else {
 			$sec_bit = "000000";
 		}
-		$stmt = $conn->prepare("INSERT INTO user (loginid, login_sec_level, username, active, password, page_size, sec_bit, session_timeout) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+		$stmt = $conn->prepare("INSERT INTO user (loginid, login_sec_level, username, active, password, page_size, sec_bit, session_timeout, ad_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
 		$intLevel = (int)$strLevel;
 		$intActive = (int)$_POST["add_active"];
-		$strHash = fPasswordHash($strPassword);
+		$strHash = $bAdUser ? '' : fPasswordHash($strPassword);
+		$intAdUser = $bAdUser ? 1 : 0;
 		$intPageSize = (int)$_POST['add_page_size'];
 		$strUserName = (string)$_POST["add_user_name"];
 		$intTimeout = (int)$_POST['add_session_timeout'];
-		$stmt->bind_param("sisisisi", $strLogin, $intLevel, $strUserName, $intActive, $strHash, $intPageSize, $sec_bit, $intTimeout);
+		$stmt->bind_param("sisisisii", $strLogin, $intLevel, $strUserName, $intActive, $strHash, $intPageSize, $sec_bit, $intTimeout, $intAdUser);
 		if($stmt->execute()) {
-			write_to_log("User " . $strLogin . " added by " . $_SESSION['loginid'] . ".");
+			write_to_log(($bAdUser ? "AD user " : "User ") . $strLogin . " added by " . $_SESSION['loginid'] . ".");
+			//Any access request (waiting or declined) for this login is done with.
+			$stmt = $conn->prepare("DELETE FROM access_request WHERE loginid = ?");
+			$stmt->bind_param("s", $strLogin);
+			$stmt->execute();
+			if($stmt->affected_rows > 0) {
+				write_to_log("Access request from " . $strLogin . " closed: the account was added.");
+			}
 			header("Location: /primal/setup_user.php");
 			exit();
 		}
@@ -116,6 +128,20 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	}
 }
 unset($_POST["add_password1"], $_POST["add_password2"]);
+//Create account from an access request: its AD login and name, as an AD user, active.
+if($_SERVER['REQUEST_METHOD'] != 'POST' && fLoginIDValid((string)($_GET['ar'] ?? ''))) {
+	$stmt = $conn->prepare("SELECT loginid, username FROM access_request WHERE loginid = ?");
+	$strAr = (string)$_GET['ar'];
+	$stmt->bind_param("s", $strAr);
+	$stmt->execute();
+	if($rowAr = $stmt->get_result()->fetch_assoc()) {
+		$_POST['add_loginid'] = $rowAr['loginid'];
+		//User Name allows letters, numbers, -, _, . and spaces, up to 36.
+		$_POST['add_user_name'] = substr(trim(preg_replace('/[^A-Za-z0-9 ._-]/', '', $rowAr['username'])), 0, 36);
+		$_POST['add_ad_user'] = 1;
+		$_POST['add_active'] = 1;
+	}
+}
 
 echo <<<EOT
 <HTML>
@@ -145,6 +171,10 @@ echo '<td>' . '<input type="text" name="add_user_name" value ="' . fAuH($_POST["
 echo '<td>' . 'Active' . '</td>';
 //A new user starts at -1: they change the password set here at their first login.
 echo '<td>' . '<input type="text" name="add_active" value="' . fAuH($_POST["add_active"] ?? '-1') . '" />' . '</td></tr>';
+echo '<tr><td>' . 'AD User' . '</td>';
+echo '<td><label><input type="checkbox" name="add_ad_user" value="1"' . (isset($_POST['add_ad_user']) ? ' checked' : '') . ' /> logs in with AD</label></td></tr>';
+echo '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>An AD user logs in with the AD box ticked'
+	. ' and their AD password; the Login ID is their AD name.  They have no PRIMAL password (leave the two below blank).</small></div></td></tr>';
 echo '<td>' . 'Password' . '</td>';
 echo '<td>' . '<input type="password" name="add_password1" autocomplete="new-password" />' . '</td></tr>';
 echo '<td>' . 'Password Again' . '</td>';

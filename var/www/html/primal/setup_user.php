@@ -1,10 +1,13 @@
 <?php
     //License GPLv3
     //Copyright (C) 2010 Will Yonker <
-    //version 1.01.00
-    //2026-12-18
+    //version 1.02.00
+    //2026-12-21
     //Setup User: the users, searchable (* is a wildcard) and sortable.  Security level 250 and up, like the
     //rest of Setup; users above your own level aren't listed.
+    //Above the users: access requests from AD users with no account (request_access.php).  Create account
+    //opens Add User filled in; Decline keeps the request as declined (the reason is for administrators only),
+    //so they can't ask again until Allow again removes it.
 
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -27,6 +30,25 @@ function fSuH($strValue) {
 //The search boxes: session key => column.
 $arrSearch = array('rseclevel' => 'login_sec_level', 'ruserid' => 'loginid', 'rfullname' => 'username');
 if($_SERVER['REQUEST_METHOD'] == 'POST') {
+    //Access requests: decline one, or allow a declined one to ask again.
+    $strReqID = (string)($_POST['req_loginid'] ?? '');
+    if((isset($_POST['btnDecline']) || isset($_POST['btnAllow'])) && fLoginIDValid($strReqID)) {
+        if(isset($_POST['btnDecline'])) {
+            $strReason = substr(trim(str_replace("\r", '', (string)($_POST['reason'] ?? ''))), 0, 500);
+            $stmt = $conn->prepare("UPDATE access_request SET status = 1, tdecided = NOW(), decided_by = ?, reason = ? WHERE loginid = ? AND status = 0");
+            $strMe = (string)$_SESSION['loginid'];
+            $stmt->bind_param("sss", $strMe, $strReason, $strReqID);
+            $stmt->execute();
+            write_to_log("Access request from " . $strReqID . " declined by " . $_SESSION['loginid'] . ".");
+        } else {
+            $stmt = $conn->prepare("DELETE FROM access_request WHERE loginid = ? AND status = 1");
+            $stmt->bind_param("s", $strReqID);
+            $stmt->execute();
+            write_to_log("Declined access request from " . $strReqID . " cleared by " . $_SESSION['loginid'] . "; they may ask again.");
+        }
+        header("Location: setup_user.php");
+        exit();
+    }
     if(isset($_POST['btnAdd'])) {
         header("Location: add_user.php");
         exit();
@@ -113,7 +135,42 @@ EOT;
 Display_Header2();
 echo "<H2>User Management</H2>";
 echo "<H3><a href=\"/primal/setup.php\">Setup</a></H3>";
-echo '<br><br>';
+echo '<br>';
+//Access requests.
+$arrReq = array();
+$result = $conn->query("SELECT * FROM access_request ORDER BY status, trequest");
+while($result && ($rowReq = $result->fetch_assoc())) {
+    $arrReq[(int)$rowReq['status']][] = $rowReq;
+}
+if(!empty($arrReq[0])) {
+    echo '<H3>' . count($arrReq[0]) . (count($arrReq[0]) == 1 ? ' access request' : ' access requests') . ' waiting</H3>';
+    echo '<table border="1"><tr><th>AD login</th><th>Name</th><th>Email</th><th>What they need</th><th>Asked</th><th></th></tr>';
+    foreach($arrReq[0] as $rowReq) {
+        echo '<tr><td>' . fSuH($rowReq['loginid']) . '</td><td>' . fSuH($rowReq['username']) . '</td><td>' . fSuH($rowReq['email']) . '</td>';
+        echo '<td style="white-space:normal; max-width:25em">' . nl2br(fSuH($rowReq['note'])) . '</td><td>' . fSuH($rowReq['trequest']) . '</td><td>';
+        echo '<a class="button" href="add_user.php?ar=' . urlencode($rowReq['loginid']) . '">Create account</a> ';
+        echo '<form action="setup_user.php" method="post" style="display:inline"><input type="hidden" name="req_loginid" value="' . fSuH($rowReq['loginid']) . '">';
+        echo '<input type="text" name="reason" maxlength="500" placeholder="Reason (administrators only)" /> ';
+        echo '<button type="submit" name="btnDecline" onclick="return confirm(\'Decline this request?  They won\\\'t be able to ask again unless you allow it.\')">Decline</button></form>';
+        echo '</td></tr>';
+    }
+    echo '</table><br>';
+}
+if(!empty($arrReq[1])) {
+    echo '<details><summary>' . count($arrReq[1]) . (count($arrReq[1]) == 1 ? ' declined request' : ' declined requests') . '</summary>';
+    echo '<table border="1"><tr><th>AD login</th><th>Name</th><th>Asked</th><th>Declined</th><th>By</th><th>Reason</th><th></th></tr>';
+    foreach($arrReq[1] as $rowReq) {
+        echo '<tr><td>' . fSuH($rowReq['loginid']) . '</td><td>' . fSuH($rowReq['username']) . '</td><td>' . fSuH($rowReq['trequest']) . '</td>';
+        echo '<td>' . fSuH($rowReq['tdecided']) . '</td><td>' . fSuH($rowReq['decided_by']) . '</td>';
+        echo '<td style="white-space:normal; max-width:25em">' . nl2br(fSuH($rowReq['reason'])) . '</td><td>';
+        echo '<a class="button" href="add_user.php?ar=' . urlencode($rowReq['loginid']) . '">Create account</a> ';
+        echo '<form action="setup_user.php" method="post" style="display:inline"><input type="hidden" name="req_loginid" value="' . fSuH($rowReq['loginid']) . '">';
+        echo '<button type="submit" name="btnAllow">Allow again</button></form>';
+        echo '</td></tr>';
+    }
+    echo '</table></details><br>';
+}
+echo '<br>';
 echo '<form action="setup_user.php" method="post">';
 echo '<table border="1">';
 echo '<thead>';
