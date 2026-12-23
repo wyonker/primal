@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
-	//2026-12-18
+	//Version 1.01.01
+	//2026-12-23
 	//Setup Database: the config table's settings (security level 250 and up, like the rest of Setup).
 	//Each change goes to the database as query parameters.  The form sends the chosen settings as sel[] and the
 	//values as val[<name>], so a setting's name is never taken from a form field's name.
@@ -68,6 +68,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 				$intAdd = 2;
 			} else {
 				fDbRun("INSERT INTO config (conf_name, conf_value) VALUES (?, ?)", $strNewConfName, $strNewConfValue);
+				fAudit('setting', '', $strNewConfName . ' added: ' . $strNewConfValue);
 				header("Location: setup_db.php");
 				exit();
 			}
@@ -81,7 +82,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		//The checked settings get the values typed for them.
 		foreach($arrSel as $strName) {
 			if(fConfShown($strName) && isset($arrVal[$strName]) && !is_array($arrVal[$strName])) {
+				$rowOld = fDbRun("SELECT conf_value FROM config WHERE conf_name = ?", $strName)->fetch_assoc();
 				fDbRun("UPDATE config SET conf_value = ? WHERE conf_name = ?", (string)$arrVal[$strName], $strName);
+				if($rowOld && (string)$rowOld['conf_value'] !== (string)$arrVal[$strName]) {
+					fAudit('setting', '', $strName . ': ' . $rowOld['conf_value'] . ' -> ' . $arrVal[$strName]);
+				}
 			}
 		}
 		header("Location: setup_db.php");
@@ -93,6 +98,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		foreach($arrSel as $strName) {
 			if(fConfShown($strName) && $strName != 'use_db') {
 				fDbRun("DELETE FROM config WHERE conf_name = ?", $strName);
+				fAudit('setting', '', $strName . ' deleted');
 			}
 		}
 		header("Location: setup_db.php");
@@ -188,6 +194,7 @@ if($intDelete == 1) {
 echo '<br><br>';
 echo '<h2>Currently Implemented Config Items</h2>';
 echo '<ul>';
+echo '<li><strong>audit_keep_years</strong> - How many years the audit log\'s entries are kept (1 to 99, default 10; 0 keeps them forever)</li>';
 echo '<li><strong>use_db</strong> - No longer used: receivers and destinations always come from the database (Setup), not /etc/primal/primal.conf</li>';
 echo '</ul>';
 echo '</form>';

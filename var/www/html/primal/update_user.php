@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.07
-	//2026-12-21
+	//Version 1.01.08
+	//2026-12-23
 	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
 	//and study-list columns.
     session_start();
@@ -124,12 +124,8 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		} else {
 			$_POST['add_send_impax'] = 0;
 		}
-		if(isset($_POST['access_audit'])) {
-            $_POST['access_audit'] = 1;
-        } else {
-            $_POST['access_audit'] = 0;
-        }
 	}
+	$_POST['access_audit'] = isset($_POST['access_audit']) ? 1 : 0;
 	$_POST['add_ad_user'] = isset($_POST['add_ad_user']) ? 1 : 0;
 	if(!isset($_POST["add_active"]) || !in_array((string)$_POST["add_active"], ["-1", "0", "1"], true)) {
 		$_SESSION['add_error'] = ($_SESSION['add_error'] ?? '') . "Error:  Active must be -1, 0 or 1.<br>";
@@ -139,7 +135,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 	} else {
 		//The user being changed may not be above your own level (opening one shows an error, but the form could
 		//still be sent).
-		$stmt = $conn->prepare("SELECT login_sec_level, ad_user FROM user WHERE loginid = ?");
+		$stmt = $conn->prepare("SELECT * FROM user WHERE loginid = ?");
 		$stmt->bind_param("s", $_SESSION['orig_loginid']);
 		$stmt->execute();
 		$rowOrig = $stmt->get_result()->fetch_assoc();
@@ -163,7 +159,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			if($has_migration > 0) {
 				$sec_bit = $_POST['access_migration'] . $_POST['add_send_legacy'] . $_POST['add_send_smn02'] . $_POST['add_send_anywhere'] . $_POST['add_send_impax'] . $_POST['access_audit'];
 			} else {
-				$sec_bit = "000000";
+				$sec_bit = "00000" . $_POST['access_audit'];
 			}
 			$strRecAccess = "";
 			foreach (array_keys($arrReceivers) as $value) {
@@ -190,6 +186,15 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			}
 			$query .= " where loginid = " . fQ($_SESSION['orig_loginid']) . ";";
 			$result = $conn->query($query);
+			if($result) {
+				$arrNew = array('loginid' => $_POST['add_loginid'], 'login_sec_level' => (int)$_POST['add_login_sec_level'], 'username' => $_POST['add_user_name'],
+					'active' => (int)$_POST['add_active'], 'page_size' => (int)$_POST['add_page_size'], 'sec_bit' => $sec_bit,
+					'session_timeout' => (int)$_POST['add_session_timeout'], 'rec_sec' => $strRecAccess, 'ad_user' => (int)$_POST['add_ad_user']);
+				if(strcasecmp($_SESSION['orig_loginid'], 'primal') == 0) {
+					$arrNew['email'] = $_POST['add_email'];
+				}
+				fAudit('user_change', '', $_SESSION['orig_loginid'] . ': ' . fAuditDiff($rowOrig, $arrNew) . (isset($_POST['unlock']) ? '; unlocked' : ''));
+			}
 		}
 		unset($_SESSION['orig_loginid']);
 		header("Location: /primal/setup.php");
@@ -481,13 +486,9 @@ if($has_migration > 0)
 	} else {
 		echo '<td><input type="checkbox" name="add_send_impax" value="0" />' . '</td></tr>';
 	}
-    echo '<tr><td>' . 'Can access the Audit logs' . '</td>';
-    if($_POST["access_audit"] == 1) {
-        echo '<td><input type="checkbox" name="access_audit" value="1" checked />' . '</td></tr>';
-    } else {
-        echo '<td><input type="checkbox" name="access_audit" value="0" />' . '</td></tr>';
-    }
 }
+echo '<tr><td>' . 'Can access the Audit logs' . '</td>';
+echo '<td><input type="checkbox" name="access_audit" value="1"' . ((($_POST['access_audit'] ?? 0) == 1) ? ' checked' : '') . ' />' . '</td></tr>';
 echo '</table><br>';
 echo '<br><br>';
 echo '<table border="1">';

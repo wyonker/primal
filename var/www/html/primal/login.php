@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-    //Version 1.10.03
-    //2026-12-21
+    //Version 1.10.04
+    //2026-12-23
     //Written by Will Yonker
     
     session_start();
@@ -62,6 +62,8 @@ if(isset($_SESSION['retry'])) {
         $err_msg = "Your request for PRIMAL access was declined.  If you think that's wrong, contact your PRIMAL administrator.";
     } elseif ($_SESSION['retry'] == 11) {
         $err_msg = "Error:  Your PRIMAL account isn't set up for AD logins.  Log in without the AD box, or ask a PRIMAL administrator.";
+    } elseif ($_SESSION['retry'] == 12) {
+        $err_msg = "Error:  PRIMAL couldn't make a secure connection to AD, so your password wasn't checked.  Tell your PRIMAL administrator.";
     }
     echo '<div style="color:#FF0000;"><blink>' . htmlspecialchars($err_msg ?? '') . "</blink></div><br>";
     //Shown once.

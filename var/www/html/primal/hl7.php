@@ -1,11 +1,12 @@
 <?php
 	//License GPLv3
-	//Version 1.00.00
-	//2026-12-11
+	//Version 1.00.01
+	//2026-12-23
 	//HL7 Messages: the messages HL7 receivers (receiver type 3) have taken in.  An HL7 engine writes each
 	//message to mirth_primal.hl7_msg on the receiver's server; prim_server gives it a PRIMAL ID, runs the
 	//receiver's HL7 rules on it and records it in primal.hl7msg, which this page reads.  The list shows the
 	//newest messages (searchable); ?p=<PRIMAL ID> shows one message, its fields and its text.
+	//Only messages of the receivers the user may see, as on the study list (fReceiverAllowed).
 	session_start();
 	header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
 	header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -46,9 +47,10 @@ function fHl7Name($strName) {
 	return $strFamily . ($strRest != '' ? ', ' . $strRest : '');
 }
 
-//The HL7 receivers, by number.
+//The HL7 receivers the user may see, by number.
 $arrRecs = [];
-foreach(fRows("SELECT conf_rec_id, conf_name, conf_server FROM conf_rec WHERE rec_type = '3' ORDER BY conf_rec_id;") as $row) {
+$strRecWhere = fReceiverWhere('conf_rec_id');
+foreach(fRows("SELECT conf_rec_id, conf_name, conf_server FROM conf_rec WHERE rec_type = '3'" . ($strRecWhere !== '' ? " AND " . $strRecWhere : "") . " ORDER BY conf_rec_id;") as $row) {
 	$arrRecs[(int)$row['conf_rec_id']] = $row;
 }
 
@@ -71,10 +73,14 @@ if($strPUID != '') {
 	//One message.
 	$arrMsg = preg_match('/^[0-9A-Za-z][0-9A-Za-z_.-]{0,31}$/', $strPUID) ? fRows("SELECT * FROM hl7msg WHERE puid = " . fQ($strPUID) . " LIMIT 1;") : [];
 	echo '<H3><a href="hl7.php">HL7 Messages</a></H3>';
+	if(!empty($arrMsg) && !fReceiverAllowed($arrMsg[0]['rec_id'], $strPUID)) {
+		$arrMsg = [];
+	}
 	if(empty($arrMsg)) {
 		echo '<h3>There is no HL7 message with PRIMAL ID ' . fH($strPUID) . '.</h3>';
 	} else {
 		$msg = $arrMsg[0];
+		fAuditView('hl7_view', $msg['puid'], 'control ID ' . $msg['control_id'], (string)$msg['pid']);
 		$intRec = (int)$msg['rec_id'];
 		$arrInfo = [
 			"PRIMAL ID" => $msg['puid'], "Receiver" => $intRec . (isset($arrRecs[$intRec]) ? ' (' . $arrRecs[$intRec]['conf_name'] . ')' : ''),
@@ -97,6 +103,10 @@ if($strPUID != '') {
 	$intRecFilter = (isset($_GET['rec']) && ctype_digit((string)$_GET['rec'])) ? (int)$_GET['rec'] : 0;
 	$strSearch = trim((string)($_GET['q'] ?? ''));
 	$arrWhere = [];
+	$strRecWhere = fReceiverWhere('rec_id');
+	if($strRecWhere !== '') {
+		$arrWhere[] = $strRecWhere;
+	}
 	if($intRecFilter > 0) {
 		$arrWhere[] = "rec_id = " . $intRecFilter;
 	}
@@ -108,9 +118,10 @@ if($strPUID != '') {
 	$arrList = fRows("SELECT puid, rec_id, tarrive, tprocessed, msg_type, control_id, order_control, pid, pname, procedure_text, perror, error FROM hl7msg"
 		. (empty($arrWhere) ? '' : ' WHERE ' . implode(' AND ', $arrWhere)) . " ORDER BY tprocessed DESC, id DESC LIMIT 200;");
 
+	fAuditView('hl7_list', '', $strSearch != '' ? 'search "' . $strSearch . '"' : '');
 	echo '<H3>HL7 Messages</H3>';
 	if(empty($arrRecs)) {
-		echo 'There are no HL7 receivers.  Add one in System Setup with Receiver Type HL7.<br><br>';
+		echo ($strRecWhere !== '' ? 'There are no HL7 receivers you have access to.' : 'There are no HL7 receivers.  Add one in System Setup with Receiver Type HL7.') . '<br><br>';
 	}
 	echo '<form method="get" action="hl7.php">Receiver: <select name="rec"><option value="0">All</option>';
 	foreach($arrRecs as $intRec => $row) {

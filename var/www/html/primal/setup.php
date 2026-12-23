@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.02.01
-	//2026-12-21
+	//Version 1.02.02
+	//2026-12-23
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
     header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -38,9 +38,30 @@ function fSetupSave($conn, $strStart, $arrCols, $strWhereCol = '', $intWhere = 0
 		$arrVals[] = (string)($_POST[$strCol] ?? '');
 	}
 	$strQuery = $strStart . ' SET ' . implode(', ', $arrSet) . ($strWhereCol != '' ? ' WHERE ' . $strWhereCol . ' = ' . (int)$intWhere . ' LIMIT 1' : '');
+	$strTable = substr($strStart, strrpos($strStart, ' ') + 1);
+	$arrOld = ($strWhereCol != '') ? fSetupRow($conn, $strTable, $intWhere) : null;
 	$stmt = mysqli_prepare($conn, $strQuery);
 	mysqli_stmt_bind_param($stmt, str_repeat('s', count($arrVals)), ...$arrVals);
-	return mysqli_stmt_execute($stmt);
+	$bOK = mysqli_stmt_execute($stmt);
+	if($bOK) {
+		$arrNew = array_combine($arrCols, $arrVals);
+		if($arrOld === null) {
+			fAudit('setting', '', fSetupWhat($strTable, $arrNew) . ' added');
+		} else {
+			fAudit('setting', '', fSetupWhat($strTable, $arrOld) . ': ' . fAuditDiff($arrOld, $arrNew));
+		}
+	}
+	return $bOK;
+}
+//For the audit log: a receiver, rule or destination as it is now (null if there is none), and what to call it.
+function fSetupRow($conn, $strTable, $intId) {
+	$result = mysqli_query($conn, "SELECT * FROM " . $strTable . " WHERE " . $strTable . "_id = " . (int)$intId . " LIMIT 1;");
+	return ($result instanceof mysqli_result) ? mysqli_fetch_assoc($result) : null;
+}
+function fSetupWhat($strTable, $arrRow) {
+	$arrKinds = array('conf_rec' => array('Receiver', 'conf_name'), 'conf_proc' => array('Rule', 'proc_name'), 'conf_send' => array('Destination', 'send_name'));
+	list($strKind, $strNameCol) = $arrKinds[$strTable];
+	return $strKind . ' ' . (isset($arrRow[$strTable . '_id']) ? $arrRow[$strTable . '_id'] . ' ' : '') . '"' . ($arrRow[$strNameCol] ?? '') . '"';
 }
 
 $arrFiles = is_dir(PRIMAL_SCRIPTS) ? scandir(PRIMAL_SCRIPTS) : array();
@@ -390,9 +411,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			exit();
 		}
 	} elseif(isset($_POST['btnDeleteRY'])) {
+		$arrGone = fSetupRow($conn, 'conf_rec', $_POST['conf_rec_id']);
 		$strQuery = "DELETE FROM conf_rec WHERE conf_rec_id = " . (int)$_POST['conf_rec_id'] . " limit 1;";
 		$result = mysqli_query($conn, $strQuery);
 		if($result) {
+			fAudit('setting', '', fSetupWhat('conf_rec', $arrGone) . ' deleted, with its rules and destinations');
 			$strQuery = "DELETE FROM conf_proc WHERE conf_rec_id = " . (int)$_POST['conf_rec_id'] . ";";
 			$result = mysqli_query($conn, $strQuery);
 			if($result) {
@@ -428,9 +451,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			exit();
 		}
 	} elseif(isset($_POST['btnDeleteR'])) {
+		$arrGone = fSetupRow($conn, 'conf_proc', $_POST['conf_proc_id']);
 		$strQuery = "DELETE FROM conf_proc WHERE conf_proc_id = " . (int)$_POST['conf_proc_id'] . " limit 1;";
 		$result = mysqli_query($conn, $strQuery);
 		if($result) {
+			fAudit('setting', '', fSetupWhat('conf_proc', $arrGone) . ' of receiver ' . ($arrGone['conf_rec_id'] ?? '') . ' deleted');
 			header("Location: setup.php");
 		} else {
 			echo "Error deleting record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
@@ -467,6 +492,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 				mysqli_stmt_execute($stmt);
 			}
 			mysqli_stmt_close($stmt);
+			fAudit('setting', '', fSetupWhat('conf_proc', fSetupRow($conn, 'conf_proc', $intMoveRule)) . ' moved ' . ($strMoveDir == 'up' ? 'up' : 'down'));
 		}
 		header("Location: setup.php" . ((($_POST['back'] ?? '') == 'defaults') ? "?action=defaults" : ""));
 	} elseif(isset($_POST['btnAddD'])) {
@@ -498,9 +524,11 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			exit();
 		}
 	} elseif(isset($_POST['btnDeleteD'])) {
+		$arrGone = fSetupRow($conn, 'conf_send', $_POST['conf_send_id']);
 		$strQuery = "DELETE FROM conf_send WHERE conf_send_id = " . (int)$_POST['conf_send_id'] . " limit 1;";
 		$result = mysqli_query($conn, $strQuery);
 		if($result) {
+			fAudit('setting', '', fSetupWhat('conf_send', $arrGone) . ' of receiver ' . ($arrGone['conf_rec_id'] ?? '') . ' deleted');
 			header("Location: setup.php");
 		} else {
 			echo "Error deleting record: " . htmlspecialchars(mysqli_error($conn)) . "<br>";
@@ -1429,6 +1457,7 @@ function fSaveRule($conn, $intRuleId, $arrPost) {
 	$strFields ="proc_name = ?, proc_type = ?, proc_tag = ?, proc_operator = ?, proc_cond = ?, proc_action = ?, "
 		. "proc_action_value = ?, proc_order = ?, proc_dest = ?, active = ?";
 	try {
+		$arrOldRule = ($intRuleId == 0) ? null : fSetupRow($conn, 'conf_proc', $intRuleId);
 		if($intRuleId == 0) {
 			$intRec = (int)($arrPost['conf_rec_id'] ?? 0);
 			$stmt = mysqli_prepare($conn, "INSERT INTO conf_proc SET " . $strFields . ", conf_rec_id = ?");
@@ -1443,6 +1472,13 @@ function fSaveRule($conn, $intRuleId, $arrPost) {
 			return mysqli_error($conn);
 		}
 		mysqli_stmt_close($stmt);
+		$arrNewRule = array('proc_name' => $strName, 'proc_type' => $strType, 'proc_tag' => $strTag, 'proc_operator' => $strOperator, 'proc_cond' => $strCond,
+			'proc_action' => $strAction, 'proc_action_value' => $strActionValue, 'proc_order' => $intOrder, 'proc_dest' => $intDest, 'active' => $intActive);
+		if($arrOldRule === null) {
+			fAudit('setting', '', fSetupWhat('conf_proc', $arrNewRule) . ' added to receiver ' . ($intRec ?? ''));
+		} else {
+			fAudit('setting', '', fSetupWhat('conf_proc', $arrOldRule) . ' of receiver ' . $arrOldRule['conf_rec_id'] . ': ' . fAuditDiff($arrOldRule, $arrNewRule));
+		}
 	} catch(mysqli_sql_exception $e) {
 		return $e->getMessage();
 	}

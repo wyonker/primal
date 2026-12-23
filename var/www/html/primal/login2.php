@@ -1,7 +1,7 @@
 <?php
     //License GPLv3
-	//Version 1.02.00
-	//2026-12-21
+	//Version 1.03.00
+	//2026-12-23
 	//Written by Will Yonker
 	//The login form's target (login.php).  Every login needs an account in the user table, which holds its
 	//security level, receivers, permissions, page size and timeout:
@@ -9,7 +9,10 @@
 	//  - An AD login (the AD box ticked) checks the password with AD, then uses the account with that login
 	//    ID, which must have AD User ticked.  AD groups aren't looked at.  An AD account has no local
 	//    password, and its password can't be used without the AD box.
-	//Both count failed logins toward the lockout (functions.php fLockMinutes).
+	//Both count failed logins toward the lockout (functions.php fLockMinutes), and every login, failed or not, goes
+	//in the audit log.
+	//AD is reached over LDAPS only (port 636), with its certificate checked: the password never crosses the network
+	//in the clear.  When there is no secure connection the login is refused, and doesn't count toward the lockout.
 //Someone AD accepts who has no PRIMAL account goes to request_access.php to ask for one, unless an earlier
 //request of theirs was declined.
 
@@ -35,22 +38,52 @@ function fLoginBack($intRetry) {
 }
 //Whether AD takes the name and password (a bind as DOMAIN\name): false, or their name and email from their own AD
 //entry (displayName, mail; '' when AD doesn't say), for the access request.  Groups aren't read.
-function fAdBind($strName, $strPassword) {
-	global $LDAPDomain, $LDAPShortName, $LDAPBaseDN;
+//null when AD couldn't be asked (no secure connection, or an answer that isn't about the password); $strWhy says why.
+//The servers are $LDAPServer in /etc/primal/config.php (one, or several with spaces between them, tried in order),
+//or the domain name; $LDAPCACert is the file with the CA that signed their certificates, when the system doesn't
+//trust it already.
+function fAdBind($strName, $strPassword, &$strWhy) {
+	global $LDAPDomain, $LDAPShortName, $LDAPBaseDN, $LDAPServer, $LDAPCACert;
 	if(!function_exists('ldap_connect')) {
-		write_to_log("AD login for " . $strName . " refused: PHP's LDAP module (php-ldap) is not installed.");
-		return false;
+		$strWhy = "PHP's LDAP module (php-ldap) is not installed";
+		return null;
 	}
-	$ad = @ldap_connect("ldap://" . $LDAPDomain . "/");
+	$strServers = trim((string)($LDAPServer ?? ''));
+	$arrUris = array();
+	foreach(preg_split('/[\s,]+/', $strServers !== '' ? $strServers : (string)$LDAPDomain, -1, PREG_SPLIT_NO_EMPTY) as $strServer) {
+		if(!preg_match('/^[A-Za-z0-9._-]+(:[0-9]{1,5})?$/', $strServer)) {
+			$strWhy = "'" . $strServer . "' in \$LDAPServer (/etc/primal/config.php) is not a server name; give the name alone, without ldap://";
+			return null;
+		}
+		$arrUris[] = 'ldaps://' . $strServer . (strpos($strServer, ':') === false ? ':636' : '') . '/';
+	}
+	//The certificate check, set before connecting: these are the library's settings, not one connection's.
+	$strCA = trim((string)($LDAPCACert ?? ''));
+	if($strCA !== '' && !is_readable($strCA)) {
+		$strWhy = "the web server can't read the CA certificate " . $strCA . " (\$LDAPCACert in /etc/primal/config.php)";
+		return null;
+	}
+	if(!ldap_set_option(null, LDAP_OPT_X_TLS_REQUIRE_CERT, LDAP_OPT_X_TLS_HARD)
+		|| ($strCA !== '' && !ldap_set_option(null, LDAP_OPT_X_TLS_CACERTFILE, $strCA))) {
+		$strWhy = "the certificate check could not be turned on";
+		return null;
+	}
+	$ad = @ldap_connect(implode(' ', $arrUris));
 	if(!$ad) {
-		write_to_log("AD login for " . $strName . " refused: could not connect to " . $LDAPDomain . ".");
-		return false;
+		$strWhy = "could not use " . implode(' ', $arrUris);
+		return null;
 	}
 	ldap_set_option($ad, LDAP_OPT_PROTOCOL_VERSION, 3);
 	ldap_set_option($ad, LDAP_OPT_REFERRALS, 0);
+	ldap_set_option($ad, LDAP_OPT_NETWORK_TIMEOUT, 10);
 	if(!@ldap_bind($ad, $LDAPShortName . "\\" . $strName, $strPassword)) {
+		//49, invalid credentials: a wrong password, or an account AD has locked, disabled or expired.
+		$intError = ldap_errno($ad);
+		$strDetail = '';
+		ldap_get_option($ad, LDAP_OPT_DIAGNOSTIC_MESSAGE, $strDetail);
+		$strWhy = implode(' ', $arrUris) . ": " . ldap_error($ad) . ((string)$strDetail !== '' ? " (" . $strDetail . ")" : "");
 		@ldap_unbind($ad);
-		return false;
+		return $intError == 49 ? false : null;
 	}
 	$arrInfo = array('name' => '', 'email' => '');
 	$sr = @ldap_search($ad, $LDAPBaseDN, "(sAMAccountName=" . ldap_escape($strName, '', LDAP_ESCAPE_FILTER) . ")", array('displayName', 'mail'), 0, 1);
@@ -74,12 +107,14 @@ function fLoginFailed($row) {
 		$stmt->execute();
 		$_SESSION['lock_minutes'] = $intMinutes;
 		write_to_log("Failed login for " . $row['loginid'] . ": locked for " . $intMinutes . " minutes after " . $intFailed . " failed logins in a row.");
+		fAudit('login_failed', '', 'locked for ' . $intMinutes . ' minutes after ' . $intFailed . ' failed logins in a row', $row['loginid']);
 		fLoginBack(7);
 	}
 	$stmt = $conn->prepare("UPDATE user SET failed_logins = ? WHERE loginid = ?");
 	$stmt->bind_param("is", $intFailed, $row['loginid']);
 	$stmt->execute();
 	write_to_log("Failed login for " . $row['loginid'] . " (" . $intFailed . " in a row).");
+	fAudit('login_failed', '', $intFailed . ' in a row', $row['loginid']);
 	fLoginBack(1);
 }
 
@@ -105,22 +140,32 @@ if($row && $row['is_locked']) {
 	//Locked: the password isn't even checked (nor sent to AD), and tries now don't count toward the next lockout.
 	$_SESSION['lock_minutes'] = max(1, (int)$row['lock_minutes']);
 	write_to_log("Login refused: " . $row['loginid'] . " is locked.");
+	fAudit('login_refused', '', 'the account is locked', $row['loginid']);
 	fLoginBack(7);
 }
 
 $bRehash = false;
 if($bAD) {
-	$arrAdInfo = fAdBind($name_entered, $password_entered);
+	$strAdWhy = '';
+	$arrAdInfo = fAdBind($name_entered, $password_entered, $strAdWhy);
+	if($arrAdInfo === null) {
+		//AD wasn't asked, so this says nothing about the password: no failed login is counted.
+		write_to_log("AD login for " . $name_entered . " not checked: " . $strAdWhy . ".");
+		fAudit('login_refused', '', 'AD could not be asked over a secure connection', $name_entered);
+		fLoginBack(12);
+	}
 	if($arrAdInfo === false) {
 		write_to_log("Failed AD login for " . $name_entered . ".");
 		if($bADAccount) {
 			fLoginFailed($row);
 		}
+		fAudit('login_failed', '', 'AD login; no AD account for it in PRIMAL', $name_entered);
 		fLoginBack(1);
 	}
 	if($row && !$bADAccount) {
 		//A PRIMAL account, but set up for a local login.
 		write_to_log("AD login for " . $name_entered . " refused: the PRIMAL account doesn't have AD User ticked.");
+		fAudit('login_refused', '', 'AD login, but the account doesn\'t have AD User ticked', $row['loginid']);
 		fLoginBack(11);
 	}
 	if(!$row) {
@@ -131,9 +176,11 @@ if($bAD) {
 		$rowReq = $stmt->get_result()->fetch_assoc();
 		if($rowReq && (int)$rowReq['status'] == 1) {
 			write_to_log("AD login for " . $name_entered . " refused: no PRIMAL account, and their access request was declined.");
+			fAudit('login_refused', '', 'AD login; no PRIMAL account, and their access request was declined', $name_entered);
 			fLoginBack(10);
 		}
 		write_to_log("AD login for " . $name_entered . ": no PRIMAL account; offered the access request.");
+		fAudit('login_refused', '', 'AD login; no PRIMAL account, offered the access request', $name_entered);
 		//What request_access.php may ask for: this AD name only, for 10 minutes.
 		session_regenerate_id(true);
 		$_SESSION['ar_loginid'] = $name_entered;
@@ -146,6 +193,7 @@ if($bAD) {
 	}
 } else {
 	if(!$row) {
+		fAudit('login_failed', '', 'no such account', $name_entered);
 		fLoginBack(2);
 	}
 	if($bADAccount) {
@@ -185,6 +233,7 @@ if($bAD) {
 if($intActive != 1 && $intActive != -1) {
 	//Not active: can't log in.
 	write_to_log("Login refused for " . $row['loginid'] . ": the account is not active.");
+	fAudit('login_refused', '', 'the account is not active', $row['loginid']);
 	fLoginBack(4);
 }
 
@@ -206,6 +255,7 @@ $_SESSION['retry'] = 0;
 if(strcasecmp($row['loginid'], 'primal') == 0 && trim((string)($row['email'] ?? '')) === '') {
 	$_SESSION['need_email'] = 1;
 }
+fAudit('login', '', ($bAD ? 'AD' : 'local') . ', security level ' . $row['login_sec_level'] . ($intActive == -1 ? '; must change the password first' : ''));
 if($intActive == -1) {
 	$_SESSION['perror'] = 5;
 	$_SESSION['callerid'] = $_SERVER['PHP_SELF'];

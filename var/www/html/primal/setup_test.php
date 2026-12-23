@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.06
-	//2026-12-21
+	//Version 1.01.07
+	//2026-12-23
     //Rule test (setup.php's "test" link: setup_test.php?action=Rule&rec=<receiver>&rule=<rule>).  Shows the
     //rule's type, tag, operator, condition and action value, which can be changed here to try them out.
     //Nothing here is saved: the rule is changed only on setup.php.  The test is run by prim_server -testrule,
@@ -63,6 +63,9 @@ $strPUID = $bPosted ? (string)($_POST['puid'] ?? '') : '';
 $strCondResult = '';
 $strActionResult = '';
 $strMessage = '';
+if($strPUID != '') {
+    fAuditView('header_view', $strPUID, 'rule test, tag ' . $strTag);
+}
 
 //The receiver's sent_dir: the studies to pick a value from.
 $dir = '';

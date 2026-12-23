@@ -1,8 +1,8 @@
 <?php
     //License GPLv3
     //Copyright (C) 2010 Will Yonker <
-    //version 1.02.00
-    //2026-12-21
+    //version 1.02.01
+    //2026-12-23
     //Setup User: the users, searchable (* is a wildcard) and sortable.  Security level 250 and up, like the
     //rest of Setup; users above your own level aren't listed.
     //Above the users: access requests from AD users with no account (request_access.php).  Create account
@@ -40,11 +40,13 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
             $stmt->bind_param("sss", $strMe, $strReason, $strReqID);
             $stmt->execute();
             write_to_log("Access request from " . $strReqID . " declined by " . $_SESSION['loginid'] . ".");
+            fAudit('access_request', '', $strReqID . ' declined');
         } else {
             $stmt = $conn->prepare("DELETE FROM access_request WHERE loginid = ? AND status = 1");
             $stmt->bind_param("s", $strReqID);
             $stmt->execute();
             write_to_log("Declined access request from " . $strReqID . " cleared by " . $_SESSION['loginid'] . "; they may ask again.");
+            fAudit('access_request', '', $strReqID . ' may ask again');
         }
         header("Location: setup_user.php");
         exit();

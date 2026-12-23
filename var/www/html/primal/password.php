@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.01
-	//2026-12-21
+	//Version 1.01.02
+	//2026-12-23
 	//Change a password.  Reached three ways ($_SESSION['callerid']):
 	//  - login2.php: a password that must be changed (active = -1, or the default password); the session isn't
 	//    logged in yet (active is -1), so this is the only page it can use.
@@ -80,6 +80,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$stmt->bind_param("sis", $strHash, $intActive, $strTarget);
 		$stmt->execute();
 		write_to_log("Password changed for " . $strTarget . ($bAdminReset ? " by " . $_SESSION['loginid'] : "") . ".");
+		fAudit('password', '', $bAdminReset ? 'for ' . $strTarget : 'their own');
 		if($bAdminReset) {
 			header ("location: setup.php");
 		} else {

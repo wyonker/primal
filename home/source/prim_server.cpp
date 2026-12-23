@@ -91,7 +91,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.15.01";
+const std::string strVersionNum = "4.16.00";
 const std::string strVersionDate = "2026-12-21";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -9539,6 +9539,51 @@ static void fAgePass(MYSQL* mconnect) {
     }
 }
 
+//The web pages' audit trail (audit_log): once an hour, removes entries older than config audit_keep_years (1 to 99,
+//default 10; 0 keeps them forever).  In batches, so a page adding an entry never waits long.
+static void fAuditPrune(MYSQL* mconnect) {
+    static time_t tLast = 0;
+    const time_t tNow = time(nullptr);
+    if(tLast != 0 && tNow - tLast < 3600) {
+        return;
+    }
+    tLast = tNow;
+    std::vector<std::vector<std::string>> vecRows;
+    if(!fQueryRows(mconnect, "SELECT conf_value FROM config WHERE conf_name = 'audit_keep_years';", vecRows)) {
+        return;
+    }
+    int intYears = 10;
+    if(!vecRows.empty() && !vecRows[0].empty()) {
+        std::string strValue = vecRows[0][0];
+        trim(strValue);
+        if(!strValue.empty() && strValue.size() <= 2 && std::all_of(strValue.begin(), strValue.end(), [](unsigned char c) { return std::isdigit(c); })) {
+            intYears = std::stoi(strValue);
+        } else {
+            fLogOnce("audit:keep:" + strValue, "AUDIT  audit_keep_years '" + strValue + "' is not a number from 0 to 99; using 10.");
+        }
+    }
+    if(intYears == 0) {
+        return;
+    }
+    const std::string strQuery = "DELETE FROM audit_log WHERE tevent < NOW() - INTERVAL " + std::to_string(intYears) + " YEAR ORDER BY tevent LIMIT 5000;";
+    long lngGone = 0;
+    while(!do_shutdown) {
+        if(mysql_query(mconnect, strQuery.c_str()) != 0) {
+            const std::string strWhy = mysql_error(mconnect);
+            fLogOnce("audit:prune:" + strWhy, "AUDIT  ERROR: old audit log entries could not be removed: " + strWhy);
+            break;
+        }
+        const long lngRows = (long)mysql_affected_rows(mconnect);
+        lngGone += std::max(0L, lngRows);
+        if(lngRows < 5000) {
+            break;
+        }
+    }
+    if(lngGone > 0) {
+        fWriteLog("AUDIT  Removed " + std::to_string(lngGone) + " audit log entries older than " + std::to_string(intYears) + " years.", "/var/log/primal/primal.log");
+    }
+}
+
 //The retention thread: a pass every PRIM_AGE_INTERVAL seconds, starting a minute after prim_server starts.
 void fAge() {
     fWriteLog("Starting the retention thread.", "/var/log/primal/primal.log");
@@ -9559,6 +9604,9 @@ void fAge() {
         }
         if(mconnect && !fDiskStopped(nullptr, "retention")) {   //Not while a disk is at the stop level (fDiskWatch).
             fAgePass(mconnect);
+        }
+        if(mconnect) {
+            fAuditPrune(mconnect);
         }
         wait(PRIM_AGE_INTERVAL);
     }

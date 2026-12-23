@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.00
-	//2026-12-15
+	//Version 1.00.01
+	//2026-12-23
 	//The encryption key (security level 254): where the master key that encrypts archived studies is, and
 	//moving it to a key server (another server's MariaDB) and back.  The page only queues requests
 	//(key_request); prim_server does them (fKeyRequests), since it is the one that uses the key.
@@ -102,6 +102,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			. ", admin_user = '" . $conn->real_escape_string($strAdmin) . "', admin_pass = '" . $conn->real_escape_string($strAdminPass) . "'"
 			. ", trequest = NOW(), requested_by = '" . $conn->real_escape_string(substr((string)($_SESSION['loginid'] ?? ''), 0, 36)) . "', status = 0;");
 		if($bOK) {
+			fAudit('key', '', array('check' => 'check requested', 'away' => 'move to key server ' . $strHost . ' requested', 'back' => 'move back to this server requested')[$strAction]);
 			header("Location: setup_key.php");
 			exit();
 		}

@@ -43,6 +43,70 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 5.08.00 (2026-12-23)
+
+Security: AD logins over LDAPS, an audit trail, private logs, and https on every server.
+
+- AD logins use LDAPS (port 636) and check the server's certificate (login2.php 1.03.00).  Before, they used
+  plain LDAP, which sent the password over the network in the clear.
+  - It never falls back to plain LDAP.  When there is no secure connection the login is refused, the login page
+    says so (login.php 1.10.04), PHP's error log says why, and it doesn't count toward the lockout.  Before, any
+    AD failure counted as a wrong password.
+  - New settings in /etc/primal/config.php (2.01.00): $LDAPServer, the domain controller's name (or several,
+    tried in order), and $LDAPCACert, the CA certificate file.  Both may be left out: the domain name is used
+    then, with the CAs the server trusts.
+- An audit trail of the web pages: who did what, when, from which address, and to which study.
+  - New Audit Log page (audit.php 1.00.00), linked from every page for security level 254 and users with "Can
+    access the Audit logs".  It searches by date, user, patient ID, accession number, PRIMAL ID and what was
+    done.
+  - Recorded: opening studies, cases, images, DICOM tags, study files, HL7 messages, logs and the audit log
+    itself; searches; sending, reprocessing, restoring, editing and anonymizing; logins, failed logins and
+    logouts; changes to users, passwords, receivers, rules, destinations, settings and the encryption key; and
+    starting and stopping prim_server.
+  - Not recorded: showing the study list without a search, and the same thing looked at again within 5 minutes
+    (pages reload themselves).
+  - The web pages' database login can add entries but not change or delete them (triggers on audit_log).
+  - Entries are kept 10 years: config audit_keep_years, on Setup Database (1 to 99; 0 keeps them forever).
+    prim_server (4.16.00) removes older ones, hourly.
+  - functions.php 1.00.35: fAudit, fAuditView, fAuditDiff, fAuditActions, fAuditAllowed.
+- A user's Receiver Access now also applies to the study page (resend.php 1.05.03), tag editing (tagedit.php
+  1.02.01), and HL7 messages (hl7.php 1.00.01).  Before, only the study list used it, so a user who knew a
+  PRIMAL ID could open, send or edit a study of a receiver they had no access to, and saw every HL7 message.
+  Refused attempts are in the audit log.  functions.php: fUserReceivers, fReceiverWhere, fReceiverAllowed.
+- "Can access the Audit logs" on Add User and Edit User (add_user.php 3.02.01, update_user.php 1.01.08) is
+  shown and saved on every server.  Before, it was only there with the archive migration database, and nothing
+  used it.
+- /var/log/primal can be read only by root and the primal group, which is the web server (0750, root:primal).
+  Before, any login on the server could read the logs.
+- primal-web requires mod_ssl, so every server has https and the pages are always sent there (primal.spec
+  1.02.00).  For a server behind a proxy that does the https, PRIMAL_HTTPS_PROXY in
+  /etc/httpd/conf.d/primal.conf (1.03.00) turns the redirect off.
+- README.rpm 1.00.11: the certificate, AD logins and how to test them.  install.bash 35: the address it ends
+  with is https.
+- Tested on EL10 and EL9 with SELinux enforcing, with a stand-in for AD: a good certificate, a wrong name in
+  it, an untrusted CA, a server that is down, and wrong passwords.  Not tested against a real AD server.
+
+*Database*
+
+DBVER 17 (db/017.sql 1.00.00, install.sql 1.14.00, functions.php 1.00.35 PRIMAL_DBVER 17): the audit_log table
+and its triggers, and config audit_keep_years.
+
+*Upgrade notes*
+
+- **AD logins stop working until AD answers over LDAPS.**  Before upgrading, check from the PRIMAL server that
+  this says "Verification: OK" (with your domain controller's name):
+
+      openssl s_client -connect dc1.example.com:636 -verify_hostname dc1.example.com -brief </dev/null
+
+  Then add $LDAPServer = "dc1.example.com"; to /etc/primal/config.php, and $LDAPCACert if the CA isn't one the
+  server trusts.  With SELinux enforcing, also run: setsebool -P httpd_can_connect_ldap on.  Local logins, such as
+  primal, aren't affected.
+- mod_ssl is installed with primal-web, and turns on https (port 443) for the whole web server.  Open 443 in the
+  firewall first.  Its certificate is self-signed, so browsers warn until it is replaced with your own.
+- Users limited to some receivers (Receiver Access on Edit User) no longer see HL7 messages of the others: tick
+  the HL7 receivers for those who need them.
+- Scripts or monitoring that read /var/log/primal must run as root or a member of the primal group.
+
 ## 5.07.00 (2026-12-21)
 
 - The web pages moved out of the web server's own folder, to where packaged web applications go (primal.spec

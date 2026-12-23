@@ -1,5 +1,5 @@
-# Version 1.01.00
-# 2026-12-21
+# Version 1.02.00
+# 2026-12-23
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
 
@@ -65,7 +65,11 @@ Requires(pre):  httpd
 Requires:       httpd
 Requires:       php
 Requires:       php-mysqlnd
+# https: the pages (logins, patient information) are never served over plain http (primal-httpd.conf).
+Requires:       mod_ssl
 Requires:       sudo
+# AD logins (over LDAPS).
+Recommends:     php-ldap
 
 %description web
 The PRIMAL web pages, in %{primal_web} (served at /primal; settings in /etc/primal/config.php): studies, receivers, destinations and rules, resending,
@@ -110,7 +114,7 @@ for DIR in inbound processing outbound sent hold error archive
 do
     install -d -m 0755 %{buildroot}%{primal_data}/$DIR
 done
-install -d -m 0755 %{buildroot}%{_localstatedir}/log/primal
+install -d -m 0750 %{buildroot}%{_localstatedir}/log/primal
 # Web: the pages, and their settings (the database login, kept on upgrade) in /etc/primal.
 install -d -m 0755 %{buildroot}%{primal_web}
 install -m 0644 var/www/html/primal/*.php var/www/html/primal/*.css %{buildroot}%{primal_web}/
@@ -219,7 +223,8 @@ exit 0
 %dir %{primal_data}/hold
 %dir %{primal_data}/error
 %dir %{primal_data}/archive
-%dir %{_localstatedir}/log/primal
+# The logs name studies: only root and the web server (in the primal group, for the Logs page) can read them.
+%attr(0750,root,primal) %dir %{_localstatedir}/log/primal
 
 %files web
 %dir %{_datadir}/primal
@@ -232,6 +237,9 @@ exit 0
 %doc %{primal_root}/share/CHANGELOG.md
 
 %changelog
+* Wed Dec 23 2026 Will Yonker - %{primal_version}-1
+- primal-web requires mod_ssl.  /var/log/primal is readable only by root and the primal group.
+
 * Mon Dec 21 2026 Will Yonker - %{primal_version}-1
 - The web pages move to %{primal_web}, their settings to /etc/primal/config.php.
 

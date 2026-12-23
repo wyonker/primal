@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.04.05
-	//2026-12-18
+	//Version 1.04.06
+	//2026-12-23
 	//The study list: one line per study and destination it was sent to (a study not sent yet has one line).
 	//A study is a group of receives (receive.group_puid): a sender that sends each series of a study in its
 	//own association makes one receive (PUID) per series, and prim_server puts those of one study that arrive
@@ -43,6 +43,9 @@ if($strGroupView !== '') {
 //auto=1: an automatic reload, which doesn't count as activity for the logout timeout (functions.php).
 $arrReload['auto'] = 1;
 $strReloadUrl = 'index.php?' . http_build_query($arrReload);
+if($strGroupView !== '' && ($_GET['auto'] ?? '') !== '1') {
+	fAuditView('case_view', $strGroupView);
+}
 
 function fH($strValue) {
 	return htmlspecialchars((string)$strValue, ENT_QUOTES);
@@ -185,6 +188,20 @@ if(isset($_POST['submit']) || isset($_POST['reset'])) {
 	$arrBack = array('c' => isset($_GET['c']) ? (int)$_GET['c'] : 0, 'o' => isset($_GET['o']) ? (int)$_GET['o'] : 0);
 	if(isset($_POST['submit'])) {
 		$arrBack['s'] = 1;
+		//The audit log: what was searched for.
+		$arrSaid = array();
+		foreach($arrSearchBoxes as $strKey => $strField) {
+			if(!empty($_SESSION[$strKey])) {
+				$arrSaid[] = fSearchField($strField)[0] . ' "' . $_SESSION[$strKey] . '"';
+			}
+		}
+		foreach($arrAny as $arrOne) {
+			$arrLine = fAnyLine($arrOne);
+			$arrSaid[] = $arrLine[1][0] . ' "' . $arrLine[2] . ($arrLine[3] !== '' ? '" to "' . $arrLine[3] : '') . '"';
+		}
+		if(count($arrSaid) > 0) {
+			fAudit('search', '', implode(', ', $arrSaid));
+		}
 	}
 	header('Location: index.php?' . http_build_query($arrBack));
 	exit();
@@ -277,15 +294,9 @@ $intPage = (isset($_GET['p']) && ctype_digit((string)$_GET['p'])) ? (int)$_GET['
 
 //Where: the user's receivers, then the filters.  A value with % is matched with LIKE.
 $arrWhere = array();
-$strRecSec = isset($_SESSION['rec_sec']) ? trim((string)$_SESSION['rec_sec']) : '';
-if(strtoupper($strRecSec) != 'ALL') {
-	$arrRecIDs = array();
-	foreach(preg_split('/\s+/', $strRecSec, -1, PREG_SPLIT_NO_EMPTY) as $strID) {
-		if(ctype_digit($strID)) {
-			$arrRecIDs[] = (int)$strID;
-		}
-	}
-	$arrWhere[] = count($arrRecIDs) > 0 ? 'r.rec_id IN (' . implode(',', array_unique($arrRecIDs)) . ')' : '1 = 0';
+$strRecWhere = fReceiverWhere('r.rec_id');
+if($strRecWhere !== '') {
+	$arrWhere[] = $strRecWhere;
 }
 $studies = array();
 $intTotal = 0;

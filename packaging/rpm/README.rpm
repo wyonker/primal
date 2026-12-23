@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.00.10, 2026-12-21
+Version 1.00.11, 2026-12-23
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -61,18 +61,38 @@ New server
      /etc/primal/config.php ($DBUser, $DBPass, and $DBName = "primal"), along with the LDAP
      settings.  The web pages show a "Not set up yet" page until config.php has a login.  Don't use
      MariaDB's root login in either file: the web pages can't log in as root without a password.
+     AD logins: see "AD logins" below.
   4. Several servers sharing one database: give each a SERVERNAME= in /etc/primal/primal.db before
      starting it.  On a single server it may be left out and the hostname is used, unless the
      hostname is a generic one such as localhost.localdomain: then set SERVERNAME= as well.
   5. systemctl enable --now prim_server httpd php-fpm
   6. The packages open no firewall ports.  Open the web server and each receiver's DICOM port:
-       firewall-cmd --permanent --add-service=http
+       firewall-cmd --permanent --add-service=https
        firewall-cmd --permanent --add-port=104/tcp
        firewall-cmd --reload
-  7. Log in to the web interface (http://<server>/primal/) as primal / primal and change that
+  7. Log in to the web interface (https://<server>/primal/) as primal / primal and change that
      password first.  Then set up receivers and destinations.  Their folders default to
      /var/opt/primal.
-  Web logins and user changes are logged in PHP's error log (/var/log/php-fpm/www-error.log).
+  Web logins and user changes are logged in PHP's error log (/var/log/php-fpm/www-error.log), and with
+  everything users view and change in the audit log (Audit Log in the web interface).
+
+The web server's certificate
+  primal-web requires mod_ssl, and its pages send http on to https.  mod_ssl makes a self-signed
+  certificate, which browsers warn about.  To use your own, set SSLCertificateFile and
+  SSLCertificateKeyFile in /etc/httpd/conf.d/ssl.conf and run systemctl reload httpd.  When a proxy in
+  front of the server does the https, see PRIMAL_HTTPS_PROXY in /etc/httpd/conf.d/primal.conf.
+
+AD logins
+  They need php-ldap, and use LDAPS (port 636) with the certificate checked.  In /etc/primal/config.php:
+       $LDAPServer     the domain controller's name as in its certificate, such as "dc1.example.com"
+                       (several with spaces between them; empty: $LDAPDomain is used)
+       $LDAPCACert     the file with the CA certificate that signed it, if the server doesn't trust that CA
+                       already (put it where the web server can read it, such as /etc/pki/tls/certs)
+       $LDAPDomain, $LDAPBaseDN, $LDAPShortName   the domain, as before
+  To test the connection (add -CAfile <file> when $LDAPCACert is used); it must say "Verification: OK":
+       openssl s_client -connect dc1.example.com:636 -verify_hostname dc1.example.com -brief </dev/null
+  With SELinux enforcing, the web server also needs:  setsebool -P httpd_can_connect_ldap on
+  When it doesn't work, PHP's error log says why.
 
 Server set up by install.bash
   install.bash 25 and later install through these packages.  Before installing them by hand on a

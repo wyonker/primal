@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.01.00
-	//2026-12-21
+	//Version 1.01.01
+	//2026-12-23
 	//Server overview, for security level 254: prim_server's state (with Start, Stop and Restart), the DCMTK
 	//programs running, each receiver's storescp listener against its settings, the end of primal.log (with a link
 	//to the Logs page, logs.php), its queues, the system's load, memory and busiest processes (from top), disk space (df)
@@ -44,6 +44,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		//The disk space guard's override (config disk_override): prim_server reads it on its next disk watch.
 		$bOn = ($strAction == 'override_on');
 		$conn->query("INSERT INTO config (conf_name, conf_value) VALUES ('disk_override', '" . ($bOn ? '1' : '0') . "') ON DUPLICATE KEY UPDATE conf_value = VALUES(conf_value);");
+		fAudit('setting', '', 'disk_override (Keep running with a full disk) turned ' . ($bOn ? 'on' : 'off'));
 		$_SESSION['svc_message'] = $bOn ? 'Keep running: PRIMAL carries on with a full disk until no disk is at the stop level (within 15 seconds).'
 			: 'Override off: PRIMAL stops again while a disk is at the stop level.';
 	} elseif(!in_array($strAction, array('start', 'stop', 'restart'), true)) {

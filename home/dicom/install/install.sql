@@ -1,5 +1,5 @@
--- Version 1.13.00
--- 2026-12-21
+-- Version 1.14.00
+-- 2026-12-23
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
 --
@@ -124,6 +124,40 @@ create table mail_queue (id bigint(10) UNSIGNED not null AUTO_INCREMENT,
 	message varchar(256) not null default '',
 	primary key (id),
 	index status (status, kind));
+-- The audit trail (audit.php).  Only a login with all privileges on primal (prim_server's, root) may change or
+-- delete entries; the web pages' login can only add them (the triggers).
+create table audit_log (id bigint(20) UNSIGNED not null AUTO_INCREMENT,
+	tevent datetime not null default CURRENT_TIMESTAMP,
+	servername varchar(64) not null default '',
+	loginid varchar(36) not null default '',
+	ip varchar(45) not null default '',
+	action varchar(32) not null,
+	puid varchar(32) not null default '',
+	pid varchar(64) not null default '',
+	accn varchar(64) not null default '',
+	detail varchar(1000) not null default '',
+	primary key (id),
+	index tevent (tevent),
+	index loginid (loginid),
+	index puid (puid),
+	index pid (pid),
+	index accn (accn));
+delimiter //
+create trigger audit_log_update before update on audit_log for each row
+begin
+	if not exists (select 1 from mysql.db where User = substring_index(user(), '@', 1) and Db = 'primal' and Drop_priv = 'Y')
+		and not exists (select 1 from mysql.user where User = substring_index(user(), '@', 1) and Drop_priv = 'Y') then
+		signal sqlstate '45000' set message_text = 'audit_log entries can not be changed by this login';
+	end if;
+end//
+create trigger audit_log_delete before delete on audit_log for each row
+begin
+	if not exists (select 1 from mysql.db where User = substring_index(user(), '@', 1) and Db = 'primal' and Drop_priv = 'Y')
+		and not exists (select 1 from mysql.user where User = substring_index(user(), '@', 1) and Drop_priv = 'Y') then
+		signal sqlstate '45000' set message_text = 'audit_log entries can not be deleted by this login';
+	end if;
+end//
+delimiter ;
 -- Requests to edit DICOM tags (tagedit.php); prim_server makes or changes an edited copy (receive.edit_of).
 -- action: 1 edit tags, 2 delete an unsent edited or anonymized copy, 3 anonymize (options: its settings).
 -- status: 0 queued, 1 working, 2 done
@@ -437,7 +471,8 @@ insert into config (conf_name, conf_value) values ('disk_stop_pct', '95');
 insert into config (conf_name, conf_value) values ('disk_resume_pct', '90');
 insert into config (conf_name, conf_value) values ('disk_prune_pct', '80');
 insert into config (conf_name, conf_value) values ('disk_override', '0');
-insert into config (conf_name, conf_value) values ('DBVER', '16');
+insert into config (conf_name, conf_value) values ('audit_keep_years', '10');
+insert into config (conf_name, conf_value) values ('DBVER', '17');
 INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
 INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = '1', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;

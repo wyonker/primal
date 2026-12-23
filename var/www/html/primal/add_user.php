@@ -1,7 +1,7 @@
 <?php
-    //Version 3.02.00
+    //Version 3.02.01
     //Build 2
-    //2026-12-21
+    //2026-12-23
     //License GPLv3
     //Add a user (security level 250 and up, from Setup User).  The new user's password is set here and stored
     //hashed (fPasswordHash, functions.php); Active -1 (the default) makes them change it at their first login.
@@ -101,7 +101,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		if($has_migration > 0) {
 			$sec_bit = $_POST['access_migration'] . $_POST['add_send_legacy'] . $_POST['add_send_smn02'] . $_POST['add_send_anywhere'] . $_POST['add_send_impax'] . $_POST['access_audit'];
 		} else {
-			$sec_bit = "000000";
+			$sec_bit = "00000" . $_POST['access_audit'];
 		}
 		$stmt = $conn->prepare("INSERT INTO user (loginid, login_sec_level, username, active, password, page_size, sec_bit, session_timeout, ad_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
 		$intLevel = (int)$strLevel;
@@ -114,6 +114,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$stmt->bind_param("sisisisii", $strLogin, $intLevel, $strUserName, $intActive, $strHash, $intPageSize, $sec_bit, $intTimeout, $intAdUser);
 		if($stmt->execute()) {
 			write_to_log(($bAdUser ? "AD user " : "User ") . $strLogin . " added by " . $_SESSION['loginid'] . ".");
+			fAudit('user_add', '', $strLogin . ': level ' . $intLevel . ', active ' . $intActive . ($bAdUser ? ', AD user' : '') . ($_POST['access_audit'] ? ', can see the audit log' : ''));
 			//Any access request (waiting or declined) for this login is done with.
 			$stmt = $conn->prepare("DELETE FROM access_request WHERE loginid = ?");
 			$stmt->bind_param("s", $strLogin);
@@ -217,13 +218,9 @@ if($has_migration > 0) {
 	} else {
 		echo '<td><input type="checkbox" name="add_send_impax" value="0" />' . '</td></tr>';
 	}
-	echo '<tr><td>' . 'Can access the Audit logs' . '</td>';
-	if($_POST["access_audit"] == 1) {
-		echo '<td><input type="checkbox" name="access_audit" value="1" checked />' . '</td></tr>';
-	} else {
-		echo '<td><input type="checkbox" name="access_audit" value="0" />' . '</td></tr>';
-	}
 }
+echo '<tr><td>' . 'Can access the Audit logs' . '</td>';
+echo '<td><input type="checkbox" name="access_audit" value="1"' . ((($_POST['access_audit'] ?? 0) == 1) ? ' checked' : '') . ' />' . '</td></tr>';
 echo '</table><br>';
 echo 'Active should be -1 to force the user to change their password<br>';
 echo '0 for an inactive account (user can not log in)<br>';

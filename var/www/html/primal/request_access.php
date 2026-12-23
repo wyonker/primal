@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.00
-	//2026-12-21
+	//Version 1.00.01
+	//2026-12-23
 	//Written by Will Yonker
 	//Asking for a PRIMAL account.  Only for someone AD has just accepted who has no PRIMAL account (login2.php
 	//sets ar_loginid and ar_time): the request is for that AD name only, and only for 10 minutes after the login.
@@ -79,6 +79,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			$stmt->bind_param("ssss", $strLoginID, $strName, $strEmail, $strNote);
 			$stmt->execute();
 			write_to_log("Access request from AD user " . $strLoginID . " (" . $strName . ").");
+			fAudit('access_request', '', 'asked for access', $strLoginID);
 			fQueueMail('access_request', "PRIMAL access request from " . $strLoginID,
 				"AD user " . $strLoginID . " asks for a PRIMAL account on " . fPrimalServerName() . ".\n\n"
 				. "Name:  " . $strName . "\n"

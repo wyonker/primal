@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.05.02
-	//2026-12-15
+	//Version 1.05.03
+	//2026-12-23
 	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
 	//package files, and resending it to a destination.  Everything comes from the database; the old
 	///etc/primal/primal.conf is not used.  A resend is a send row with complete = 6, which the prim_server
@@ -9,6 +9,7 @@
 	//prim_server turns into a copy of the study under a new PRIMAL ID (receive.reprocess_of) and processes again.
 	//Anonymize (security level 240) is a tag_edit row with action 3, which that prim_server turns into an
 	//anonymized copy (receive.anon_of), not sent until someone sends it from its page.
+	//Only for studies of the receivers the user may see, as on the study list (fReceiverAllowed).
 	session_start();
 	header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
 	header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -61,6 +62,15 @@ if(!preg_match('/^[0-9A-Za-z][0-9A-Za-z_.-]{0,31}$/', $strPUID)) {
 }
 $strPUIDq = fQ($strPUID);
 
+//The user's receivers.  A user limited to some gets the same answer for a study that isn't there.
+if(fUserReceivers() !== null) {
+	$arrRec = fRows("SELECT rec_id FROM receive WHERE puid = " . $strPUIDq . " LIMIT 1;");
+	if(empty($arrRec) || !fReceiverAllowed($arrRec[0]['rec_id'], $strPUID)) {
+		echo "<HTML><BODY><h3>Error:  There is no study with PRIMAL ID " . fH($strPUID) . " that you have access to.</h3><a href=\"index.php\">Main Page</a></BODY></HTML>";
+		exit();
+	}
+}
+
 //The study, as received.
 $arrStudy = fRows("SELECT r.servername, r.tstartrec, r.tendrec, r.rec_images, r.senderAET, r.reprocess_of, r.edit_of, r.anon_of, r.complete AS rcomplete,"
 	. " p.tstartproc, p.tendproc, p.perror, p.complete AS pcomplete,"
@@ -85,6 +95,19 @@ $strStudyServer = $arrLoc[0]['servername'] ?? ($study['servername'] ?? "");
 $bThisServer = ($strStudyServer == "" || $strStudyServer == fPrimalServerName());
 //Only this server's own folders can be checked from here.
 $bHaveFiles = ($strLocation != "") && (!$bThisServer || is_dir($strLocation));
+
+//The audit log: what is being looked at.
+if($_SERVER['REQUEST_METHOD'] != 'POST' && !empty($study)) {
+	if(isset($_GET['j']) || isset($_GET['k'])) {
+		fAuditView('file_view', $strPUID, isset($_GET['j']) ? 'payload.json' : 'package.conf');
+	} elseif(fUidParam('v') != "") {
+		fAuditView('header_view', $strPUID, 'image ' . fUidParam('v'));
+	} elseif(fUidParam('z') != "") {
+		fAuditView('image_view', $strPUID, 'image ' . fUidParam('z'));
+	} else {
+		fAuditView('study_view', $strPUID);
+	}
+}
 
 $strMessage = "";
 $strError = "";
@@ -146,7 +169,9 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['anonymize'])) {
 		$strServer = ($strStudyServer != "") ? $strStudyServer : fPrimalServerName();
 		if($conn->query("INSERT INTO tag_edit SET puid = " . $strPUIDq . ", servername = " . fQ($strServer) . ", action = 3, options = " . fQ($strOptions)
 			. ", trequest = NOW(), requested_by = " . fQ(substr((string)($_SESSION['loginid'] ?? ""), 0, 128)) . ", status = 0;") === true) {
-			header("Location: resend.php?p=" . urlencode($strPUID) . "&a=" . (int)$conn->insert_id);
+			$intAnon = (int)$conn->insert_id;
+			fAudit('anonymize', $strPUID, $strOptions);
+			header("Location: resend.php?p=" . urlencode($strPUID) . "&a=" . $intAnon);
 			exit();
 		}
 		$strError = "Error:  The request could not be queued: " . fH($conn->error);
@@ -188,6 +213,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['resend'])) {
 					. ", tstartsend = NOW(), timages = " . (int)($arrCount[0]['n'] ?? 0) . ", complete = 6;") === true;
 			}
 			if($bOK && $conn->commit()) {
+				fAudit('resend', $strPUID, 'to ' . implode(', ', array_column($arrDest, 'send_name')));
 				header("Location: resend.php?p=" . urlencode($strPUID) . "&q=" . implode('.', array_column($arrDest, 'conf_send_id')));
 				exit();
 			}
@@ -215,6 +241,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['reprocess'])) {
 			$strQuery = "INSERT INTO reprocess SET puid = " . $strPUIDq . ", servername = " . fQ($strServer)
 				. ", trequest = NOW(), requested_by = " . fQ(substr((string)($_SESSION['loginid'] ?? ""), 0, 36)) . ", status = 0;";
 			if($conn->query($strQuery) === true) {
+				fAudit('reprocess', $strPUID);
 				header("Location: resend.php?p=" . urlencode($strPUID) . "&r=1");
 				exit();
 			}

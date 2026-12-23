@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.00
-	//2026-12-21
+	//Version 1.00.01
+	//2026-12-23
 	//Written by Will Yonker
 	//The primal account's email address, which it must have: PRIMAL's notices (access requests, disk, failed
 	//sends, the key server, prim_server restarting) go there.  A team mailbox is best, since primal is shared.
@@ -31,6 +31,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 		$stmt->bind_param("s", $strEmail);
 		$stmt->execute();
 		write_to_log("The primal account's email address was set to " . $strEmail . ".");
+		fAudit('user_change', '', 'primal: email set to ' . $strEmail);
 		unset($_SESSION['need_email']);
 		header("Location: index.php");
 		exit();

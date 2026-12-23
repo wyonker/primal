@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.34
-	//2026-12-21
+	//Version 1.00.35
+	//2026-12-23
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 16);
+define('PRIMAL_DBVER', 17);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.
@@ -47,6 +47,39 @@ function fRequireLevel($intLevel) {
 		header('Location: index.php');
 		exit();
 	}
+}
+//The receivers the logged-in user may see studies and HL7 messages of (user.rec_sec, Receiver Access on Edit User):
+//null for all of them ("ALL"), or their numbers (none: an empty array).
+function fUserReceivers() {
+	$strRecSec = trim((string)($_SESSION['rec_sec'] ?? ''));
+	if(strtoupper($strRecSec) == 'ALL') {
+		return null;
+	}
+	$arrRecIDs = array();
+	foreach(preg_split('/\s+/', $strRecSec, -1, PREG_SPLIT_NO_EMPTY) as $strID) {
+		if(ctype_digit($strID)) {
+			$arrRecIDs[] = (int)$strID;
+		}
+	}
+	return array_values(array_unique($arrRecIDs));
+}
+//The same as a condition on a query's receiver column, or '' for all receivers.
+function fReceiverWhere($strColumn) {
+	$arrRecIDs = fUserReceivers();
+	if($arrRecIDs === null) {
+		return '';
+	}
+	return count($arrRecIDs) > 0 ? $strColumn . ' IN (' . implode(',', $arrRecIDs) . ')' : '1 = 0';
+}
+//Whether the user may see something of receiver $varRec (null: its receiver isn't known, so only with "ALL").
+//A refusal goes in the audit log.
+function fReceiverAllowed($varRec, $strPUID) {
+	$arrRecIDs = fUserReceivers();
+	if($arrRecIDs === null || ($varRec !== null && in_array((int)$varRec, $arrRecIDs, true))) {
+		return true;
+	}
+	fAuditView('view_refused', $strPUID, 'receiver ' . ($varRec === null ? 'unknown' : (int)$varRec) . ' is not one of theirs');
+	return false;
 }
 //The session cookie: HttpOnly (page scripts can't read it), SameSite=Lax (another site's forms and frames don't
 //send it), and Secure over https (the browser never sends it over plain http).  Added to each Set-Cookie
@@ -102,6 +135,7 @@ if(session_status() == PHP_SESSION_ACTIVE && (string)($_SESSION['loginid'] ?? ''
 	$intLast = (int)($_SESSION['last_activity'] ?? time());
 	if($intTimeout > 0 && time() - $intLast > $intTimeout * 60) {
 		write_to_log("Logged out after " . $intTimeout . " minutes without activity.");
+		fAudit('logout', '', 'after ' . $intTimeout . ' minutes without activity');
 		session_unset();
 		session_regenerate_id(true);
 		$_SESSION['retry'] = 8;
@@ -238,6 +272,105 @@ function fQueueMail($strKind, $strSubject, $strBody) {
 function fMailInstalled() {
 	return is_executable('/usr/sbin/sendmail');
 }
+//----- The audit trail (audit_log, database step 17; shown by audit.php): who did what on these pages, when, from
+//which address, and to which study.  This login can only add entries (the table's triggers).  prim_server
+//removes them after config audit_keep_years.
+//The actions, by group, as audit.php shows them.
+function fAuditActions() {
+	return array(
+		'Viewing' => array('study_view' => 'Opened a study', 'case_view' => 'Opened a case (its receives)', 'image_view' => 'Viewed an image',
+			'header_view' => 'Viewed DICOM tags', 'file_view' => 'Viewed a study file', 'search' => 'Searched studies',
+			'view_refused' => 'Refused: not their receiver', 'hl7_view' => 'Opened an HL7 message', 'hl7_list' => 'Listed HL7 messages', 'log_view' => 'Viewed a log', 'audit_view' => 'Viewed the audit log'),
+		'Studies' => array('resend' => 'Sent a study', 'reprocess' => 'Reprocessed a study', 'restore' => 'Restored from the archive',
+			'edit' => 'Edited DICOM tags', 'anonymize' => 'Anonymized a study', 'delete_copy' => 'Deleted an unsent copy'),
+		'Logins' => array('login' => 'Logged in', 'login_failed' => 'Failed login', 'login_refused' => 'Login refused', 'logout' => 'Logged out',
+			'access_request' => 'Access request'),
+		'Administration' => array('user_add' => 'Added a user', 'user_change' => 'Changed a user', 'password' => 'Changed a password',
+			'setting' => 'Changed a setting', 'key' => 'Encryption key', 'service' => 'prim_server control'));
+}
+//Whether the logged-in user may see the audit log: level 254, or "Can access the Audit logs" on their account.
+function fAuditAllowed() {
+	return ($_SESSION['active'] ?? '') == '1'
+		&& ((int)($_SESSION['login_sec_level'] ?? 0) >= 254 || substr((string)($_SESSION['login_sec_bit'] ?? ''), 5, 1) === '1');
+}
+//Text for an audit_log column: valid UTF-8 on one line, at most $intMax characters.
+function fAuditText($strValue, $intMax) {
+	$strValue = (string)$strValue;
+	if(preg_match('//u', $strValue) !== 1) {
+		$strValue = preg_replace('/[^\x20-\x7E]/', '?', $strValue);
+	}
+	$strValue = preg_replace('/[\x00-\x1F\x7F]+/', ' ', $strValue);
+	return preg_match('/^.{0,' . (int)$intMax . '}/us', $strValue, $m) ? $m[0] : '';
+}
+//Adds an entry.  $strPUID: the study it was done to (its patient ID and accession number are kept with it).
+//$strLogin: who, when it isn't the logged-in user (a login).  $strPID: the patient ID when there is no study
+//(an HL7 message).  An entry that can't be written goes to PHP's error log instead; the page carries on.
+function fAudit($strAction, $strPUID = '', $strDetail = '', $strLogin = null, $strPID = '') {
+	global $conn;
+	$strLogin = fAuditText($strLogin === null ? ($_SESSION['loginid'] ?? '') : $strLogin, 36);
+	$strPUID = fAuditText($strPUID, 32);
+	$strDetail = fAuditText($strDetail, 1000);
+	$strAccn = '';
+	try {
+		if(!($conn instanceof mysqli)) {
+			throw new Exception('no database connection');
+		}
+		if($strPUID !== '' && $strPID === '') {
+			$stmt = $conn->prepare("SELECT a.pid, t.AccessionNum FROM receive r LEFT JOIN study t ON t.ID = COALESCE(r.studyID,"
+				. " (SELECT sp.studyID FROM study_puid sp WHERE sp.puid = r.puid LIMIT 1))"
+				. " LEFT JOIN patient a ON a.id = COALESCE(r.upid, t.upid) WHERE r.puid = ? LIMIT 1");
+			$stmt->bind_param("s", $strPUID);
+			$stmt->execute();
+			if($row = $stmt->get_result()->fetch_assoc()) {
+				$strPID = (string)$row['pid'];
+				$strAccn = (string)$row['AccessionNum'];
+			}
+		}
+		$strPID = fAuditText($strPID, 64);
+		$strAccn = fAuditText($strAccn, 64);
+		$strServer = fAuditText(fPrimalServerName(), 64);
+		$strIP = fAuditText($_SERVER['REMOTE_ADDR'] ?? '', 45);
+		$stmt = $conn->prepare("INSERT INTO audit_log (tevent, servername, loginid, ip, action, puid, pid, accn, detail) VALUES (NOW(), ?, ?, ?, ?, ?, ?, ?, ?)");
+		$stmt->bind_param("ssssssss", $strServer, $strLogin, $strIP, $strAction, $strPUID, $strPID, $strAccn, $strDetail);
+		if(!$stmt->execute()) {
+			throw new Exception($stmt->error);
+		}
+	} catch(Throwable $e) {
+		write_to_log("AUDIT entry not stored (" . $e->getMessage() . "): " . $strLogin . " " . $strAction . " " . $strPUID . " " . $strDetail);
+	}
+}
+//The same for looking at something.  A page that reloads itself, or is reloaded, within 5 minutes of the last time
+//adds no new entry.
+function fAuditView($strAction, $strPUID = '', $strDetail = '', $strPID = '') {
+	$strKey = md5($strAction . "\n" . $strPUID . "\n" . $strDetail);
+	$arrSeen = (isset($_SESSION['audit_seen']) && is_array($_SESSION['audit_seen'])) ? $_SESSION['audit_seen'] : array();
+	$intNow = time();
+	foreach($arrSeen as $strOld => $intWhen) {
+		if($intNow - $intWhen > 300) {
+			unset($arrSeen[$strOld]);
+		}
+	}
+	$bNew = !isset($arrSeen[$strKey]);
+	$arrSeen[$strKey] = $intNow;
+	$_SESSION['audit_seen'] = $arrSeen;
+	if($bNew) {
+		fAudit($strAction, $strPUID, $strDetail, null, $strPID);
+	}
+}
+//What changed between two rows, for the detail: "field: old -> new, ...".  Passwords only say that they changed.
+function fAuditDiff($arrOld, $arrNew) {
+	$arrOut = array();
+	foreach($arrNew as $strField => $strValue) {
+		$strWas = (string)($arrOld[$strField] ?? '');
+		if($strWas === (string)$strValue) {
+			continue;
+		}
+		$arrOut[] = strpos($strField, 'password') !== false ? $strField . ' changed'
+			: $strField . ': ' . ($strWas === '' ? '(empty)' : $strWas) . ' -> ' . ((string)$strValue === '' ? '(empty)' : $strValue);
+	}
+	return empty($arrOut) ? 'nothing changed' : implode(', ', $arrOut);
+}
+
 //Whether a typed password matches the stored one.  $bRehash is set when it matched but should be stored
 //again (an old base64 one, or a hash made with older settings).  An empty stored password never matches.
 function fPasswordCheck($strTyped, $strStored, &$bRehash = null) {
@@ -414,6 +547,10 @@ function Display_Header2() {
 	//Server Overview (overview.php), for security level 254.
 	if((int)($_SESSION['login_sec_level'] ?? 0) >= 254 && $_SERVER['PHP_SELF'] != "/primal/overview.php") {
 		echo '<br><a href="/primal/overview.php">Server Overview</a>';
+	}
+	//Audit Log (audit.php), for level 254 and those given it on their account.
+	if(fAuditAllowed() && $_SERVER['PHP_SELF'] != "/primal/audit.php") {
+		echo '<br><a href="/primal/audit.php">Audit Log</a>';
 	}
 	if($_SERVER['PHP_SELF'] != "/primal/index.php")	{
 		echo '<br><a href="/primal/options.php">Options</a>';
@@ -773,6 +910,7 @@ function fPrimServerControl($strAction) {
 	openlog('primal-web', LOG_PID, LOG_USER);
 	syslog(LOG_NOTICE, 'prim_server ' . $strAction . ' requested by web user ' . $_SESSION['login_username'] . ' from ' . $_SERVER['REMOTE_ADDR'] . '.');
 	closelog();
+	fAudit('service', '', $strAction . ' requested');
 	return '';
 }
 
@@ -832,6 +970,9 @@ function fQueueRestore($strPUID, $strServer, $strReason) {
 			. $conn->real_escape_string(substr((string)($_SESSION['loginid'] ?? ''), 0, 36)) . "', status = 0;");
 	} catch(Throwable $e) {
 		return $e->getMessage();
+	}
+	if($bOK) {
+		fAudit('restore', $strPUID, 'to ' . $strReason);
 	}
 	return $bOK ? '' : $conn->error;
 }

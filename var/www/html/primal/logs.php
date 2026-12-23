@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.00.00
-	//2026-12-21
+	//Version 1.00.01
+	//2026-12-23
 	//The logs in /var/log/primal, for security level 254: pick a log (the current ones and logrotate's .gz
 	//copies), newest lines first, 100 a page.  Search (case sensitive unless "Ignore case" is ticked), errors and
 	//warnings only, and Follow (reload every 5 seconds) on the newest page.  Pages are byte offsets in the file
@@ -58,6 +58,7 @@ $intEnd = 0;
 $intSize = 0;
 $strError = '';
 if($strFile !== '') {
+	fAuditView('log_view', '', $strFile . ($arrSearch['q'] !== '' ? ', search "' . $arrSearch['q'] . '"' : ''));
 	$strPath = LOG_DIR . '/' . $strFile;
 	$bGz = (substr($strFile, -3) == '.gz');
 	if($bGz) {

@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-	//Version 1.02.00
-	//2026-12-15
+	//Version 1.02.01
+	//2026-12-23
 	//Editing a study's DICOM tags.  An edit never changes the study it is made on: the prim_server that
 	//holds the study copies it under a new PRIMAL ID (an edited copy, receive.edit_of) and changes the copy
 	//(fTagEditRequests).  Until that copy is sent, further edits change the same copy; once it has been
@@ -10,6 +10,7 @@
 	//editable" adds every other tag of the image that can be edited.  Every value is checked against its VR
 	//here and again by prim_server.  Security level 240 and up.  An anonymized copy (receive.anon_of) that
 	//hasn't been sent is treated the same way: edits change it directly.
+	//Only for studies of the receivers the user may see, as on the study list (fReceiverAllowed).
 	session_start();
 	header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
 	header( "Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT" );
@@ -225,6 +226,14 @@ if(!empty($arrJust) && (int)$arrJust[0]['action'] == 2 && (int)$arrJust[0]['stat
 	fPage('<h3>The edited copy ' . fH($strPUID) . ' has been deleted.</h3><a href="index.php">Main Page</a>');
 }
 
+//The user's receivers.  A user limited to some gets the same answer for a study that isn't there.
+if(fUserReceivers() !== null) {
+	$arrRec = fRows("SELECT rec_id FROM receive WHERE puid = " . $strPUIDq . " LIMIT 1;");
+	if(empty($arrRec) || !fReceiverAllowed($arrRec[0]['rec_id'], $strPUID)) {
+		fPage('<h3>Error:  There is no study with PRIMAL ID ' . fH($strPUID) . ' that you have access to.</h3><a href="index.php">Main Page</a>');
+	}
+}
+
 $arrStudy = fRows("SELECT r.servername, r.edit_of, r.anon_of, r.complete AS rcomplete, p.complete AS pcomplete, t.AccessionNum, a.pname, a.pid"
 	. " FROM receive r LEFT JOIN process p ON p.puid = r.puid AND p.servername = r.servername"
 	. " LEFT JOIN study t ON t.ID = r.studyID LEFT JOIN patient a ON a.id = r.upid WHERE r.puid = " . $strPUIDq . " LIMIT 1;");
@@ -286,6 +295,9 @@ $bAll = isset($_GET['a']) && $_GET['a'] == '1';
 $strSelfImage = $strSelf . (!empty($image) ? '&s=' . urlencode($image['SOPIUID']) : '');
 
 //The tags shown: the common ones, then (Show all editable) every other editable one of the image.
+if($_SERVER['REQUEST_METHOD'] != 'POST' && $strCant == '' && !empty($image)) {
+	fAuditView('header_view', $strPUID, 'tag editing, image ' . $image['SOPIUID']);
+}
 $arrElements = ($strCant == '' && !empty($image)) ? fDumpElements(rtrim($image['ilocation'], '/') . '/' . $image['ifilename']) : [];
 $arrShown = [];
 foreach($arrCommon as $strTag => $arrOne) {
@@ -315,7 +327,9 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['delete'])) {
 		$strQuery = "INSERT INTO tag_edit SET puid = " . $strPUIDq . ", servername = " . fQ($strServer != '' ? $strServer : fPrimalServerName())
 			. ", action = 2, trequest = NOW(), requested_by = " . fQ(substr((string)($_SESSION['loginid'] ?? ''), 0, 36)) . ", status = 0;";
 		if($conn->query($strQuery) === true) {
-			header("Location: " . $strSelf . "&q=" . (int)$conn->insert_id);
+			$intID = (int)$conn->insert_id;
+			fAudit('delete_copy', $strPUID);
+			header("Location: " . $strSelf . "&q=" . $intID);
 			exit();
 		}
 		$strMessage = 'Error:  The delete could not be queued: ' . fH($conn->error);
@@ -375,6 +389,12 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['delete'])) {
 				. ", sopiuid = " . ($intScope == 3 ? fQ($image['SOPIUID']) : "NULL") . ", new_value = " . fQ($strValue) . ";") === true;
 		}
 		if($bOK && $conn->commit()) {
+			//Which tags, and what they apply to; the old and new values are in tag_edit_change and the studies.
+			$arrSaid = [];
+			foreach($arrChanges as $arrChange) {
+				$arrSaid[] = '(' . $arrChange[0] . ') ' . ($arrShown[$arrChange[0]]['name'] ?? '') . ', ' . strtolower($arrScopeName[$arrChange[2]]);
+			}
+			fAudit('edit', $strPUID, implode('; ', $arrSaid));
 			header("Location: " . $strSelf . "&q=" . $intID);
 			exit();
 		}
