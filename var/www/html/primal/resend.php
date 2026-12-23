@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.05.03
+	//Version 1.05.04
 	//2026-12-23
 	//One study: its details, send history, series and images (DICOM header or picture), its JSON and
 	//package files, and resending it to a destination.  Everything comes from the database; the old
@@ -62,13 +62,11 @@ if(!preg_match('/^[0-9A-Za-z][0-9A-Za-z_.-]{0,31}$/', $strPUID)) {
 }
 $strPUIDq = fQ($strPUID);
 
-//The user's receivers.  A user limited to some gets the same answer for a study that isn't there.
-if(fUserReceivers() !== null) {
-	$arrRec = fRows("SELECT rec_id FROM receive WHERE puid = " . $strPUIDq . " LIMIT 1;");
-	if(empty($arrRec) || !fReceiverAllowed($arrRec[0]['rec_id'], $strPUID)) {
-		echo "<HTML><BODY><h3>Error:  There is no study with PRIMAL ID " . fH($strPUID) . " that you have access to.</h3><a href=\"index.php\">Main Page</a></BODY></HTML>";
-		exit();
-	}
+//The user's receivers.  The answer is the same for a study that isn't there.
+$arrRec = fRows("SELECT rec_id FROM receive WHERE puid = " . $strPUIDq . " LIMIT 1;");
+if(empty($arrRec) || !fReceiverAllowed($arrRec[0]['rec_id'], $strPUID)) {
+	echo "<HTML><BODY><h3>Error:  There is no study with PRIMAL ID " . fH($strPUID) . " that you have access to.</h3><a href=\"index.php\">Main Page</a></BODY></HTML>";
+	exit();
 }
 
 //The study, as received.
@@ -93,8 +91,9 @@ $arrLoc = fRows("SELECT ilocation, servername FROM image WHERE puid = " . $strPU
 $strLocation = $arrLoc[0]['ilocation'] ?? "";
 $strStudyServer = $arrLoc[0]['servername'] ?? ($study['servername'] ?? "");
 $bThisServer = ($strStudyServer == "" || $strStudyServer == fPrimalServerName());
-//Only this server's own folders can be checked from here.
-$bHaveFiles = ($strLocation != "") && (!$bThisServer || is_dir($strLocation));
+//'' when its files are there (fStudyFilesGone): a study whose files should be there but aren't is marked missing.
+$strGone = fStudyFilesGone($strPUID, $strStudyServer, $strLocation, $bThisServer);
+$bHaveFiles = ($strGone == "");
 
 //The audit log: what is being looked at.
 if($_SERVER['REQUEST_METHOD'] != 'POST' && !empty($study)) {
@@ -111,6 +110,7 @@ if($_SERVER['REQUEST_METHOD'] != 'POST' && !empty($study)) {
 
 $strMessage = "";
 $strError = "";
+$strMissing = ($strGone == "m") ? "This study's DICOM files are missing: they should be on " . fH($strStudyServer != "" ? $strStudyServer : "this server") . ", but are not there." : "";
 //Gone from the server but archived (sent to an Archive destination): it can still be resent (prim_server
 //decrypts the archive copy first), and viewing it asks to decrypt it (fRestorePrompt).
 $bArchived = false;
@@ -120,7 +120,10 @@ if(empty($study) && empty($arrLoc)) {
 } elseif(!$bHaveFiles) {
 	$bArchived = fStudyArchived($strPUID);
 	$arrRestore = $bArchived ? fStudyRestore($strPUID) : null;
-	if(!$bArchived) {
+	if(!$bArchived && $strGone == "m") {
+		$strError = $strMissing . "  It can't be resent or viewed.";
+		$strMissing = "";
+	} elseif(!$bArchived) {
 		$strError = "This study's DICOM files are no longer stored on " . fH($strStudyServer != "" ? $strStudyServer : "this server") . ", so it can't be resent or viewed.";
 	}
 }
@@ -183,6 +186,17 @@ if(isset($_GET['a']) && ctype_digit((string)$_GET['a'])) {
 	$arrAnonJust = fRows("SELECT status, draft_puid, message FROM tag_edit WHERE id = " . (int)$_GET['a'] . " AND puid = " . $strPUIDq . " AND action = 3;");
 }
 
+//Try again (a form post): asks prim_server to move a stuck study on (fMoveRequests).  Never done by itself.
+$state = fStudyStates('r.puid = ' . $strPUIDq)[$strPUID][0] ?? null;
+if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['moveretry']) && $state !== null && $state['stuck'] && !$state['retry']) {
+	if($conn->query("UPDATE receive SET move_retry = 1, move_error = NULL WHERE puid = " . $strPUIDq . ";") === true) {
+		fAudit('move_retry', $strPUID, $state['text']);
+		header("Location: resend.php?p=" . urlencode($strPUID));
+		exit();
+	}
+	$strError = "Error:  The request could not be saved: " . fH($conn->error);
+}
+
 //Send to the destinations ticked (a form post, so reloading the page doesn't queue it again).
 if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['resend'])) {
 	$arrPicked = [];
@@ -209,7 +223,7 @@ if($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['resend'])) {
 			foreach($arrDest as $dest) {
 				$bOK = $bOK && $conn->query("INSERT INTO send SET puid = " . $strPUIDq . ", servername = " . fQ($strServer)
 					. ", tdestnum = " . (int)$dest['conf_send_id'] . ", tdest = " . fQ($dest['send_name'])
-					. ", slocation = " . ($strLocation != "" ? fQ($strLocation) : "NULL")
+					. ", slocation = " . ($bHaveFiles ? fQ($strLocation) : "NULL")
 					. ", tstartsend = NOW(), timages = " . (int)($arrCount[0]['n'] ?? 0) . ", complete = 6;") === true;
 			}
 			if($bOK && $conn->commit()) {
@@ -260,7 +274,7 @@ if(isset($_GET['q']) && preg_match('/^[0-9]{1,10}(\.[0-9]{1,10}){0,99}$/', (stri
 		. ".  " . fH($strStudyServer != "" ? $strStudyServer : "prim_server") . " sends it within a few seconds; see Send history.";
 }
 
-$strRefresh = ((!empty($arrAnonJust) && (int)$arrAnonJust[0]['status'] < 2) || $bRestoring) ? '<meta http-equiv="refresh" content="3">' : '';
+$strRefresh = ((!empty($arrAnonJust) && (int)$arrAnonJust[0]['status'] < 2) || $bRestoring || ($state !== null && $state['retry'])) ? '<meta http-equiv="refresh" content="3">' : '';
 echo <<<EOT
 <HTML>
 <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
@@ -279,17 +293,21 @@ $strBase = 'resend.php?p=' . urlencode($strPUID);
 
 echo '<div style="width: 100%;overflow:auto;">';
 echo '<div style="float:left;" class="leftdiv">';
-echo '<table>';
+echo fReceiverGone($arrRec[0]['rec_id']) !== '' ? '<table class="gone">' : '<table>';
 $arrInfo = [
 	"Patient Name" => $study['pname'] ?? "", "Patient ID" => $study['pid'] ?? "", "Date of Birth" => $study['dob'] ?? "",
 	"Accession Number" => $study['AccessionNum'] ?? "", "Study Date/Time" => $study['StudyDate'] ?? "",
 	"Study Instance UID" => $study['SIUID'] ?? "", "Study Description" => $study['StudyDesc'] ?? "",
-	"PRIMAL ID" => $strPUID, "Server" => $strStudyServer, "Sender AET" => $study['senderAET'] ?? "",
+	"PRIMAL ID" => $strPUID, "Server" => $strStudyServer, "Receiver" => fReceiverLabel($arrRec[0]['rec_id']), "Sender AET" => $study['senderAET'] ?? "",
 	"Start Receive" => $study['tstartrec'] ?? "", "End Receive" => $study['tendrec'] ?? "",
 	"Start Processing" => $study['tstartproc'] ?? "", "End Processing" => $study['tendproc'] ?? "",
 	"# Images" => $study['rec_images'] ?? ""];
 foreach($arrInfo as $strLabel => $strValue) {
 	echo '<tr><td>' . fH($strLabel) . '</td><td align="left">' . fH($strValue) . '</td></tr>';
+}
+if($state !== null) {
+	echo '<tr><td>Status</td><td align="left" style="white-space:normal' . ($state['stuck'] ? '; color:#c00' : '') . '">'
+		. fH(($state['letter'] != '' ? $state['letter'] . ': ' : '') . $state['text']) . '</td></tr>';
 }
 if(!empty($study['reprocess_of'])) {
 	echo '<tr><td>Reprocessed From</td><td align="left"><a href="resend.php?p=' . urlencode($study['reprocess_of']) . '">'
@@ -306,6 +324,13 @@ if($bHaveFiles && $bThisServer && is_file($strLocation . "/package.conf")) {
 	echo '<tr><td>PKG File</td><td align="left"><a href="' . $strBase . '&k=1">View</a></td></tr>';
 }
 echo '</table><br>';
+
+if($state !== null && $state['retry']) {
+	echo '<p>Asked prim_server to move it on.  This page updates when that is done.</p>';
+} elseif($state !== null && $state['stuck']) {
+	echo '<form action="' . $strBase . '" method="post"><p style="color:#c00">' . fH($state['text'] . ($state['error'] != '' ? ': ' . $state['error'] : '.')) . '</p>'
+		. '<p>Fix the cause first (a full disk, for example).  <button type="submit" name="moveretry" value="1">Try again</button></p></form>';
+}
 
 //Tag editing (tagedit.php) and anonymizing, from security level 240: this study's state, its copies, and the buttons.
 if($bEditDraft) {
@@ -397,6 +422,9 @@ if($strMessage != "") {
 }
 if($strError != "") {
 	echo '<h3>' . $strError . '</h3>';
+}
+if($strMissing != "") {
+	echo '<h3>' . $strMissing . '</h3>';
 }
 if($bArchived) {
 	echo fRestorePrompt($strPUID, $strBase, "view its images");

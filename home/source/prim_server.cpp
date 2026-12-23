@@ -91,8 +91,8 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.16.01";
-const std::string strVersionDate = "2026-12-21";
+const std::string strVersionNum = "4.17.00";
+const std::string strVersionDate = "2026-12-23";
 
 //const std::string strProcChainType = "PRIMRCSEND";
 
@@ -1139,6 +1139,130 @@ static std::string fThisServerRecCondition(MYSQL* mconnect) {
     return strCond;
 }
 
+static bool fQueryRows(MYSQL* mconnect, const std::string& strQuery, std::vector<std::vector<std::string>>& vecRows);
+static void fProcQuery(MYSQL* mconnect, const std::string& strQuery);
+static void fLogOnce(const std::string& strKey, const std::string& strMessage);
+static std::string fSqlStr(MYSQL* mconnect, const std::string& strIn, std::size_t intMax);
+static std::string fScalar(MYSQL* mconnect, const std::string& strSql, bool* bFound = nullptr);
+static void fSetStatus(MYSQL* mconnect, const std::string& strPUID, char chStatus, bool bForce = false);
+static void fSetMoveError(MYSQL* mconnect, const std::string& strPUID, const std::string& strWhy);
+static std::string fNormDir(const std::string& strDir);
+//The folders of this server's receivers.  Each receiver needs its receive, processing, outbound, sent and error
+//folders, and an Archive destination its archive folder.  prim_server makes a receiver's folders once, when the
+//receiver is new (conf_rec.new_dirs).  At no other time: a folder that has gone usually means storage that isn't
+//mounted, and making it again would put studies on the wrong disk and hide the ones that are there.
+//A receiver whose folders are made: its missing ones (vecMissing, as "receiver 3 (CT): sent folder", folder), and
+//every folder needed (setNeeded).  False on an SQL error.
+static bool fNeededFolders(MYSQL* mconnect, bool bNew, std::vector<std::pair<std::string, std::string>>& vecMissing, std::set<std::string>& setNeeded) {
+    static const std::vector<std::string> vecNames = { "receive", "processing", "outbound", "sent", "error" };
+    std::vector<std::vector<std::string>> vecRows, vecArc;
+    if(!fQueryRows(mconnect, "SELECT conf_rec_id, conf_name, rec_dir, proc_dir, out_dir, sent_dir, error_dir FROM conf_rec WHERE active = 1 AND rec_type IN ('1', '2')"
+                             " AND conf_name NOT LIKE '!%' AND new_dirs = " + std::string(bNew ? "1" : "0") + " AND " + fThisServerRecCondition(mconnect) + ";", vecRows)) {
+        return false;
+    }
+    auto need = [&](const std::string& strWhat, std::string strDir) {
+        trim(strDir);
+        std::error_code ec;
+        if(!strDir.empty() && setNeeded.insert(fNormDir(strDir)).second && !fs::is_directory(strDir, ec)) {
+            vecMissing.emplace_back(strWhat, fNormDir(strDir));
+        }
+    };
+    for(const auto& row : vecRows) {
+        const std::string strRec = "receiver " + row[0] + " (" + row[1] + ")";
+        for(size_t i = 0; i < vecNames.size(); i++) {
+            need(strRec + ": " + vecNames[i] + " folder", row[i + 2]);
+        }
+        if(!fQueryRows(mconnect, "SELECT send_name, send_arc_dir FROM conf_send WHERE active = 1 AND send_type = '4' AND send_name NOT LIKE '!%' AND conf_rec_id = " + row[0] + ";", vecArc)) {
+            return false;
+        }
+        for(const auto& arc : vecArc) {
+            need(strRec + ": archive folder of destination " + arc[0], arc[1]);
+        }
+    }
+    return true;
+}
+
+//Makes the folders of receivers added since (new_dirs = 1).  Not one that another receiver already needs.
+static void fMakeNewFolders(MYSQL* mconnect) {
+    std::vector<std::vector<std::string>> vecRows;
+    if(!fQueryRows(mconnect, "SELECT conf_rec_id, conf_name, rec_type, rec_dir, proc_dir, out_dir, sent_dir, error_dir FROM conf_rec WHERE new_dirs = 1 AND conf_name NOT LIKE '!%' AND "
+                             + fThisServerRecCondition(mconnect) + ";", vecRows) || vecRows.empty()) {
+        return;
+    }
+    std::vector<std::pair<std::string, std::string>> vecMissing;
+    std::set<std::string> setNeeded;
+    if(!fNeededFolders(mconnect, false, vecMissing, setNeeded)) {
+        return;
+    }
+    for(const auto& row : vecRows) {
+        bool bOK = true;
+        for(size_t i = 3; i <= 7 && row[2] != "3"; i++) {
+            std::string strDir = row[i];
+            trim(strDir);
+            std::error_code ec;
+            if(strDir.empty() || fs::is_directory(strDir, ec)) {
+                continue;
+            }
+            if(setNeeded.count(fNormDir(strDir))) {
+                fLogOnce("newdir:" + row[0] + ":" + strDir, "SRECV  Folder " + strDir + " of new receiver " + row[0] + " (" + row[1] + ") is missing, but another receiver uses it, so it isn't made.");
+                bOK = false;
+                continue;
+            }
+            fs::create_directories(strDir, ec);
+            if(ec) {
+                fLogOnce("newdir:" + row[0] + ":" + strDir, "SRECV  ERROR: Cannot make folder " + strDir + " of new receiver " + row[0] + " (" + row[1] + "): " + ec.message() + ".");
+                bOK = false;
+            } else {
+                fWriteLog("SRECV  Made folder " + strDir + " for new receiver " + row[0] + " (" + row[1] + ").", "/var/log/primal/primal.log");
+            }
+        }
+        if(bOK) {
+            fProcQuery(mconnect, "UPDATE conf_rec SET new_dirs = 0 WHERE conf_rec_id = " + row[0] + ";");
+        }
+    }
+}
+
+//At the start: every folder this server's active receivers need must be there, or prim_server doesn't start.  The
+//reason goes to primal.log and to Server Overview (server.start_error).  Returns 0, or the exit status: with
+//PRIM_EXIT_FOLDERS systemd doesn't start it again (RestartPreventExitStatus in prim_server.service), so that it only
+//starts once an administrator says so.
+#define PRIM_EXIT_FOLDERS 78
+static int fCheckFolders() {
+    MYSQL* mconnect = connectMainDB("", "SRV");
+    if(!mconnect) {
+        return 1;
+    }
+    std::vector<std::pair<std::string, std::string>> vecMissing;
+    std::set<std::string> setNeeded;
+    std::string strError;
+    bool bOK = fNeededFolders(mconnect, false, vecMissing, setNeeded);
+    if(bOK && vecMissing.empty()) {
+        fMakeNewFolders(mconnect);
+        setNeeded.clear();
+        bOK = fNeededFolders(mconnect, true, vecMissing, setNeeded);
+    }
+    if(!bOK) {
+        strError = "The receivers' folders can't be checked.  If PRIMAL was just upgraded, run: primal_db upgrade";
+    } else if(!vecMissing.empty()) {
+        std::string strMake;
+        for(const auto& missing : vecMissing) {
+            strError += (strError.empty() ? "Missing: " : "; ") + missing.first + " " + missing.second;
+            strMake += " '" + missing.second + "'";
+        }
+        strError += ".  Mount the storage they are on.  If they were never made, make them: mkdir -p" + strMake + "  Then start PRIMAL.";
+    }
+    const std::string strWhere = " WHERE servername = '" + fSqlEscape(mconnect, fServerName()) + "'";
+    if(strError.empty()) {
+        fProcQuery(mconnect, "UPDATE server SET start_error = NULL, start_error_at = NULL" + strWhere + ";");
+    } else {
+        fWriteLog("ERROR: PRIMAL can't start.  " + strError, "/var/log/primal/primal.log");
+        fProcQuery(mconnect, "UPDATE server SET start_error = " + fSqlStr(mconnect, strError, 4000) + ", start_error_at = NOW()" + strWhere + ";");
+        std::cerr << "PRIMAL can't start.  " << strError << std::endl;
+    }
+    mysql_close(mconnect);
+    return strError.empty() ? 0 : PRIM_EXIT_FOLDERS;
+}
+
 int fStartReceivers() {
     std::string strLogMessage, strQuery, strRecID, strRecNum, strServer, strType, strPort, strDir, strLog, strLL, strAET, strTO, strProcDir, strProcLog, strOutDir, strRecCompLevel, strOutLog, strSentDir;
     std::string strHoldDir, strErrorDir, strDupe, strPassThr, strRetry, strCMD, strStatus, strReturn, strLine;
@@ -1231,8 +1355,6 @@ int fStartReceivers() {
                     //storescp only writes the files, into <rec_dir>/<PUID>/ (-ss names each study folder
                     //<rec_id>_<YYYYMMDD>_<HHMMSSmmm>).  prim_server finds and records them itself
                     //(fIndexReceivers), so there is no per-file hook.  "echo $!" returns storescp's PID.
-                    std::error_code ecDir;
-                    fs::create_directories(strDir, ecDir);
                     strCMD = std::string(PRIM_DCMTK_BIN) + "/storescp --fork +cl " + strRecCompLevel + " -aet " + strAET + " -tos " + strTO + " -ll " + strLL + " -od " + strDir;
                     strCMD += " -ss " + strRecID + " -xf " + PRIM_DCMTK_ETC + "/storescp.cfg Default -fe \".dcm\" " + strPort + " >> " + strLog + " 2>&1 & echo $!";
                     Listener listener;
@@ -1252,8 +1374,6 @@ int fStartReceivers() {
                 } else if(strType == "2") {
                     //Directory receiver: files are copied into rec_dir (FTP, SCP, SMB...); no listener to
                     //start.  fIndexReceivers picks them up.
-                    std::error_code ecDir;
-                    fs::create_directories(strDir, ecDir);
                     strLogMessage = "SRECV  Receiver " + strRecID + " is a directory receiver watching " + strDir + ".";
                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                 } else if(strType == "3") {
@@ -1311,6 +1431,7 @@ static std::string fSqlEscape(MYSQL* mconnect, const std::string& strIn);
 void fIndexReceivers(MYSQL* mconnect);
 void fApplyPackageConf(MYSQL* mconnect, const std::string& strPUID, const fs::path& dirPath);
 static void fReprocessRequests(MYSQL* mconnect);
+static void fMoveRequests(MYSQL* mconnect);
 static void fTagEditRequests(MYSQL* mconnect);
 static void fRestoreRequests(MYSQL* mconnect);
 static void fKeyRequests(MYSQL* mconnect);
@@ -1357,6 +1478,7 @@ void fEndReceive() {
         }
         fIndexReceivers(mconnect);
         fReprocessRequests(mconnect);
+        fMoveRequests(mconnect);
         fTagEditRequests(mconnect);
         fRestoreRequests(mconnect);
         fKeyRequests(mconnect);
@@ -1417,6 +1539,7 @@ void fEndReceive() {
                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                         strQuery3="UPDATE receive SET complete=1, tendrec=NOW(), rerror=1 WHERE puid = \"" + strPUID + "\";";
                         mysql_query(mconnect, strQuery3.c_str());
+                        fSetStatus(mconnect, strPUID, 'm');
                         continue;
                     }
                     //First let's see if the time out has been reached.  Use the
@@ -1440,18 +1563,19 @@ void fEndReceive() {
                     if ((now - newest) > duration) {
                         strLogMessage = strPUID + " RECV  Ending receive";
                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                        fSetStatus(mconnect, strPUID, 'r');
                         //Move the study into its own subdirectory of the receiver's processing
                         //directory: <proc_dir>/<PUID>.  fProcess looks for it there.
                         bool bMoved = false;
                         if(strProcDir.empty()) {
                             strLogMessage = strPUID + " RECV  Receiver " + strRecID + " has no proc_dir configured.  Cannot move study for processing.";
+                            fSetMoveError(mconnect, strPUID, "its receiver has no processing folder");
                             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                         } else {
                             fs::path fsRecPath(strFullPath);
                             fs::path fsProcPath = fs::path(strProcDir) / strPUID;
                             fApplyPackageConf(mconnect, strPUID, fsRecPath);
                             try {
-                                fs::create_directories(strProcDir);
                                 fs::rename(fsRecPath, fsProcPath);
                                 bMoved = true;
                                 strLogMessage = strPUID + " RECV  Moved " + fsRecPath.string() + " to " + fsProcPath.string();
@@ -1465,6 +1589,9 @@ void fEndReceive() {
                                     fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                                 }
                             } catch (const std::exception& e) {
+                                const auto* pFsError = dynamic_cast<const fs::filesystem_error*>(&e);
+                                fSetMoveError(mconnect, strPUID, "Failed to move " + fsRecPath.string() + " to " + fsProcPath.string() + ": "
+                                              + (pFsError ? pFsError->code().message() : std::string(e.what())));
                                 strLogMessage = strPUID + " RECV  Error moving " + fsRecPath.string() + " to " + fsProcPath.string() + ": " + e.what();
                                 fWriteLog(strLogMessage, "/var/log/primal/primal.log");
                             }
@@ -3104,6 +3231,21 @@ static bool fGetRecDirs(MYSQL* mconnect, const std::string& strRecID, const std:
     return bFound;
 }
 
+//receive.status, the last step a study finished: r received, p processed, s sent somewhere; or its files are gone:
+//x purged, a purged with an archive copy, m missing, d deleted.  Written before the study is moved on, so a study
+//whose move failed can be told from one whose step failed.  r, p and s only ever go forward, except with bForce (its files are back).
+static void fSetStatus(MYSQL* mconnect, const std::string& strPUID, char chStatus, bool bForce) {
+    const std::string strFrom = bForce ? "" : chStatus == 'r' ? " AND status = ''" : chStatus == 'p' ? " AND status IN ('', 'r')" : chStatus == 's' ? " AND status IN ('', 'r', 'p')" : "";
+    fProcQuery(mconnect, "UPDATE receive SET status = '" + std::string(1, chStatus) + "' WHERE puid = '" + fSqlEscape(mconnect, strPUID)
+                         + "' AND servername = '" + fSqlEscape(mconnect, fServerName()) + "'" + strFrom + ";");
+}
+//Why the study couldn't be moved to its next folder, for its study page; "" clears it.
+static void fSetMoveError(MYSQL* mconnect, const std::string& strPUID, const std::string& strWhy) {
+    fProcQuery(mconnect, "UPDATE receive SET move_error = " + (strWhy.empty() ? std::string("NULL") : fSqlStr(mconnect, strWhy, 500)) + " WHERE puid = '"
+                         + fSqlEscape(mconnect, strPUID) + "' AND servername = '" + fSqlEscape(mconnect, fServerName()) + "'"
+                         + (strWhy.empty() ? " AND move_error IS NOT NULL;" : ";"));
+}
+
 //Move one directory.  Uses rename(); if source and target are on different filesystems (EXDEV),
 //copies the tree and then removes the source.
 static bool fMoveDir(const fs::path& fromPath, const fs::path& toPath, std::string& strError) {
@@ -3135,13 +3277,16 @@ static bool fMoveDir(const fs::path& fromPath, const fs::path& toPath, std::stri
 //the ones already moved are moved back.  Then point the study's image.ilocation rows at the new
 //<PUID> folder, and any send.slocation that pointed at a moved folder at its new place.
 //Returns false (and logs why) on any failure.
-static bool fMoveStudyDirs(MYSQL* mconnect, const std::string& strPUID, const std::string& strServerName,
-                           const std::string& strFromDir, const std::string& strToDir, const std::string& strPrefix) {
+static bool fMoveStudyDirsTry(MYSQL* mconnect, const std::string& strPUID, const std::string& strServerName,
+                              const std::string& strFromDir, const std::string& strToDir, const std::string& strPrefix, std::string& strWhy) {
     std::error_code ec;
-    fs::create_directories(strToDir, ec);
-    if(ec) {
-        fWriteLog(strPUID + " " + strPrefix + " Cannot create " + strToDir + ": " + ec.message(), "/var/log/primal/primal.log");
+    auto fail = [&](const std::string& strText) {
+        strWhy = strText;
+        fWriteLog(strPUID + " " + strPrefix + " " + strText, "/var/log/primal/primal.log");
         return false;
+    };
+    if(!fs::is_directory(strToDir, ec)) {
+        return fail("Not moving it: folder " + strToDir + " isn't there.");
     }
     std::vector<fs::path> vecToMove;
     for(const auto& entry : fs::directory_iterator(strFromDir, ec)) {
@@ -3151,18 +3296,15 @@ static bool fMoveStudyDirs(MYSQL* mconnect, const std::string& strPUID, const st
         }
     }
     if(ec) {
-        fWriteLog(strPUID + " " + strPrefix + " Cannot read " + strFromDir + ": " + ec.message(), "/var/log/primal/primal.log");
-        return false;
+        return fail("Cannot read " + strFromDir + ": " + ec.message());
     }
     if(vecToMove.empty()) {
-        fWriteLog(strPUID + " " + strPrefix + " Nothing to move: no " + strPUID + " folder in " + strFromDir + ".", "/var/log/primal/primal.log");
-        return false;
+        return fail("Nothing to move: no " + strPUID + " folder in " + strFromDir + ".");
     }
     for(const fs::path& fromPath : vecToMove) {
         fs::path toPath = fs::path(strToDir) / fromPath.filename();
         if(fs::exists(toPath)) {
-            fWriteLog(strPUID + " " + strPrefix + " Not moving: " + toPath.string() + " already exists.", "/var/log/primal/primal.log");
-            return false;
+            return fail("Not moving: " + toPath.string() + " already exists.");
         }
     }
     std::vector<std::pair<fs::path, fs::path>> vecMoved;
@@ -3170,7 +3312,7 @@ static bool fMoveStudyDirs(MYSQL* mconnect, const std::string& strPUID, const st
         fs::path toPath = fs::path(strToDir) / fromPath.filename();
         std::string strError;
         if(!fMoveDir(fromPath, toPath, strError)) {
-            fWriteLog(strPUID + " " + strPrefix + " Failed to move " + fromPath.string() + " to " + toPath.string() + ": " + strError, "/var/log/primal/primal.log");
+            fail("Failed to move " + fromPath.string() + " to " + toPath.string() + ": " + strError);
             for(auto it = vecMoved.rbegin(); it != vecMoved.rend(); ++it) {
                 std::string strUndoError;
                 if(!fMoveDir(it->second, it->first, strUndoError)) {
@@ -3200,6 +3342,15 @@ static bool fMoveStudyDirs(MYSQL* mconnect, const std::string& strPUID, const st
         fWriteLog(strPUID + " " + strPrefix + " SQL Error: " + std::string(mysql_error(mconnect)) + "\nQuery: " + strQuery + "\n", "/var/log/primal/primal.log");
     }
     return true;
+}
+
+//The same, with why it failed kept for the study's page (receive.move_error).
+static bool fMoveStudyDirs(MYSQL* mconnect, const std::string& strPUID, const std::string& strServerName,
+                           const std::string& strFromDir, const std::string& strToDir, const std::string& strPrefix) {
+    std::string strWhy;
+    const bool bOK = fMoveStudyDirsTry(mconnect, strPUID, strServerName, strFromDir, strToDir, strPrefix, strWhy);
+    fSetMoveError(mconnect, strPUID, bOK ? "" : strWhy);
+    return bOK;
 }
 
 //One of a receiver's send destinations (conf_send).
@@ -4241,7 +4392,7 @@ static void fMoveToErrorDir(const RecvConf& rec, const fs::path& filePath, const
     }
     std::error_code ec;
     fs::path errDir = fs::path(rec.strErrorDir) / (rec.strId + "_unreadable");
-    fs::create_directories(errDir, ec);
+    fs::create_directory(errDir, ec);
     fs::path target = fUniquePath(errDir, filePath.filename().string());
     std::string strMoveError;
     if(fMoveFile(filePath, target, strMoveError)) {
@@ -4477,7 +4628,7 @@ static void fIntakeDropFiles(MYSQL* mconnect, const RecvConf& rec) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(2));
                     }
                 } while(fs::exists(recDir / strPUID));
-                fs::create_directories(recDir / strPUID, ec);
+                fs::create_directory(recDir / strPUID, ec);
                 if(ec) {
                     fWriteLog(strPUID + " RECV  Cannot create " + (recDir / strPUID).string() + ": " + ec.message(), "/var/log/primal/primal.log");
                     continue;
@@ -4543,7 +4694,7 @@ static void fIntakeDropFiles(MYSQL* mconnect, const RecvConf& rec) {
                 continue;
             }
             fs::path errDir = fs::path(strErrorDir) / (rec.strId + "_unreadable");
-            fs::create_directories(errDir, ec);
+            fs::create_directory(errDir, ec);
             fs::path target = fUniquePath(errDir, filePath.filename().string());
             std::string strMoveError;
             if(fMoveFile(filePath, target, strMoveError)) {
@@ -4922,6 +5073,7 @@ void fIndexReceivers(MYSQL* mconnect) {
         }
     }
     g_intGroupMinutes = intGroup;
+    fMakeNewFolders(mconnect);
     for(const RecvConf& rec : fLoadThisServerReceivers(mconnect)) {
         if(rec.strType == "3") {
             continue;   //HL7 receivers have no folder; fHL7Intake reads their messages.
@@ -5067,7 +5219,7 @@ static void fReprocessRequests(MYSQL* mconnect) {
         const fs::path tmpDir = fs::path(strProcDir) / (strNew + ".copying");
         int intFiles = 0;
         try {
-            fs::create_directories(tmpDir);
+            fs::create_directory(tmpDir);
             for(const auto& entry : fs::directory_iterator(oldDir)) {
                 if(entry.is_regular_file() && !entry.is_symlink()) {
                     fs::copy_file(entry.path(), tmpDir / entry.path().filename());
@@ -5085,9 +5237,9 @@ static void fReprocessRequests(MYSQL* mconnect) {
         const std::vector<std::string> vecSql = {
             "START TRANSACTION;",
             "INSERT INTO receive (puid, group_puid, reprocess_of, fullpath, servername, SIUID, upid, studyID, rec_id, tstartrec, tendrec,"
-                " rec_images, rerror, senderAET, callingAET, complete)"
+                " rec_images, rerror, senderAET, callingAET, complete, status)"
                 " SELECT " + strNewSql + ", " + strNewSql + ", puid, " + strNewDirSql + ", servername, SIUID, upid, studyID, rec_id, NOW(), NOW(),"
-                " (SELECT COUNT(*) FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql + "), 0, 'REPROCESS', callingAET, 1"
+                " (SELECT COUNT(*) FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql + "), 0, 'REPROCESS', callingAET, 1, 'r'"
                 " FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " LIMIT 1;",
             "INSERT INTO series (SIUID, SERIUID, puid, SeriesDesc, SeriesNumImg, Modality)"
                 " SELECT SIUID, SERIUID, " + strNewSql + ", SeriesDesc, SeriesNumImg, Modality FROM series WHERE puid = " + strOldSql + ";",
@@ -5376,7 +5528,7 @@ static bool fTagEditValue(DcmEVR evr, const std::string& strValue, std::string& 
 }
 
 //One value from a query, or "" (bFound says whether there was a row).
-static std::string fScalar(MYSQL* mconnect, const std::string& strSql, bool* bFound = nullptr) {
+static std::string fScalar(MYSQL* mconnect, const std::string& strSql, bool* bFound) {
     std::string strValue;
     if(bFound) {
         *bFound = false;
@@ -5480,7 +5632,7 @@ static std::string fMakeEditCopy(MYSQL* mconnect, const std::string& strOld, std
     //Into a folder of another name first, so nothing sees a half-copied study.
     const fs::path tmpDir = fs::path(dirs.strOutDir) / (strNew + ".copying");
     try {
-        fs::create_directories(tmpDir);
+        fs::create_directory(tmpDir);
         for(const auto& entry : fs::directory_iterator(oldDir)) {
             if(entry.is_regular_file() && !entry.is_symlink()) {
                 fs::copy_file(entry.path(), tmpDir / entry.path().filename());
@@ -5495,9 +5647,9 @@ static std::string fMakeEditCopy(MYSQL* mconnect, const std::string& strOld, std
     const std::vector<std::string> vecSql = {
         "START TRANSACTION;",
         "INSERT INTO receive (puid, group_puid, edit_of, fullpath, servername, SIUID, upid, studyID, rec_id, tstartrec, tendrec,"
-            " rec_images, rerror, senderAET, callingAET, complete)"
+            " rec_images, rerror, senderAET, callingAET, complete, status)"
             " SELECT " + strNewSql + ", " + strNewSql + ", puid, " + strNewDirSql + ", servername, SIUID, upid, studyID, rec_id, NOW(), NOW(),"
-            " (SELECT COUNT(*) FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql + "), 0, 'EDIT', callingAET, 1"
+            " (SELECT COUNT(*) FROM image WHERE puid = " + strOldSql + " AND servername = " + strServerSql + "), 0, 'EDIT', callingAET, 1, 'p'"
             " FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " LIMIT 1;",
         "INSERT INTO series (SIUID, SERIUID, puid, SeriesDesc, SeriesNumImg, Modality)"
             " SELECT SIUID, SERIUID, " + strNewSql + ", SeriesDesc, SeriesNumImg, Modality FROM series WHERE puid = " + strOldSql + ";",
@@ -6219,7 +6371,7 @@ static std::string fMakeAnonCopy(MYSQL* mconnect, const std::string& strOld, con
                 fAnonCollect(fileFormat.getDataset(), st.setWords);
             }
         }
-        fs::create_directories(tmpDir);
+        fs::create_directory(tmpDir);
         for(const fs::path& filePath : vecFiles) {
             const std::string strName = filePath.filename().string();
             DcmFileFormat fileFormat;
@@ -6281,9 +6433,9 @@ static std::string fMakeAnonCopy(MYSQL* mconnect, const std::string& strOld, con
     const std::string strNewDirSql = fSqlStr(mconnect, newDir.string(), 256);
     std::vector<std::string> vecSql = {
         "START TRANSACTION;",
-        "INSERT INTO receive (puid, group_puid, anon_of, fullpath, servername, SIUID, rec_id, tstartrec, tendrec, rec_images, rerror, senderAET, callingAET, complete)"
+        "INSERT INTO receive (puid, group_puid, anon_of, fullpath, servername, SIUID, rec_id, tstartrec, tendrec, rec_images, rerror, senderAET, callingAET, complete, status)"
             " SELECT " + strNewSql + ", " + strNewSql + ", puid, " + strNewDirSql + ", servername, " + fSqlStr(mconnect, vecNew[0].strStudy, 68)
-            + ", rec_id, NOW(), NOW(), " + std::to_string(vecNew.size()) + ", 0, 'ANON', callingAET, 1"
+            + ", rec_id, NOW(), NOW(), " + std::to_string(vecNew.size()) + ", 0, 'ANON', callingAET, 1, 'p'"
             " FROM receive WHERE puid = " + strOldSql + " AND servername = " + strServerSql + " LIMIT 1;",
         "INSERT IGNORE INTO study_puid (studyID, puid) SELECT studyID, " + strNewSql + " FROM study_puid WHERE puid = " + strOldSql + " ORDER BY studyID DESC LIMIT 1;" };
     std::map<std::string, std::pair<const NewImage*, int>> mapSeries;
@@ -7224,6 +7376,251 @@ bool fProcessStudy(MYSQL* mconnect, const std::string& strPUID, std::vector<Send
 //Defined with fSend below.
 static void fMoveStudyToSent(MYSQL* mconnect, const std::string& strPUID, const std::string& strServerName);
 
+//After processing, with the study in out_dir: marks it processed and queues its sends.
+static void fAfterProcessing(MYSQL* mconnect, const std::string& strPUID, const std::string& strPservername, const std::vector<SendDest>& vecDests, const RecDirs& dirs,
+                             const std::vector<AnonMatch>& vecAnon) {
+    std::string strLogMessage;
+    strLogMessage = strPUID + " PROC Processing done, ending processing.";
+    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+    fProcQuery(mconnect, "UPDATE process SET complete=1, tendproc=NOW() WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
+    //One send row per active destination of the receiver.  fSend sends each from
+    //<out_dir>/<PUID>.<dest> if processing made a copy for it, else <out_dir>/<PUID>.
+    //A script rule may queue the sends itself (get_key_image.bash queues its key image,
+    //held for HL7); then the receiver's destinations aren't queued, so the files that came
+    //in (e.g. the presentation state) aren't sent as well.
+    long lngScriptSends = 0;
+    {
+        std::vector<std::vector<std::string>> vecCount;
+        if(fQueryRows(mconnect, "SELECT COUNT(*) FROM send WHERE puid=\"" + fSqlEscape(mconnect, strPUID) + "\" AND servername=\"" + fSqlEscape(mconnect, strPservername) + "\";", vecCount)
+           && !vecCount.empty() && !vecCount[0].empty()) {
+            lngScriptSends = std::atol(vecCount[0][0].c_str());
+        }
+    }
+    if(lngScriptSends > 0) {
+        fWriteLog(strPUID + " PROC " + std::to_string(lngScriptSends) + " send(s) already queued by a script rule; not queueing the receiver's destinations.", "/var/log/primal/primal.log");
+    } else if(vecDests.empty()) {
+        //Nothing will ever send it, so don't leave it in out_dir: move it on to sent_dir now.
+        fWriteLog(strPUID + " SEND  WARNING: receiver " + fRecIdFromPUID(strPUID) + " has no active send destinations configured; moving the study to sent_dir unsent.", "/var/log/primal/primal.log");
+        fMoveStudyToSent(mconnect, strPUID, strPservername);
+    }
+
+    //Anonymize rules: each destination they cover (the first matching rule for it) gets an
+    //anonymized copy of what it would have been sent, and the original isn't sent there.  One
+    //copy per folder and rule.  A copy with images that may have details burned into the
+    //pixels is held (sent nowhere) for someone to look at.  If a copy can't be made, those
+    //destinations get nothing and the study is marked in error.
+    std::map<int, const AnonMatch*> mapAnonFor;
+    if(lngScriptSends > 0 && !vecAnon.empty()) {
+        fWriteLog(strPUID + " PROC ERROR: an Anonymize rule matched, but a script rule already queued its own sends, which can't be replaced by an anonymized copy.  Nothing anonymized; study marked in error.",
+                  "/var/log/primal/primal.log");
+        fProcQuery(mconnect, "UPDATE process SET perror=1 WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
+    } else {
+        for(const AnonMatch& match : vecAnon) {
+            for(const SendDest& dest : vecDests) {
+                if((match.intDest == 0 || match.intDest == dest.intId) && !mapAnonFor.count(dest.intId)) {
+                    mapAnonFor[dest.intId] = &match;
+                }
+            }
+        }
+    }
+    std::map<std::pair<std::string, const AnonMatch*>, std::vector<const SendDest*>> mapAnonGroups;
+    for(const SendDest& dest : vecDests) {
+        auto it = mapAnonFor.find(dest.intId);
+        if(it == mapAnonFor.end()) {
+            continue;
+        }
+        fs::path srcPath = fs::path(dirs.strOutDir) / (strPUID + "." + std::to_string(dest.intId));
+        if(!fs::is_directory(srcPath)) {
+            srcPath = fs::path(dirs.strOutDir) / strPUID;
+        }
+        if(fs::is_directory(srcPath) && fListDcmFiles(srcPath).empty()) {
+            fWriteLog(strPUID + " PROC WARNING: Drop rules took out every file for destination " + std::to_string(dest.intId) + " (" + dest.strName + "); nothing to anonymize or send.", "/var/log/primal/primal.log");
+            continue;
+        }
+        mapAnonGroups[{ srcPath.string(), it->second }].push_back(&dest);
+    }
+    for(const auto& group : mapAnonGroups) {
+        const AnonMatch& match = *group.first.second;
+        std::string strDestNames;
+        for(const SendDest* pDest : group.second) {
+            strDestNames += (strDestNames.empty() ? "" : ", ") + std::to_string(pDest->intId) + " (" + pDest->strName + ")";
+        }
+        std::string strFlag, strWhy;
+        int intImages = 0;
+        const std::string strNew = fMakeAnonCopy(mconnect, strPUID, group.first.first, match.opt, intImages, strFlag, strWhy);
+        if(strNew.empty()) {
+            fWriteLog(strPUID + " PROC ERROR: " + match.strRule + " could not make the anonymized copy: " + strWhy + "  Nothing sent to destination(s) "
+                      + strDestNames + "; study marked in error.", "/var/log/primal/primal.log");
+            fProcQuery(mconnect, "UPDATE process SET perror=1 WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
+            fAnonRecordRule(mconnect, strPUID, "", match.opt, match.strRule, false, "Not anonymized: " + strWhy + "  Nothing was sent to " + strDestNames + ".");
+            continue;
+        }
+        if(!strFlag.empty()) {
+            fWriteLog(strNew + " PROC HELD: " + strFlag + ".  Not sent to destination(s) " + strDestNames + "; look at the images and send it from its page.",
+                      "/var/log/primal/primal.log");
+            fAnonRecordRule(mconnect, strPUID, strNew, match.opt, match.strRule, true, "Held, not sent: " + strFlag + ".  Look at the images and send it by hand (meant for "
+                            + strDestNames + ").");
+            continue;
+        }
+        const fs::path newPath = fs::path(dirs.strOutDir) / strNew;
+        for(const SendDest* pDest : group.second) {
+            fProcQuery(mconnect, "INSERT INTO send SET puid=\"" + strNew + "\", servername=\"" + strPservername + "\", tdestnum=" + std::to_string(pDest->intId)
+                                 + ", tdest=\"" + fSqlEscape(mconnect, fTrunc(pDest->strName, 64)) + "\", slocation=\"" + fSqlEscape(mconnect, newPath.string())
+                                 + "\", tstartsend=NOW(), complete=0;");
+            fWriteLog(strNew + " PROC Queued for sending to destination " + std::to_string(pDest->intId) + " (" + pDest->strName + ") from " + newPath.string()
+                      + " (anonymized copy of " + strPUID + ").", "/var/log/primal/primal.log");
+        }
+        fAnonRecordRule(mconnect, strPUID, strNew, match.opt, match.strRule, true, std::to_string(intImages) + " image(s) anonymized; sent to " + strDestNames + ".");
+    }
+
+    long lngQueued = 0;
+    for(const SendDest& dest : (lngScriptSends > 0 ? std::vector<SendDest>() : vecDests)) {
+        if(mapAnonFor.count(dest.intId)) {
+            continue;   //It gets the anonymized copy (or nothing, above).
+        }
+        //slocation: the folder this destination gets, i.e. its own copy if processing made one.
+        fs::path sendPath = fs::path(dirs.strOutDir) / (strPUID + "." + std::to_string(dest.intId));
+        if(!fs::is_directory(sendPath)) {
+            sendPath = fs::path(dirs.strOutDir) / strPUID;
+        }
+        //Drop rules may have taken every file out of what this destination gets.
+        if(fs::is_directory(sendPath) && fListDcmFiles(sendPath).empty()) {
+            fWriteLog(strPUID + " PROC WARNING: Drop rules took out every file for destination " + std::to_string(dest.intId) + " (" + dest.strName + "); nothing queued for it.", "/var/log/primal/primal.log");
+            continue;
+        }
+        fProcQuery(mconnect, "INSERT INTO send SET puid=\"" + strPUID + "\", servername=\"" + strPservername + "\", tdestnum=" + std::to_string(dest.intId)
+                             + ", tdest=\"" + fSqlEscape(mconnect, fTrunc(dest.strName, 64)) + "\", slocation=\"" + fSqlEscape(mconnect, sendPath.string())
+                             + "\", tstartsend=NOW(), complete=0;");
+        fWriteLog(strPUID + " PROC Queued for sending to destination " + std::to_string(dest.intId) + " (" + dest.strName + ") from " + sendPath.string() + ".", "/var/log/primal/primal.log");
+        lngQueued++;
+    }
+    if(lngScriptSends == 0 && !vecDests.empty() && lngQueued == 0 && mapAnonFor.size() == vecDests.size()) {
+        fWriteLog(strPUID + " PROC Every destination gets an anonymized copy; the original is kept and not sent.  Moving it to sent_dir.", "/var/log/primal/primal.log");
+        fMoveStudyToSent(mconnect, strPUID, strPservername);
+    } else if(lngScriptSends == 0 && !vecDests.empty() && lngQueued == 0) {
+        fWriteLog(strPUID + " SEND  WARNING: every file was dropped by rules; nothing to send.  Moving the study to sent_dir.", "/var/log/primal/primal.log");
+        fMoveStudyToSent(mconnect, strPUID, strPservername);
+    }
+}
+
+//What processing decided for the study's sends, kept in process.dests before the study is moved to out_dir, so that a
+//move that fails can be tried again later without processing it again (its tags may already be changed).
+//One line each: D<tab>destination<tab>name, and A<tab>destination (0: all)<tab>options<tab>rule for an Anonymize rule.
+static std::string fSendPlan(const std::vector<SendDest>& vecDests, const std::vector<AnonMatch>& vecAnon) {
+    auto clean = [](std::string strText) {
+        std::replace_if(strText.begin(), strText.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }, ' ');
+        return strText;
+    };
+    std::string strPlan = "V1\n";
+    for(const SendDest& dest : vecDests) {
+        strPlan += "D\t" + std::to_string(dest.intId) + "\t" + clean(dest.strName) + "\n";
+    }
+    for(const AnonMatch& match : vecAnon) {
+        strPlan += "A\t" + std::to_string(match.intDest) + "\t" + clean(fAnonOptionsText(match.opt)) + "\t" + clean(match.strRule) + "\n";
+    }
+    return strPlan;
+}
+static bool fReadSendPlan(const std::string& strPlan, std::vector<SendDest>& vecDests, std::vector<AnonMatch>& vecAnon) {
+    std::istringstream is(strPlan);
+    std::string strLine, strWhy;
+    if(!std::getline(is, strLine) || strLine != "V1") {
+        return false;
+    }
+    while(std::getline(is, strLine)) {
+        std::vector<std::string> vecParts;
+        std::istringstream isLine(strLine);
+        std::string strPart;
+        while(std::getline(isLine, strPart, '\t')) {
+            vecParts.push_back(strPart);
+        }
+        try {
+            if(vecParts.size() >= 2 && vecParts[0] == "D") {
+                SendDest dest;
+                dest.intId = std::stoi(vecParts[1]);
+                dest.strName = vecParts.size() > 2 ? vecParts[2] : "";
+                vecDests.push_back(dest);
+            } else if(vecParts.size() == 4 && vecParts[0] == "A") {
+                AnonMatch match;
+                match.intDest = std::stoi(vecParts[1]);
+                if(!fParseAnonOptions(vecParts[2], match.opt, strWhy)) {
+                    return false;
+                }
+                match.strRule = vecParts[3];
+                vecAnon.push_back(match);
+            } else {
+                return false;
+            }
+        } catch(const std::exception&) {
+            return false;
+        }
+    }
+    return true;
+}
+
+//Try again on the study page (receive.move_retry): moves a study that finished a step but couldn't be moved to the
+//next folder, and carries on from there.  Only when asked: nothing retries these by itself, since the cause is
+//usually the disk.  A move that fails again leaves the study where it is, with the reason in move_error.
+static void fMoveRequests(MYSQL* mconnect) {
+    const std::string strServer = fServerName();
+    std::vector<std::vector<std::string>> vecRows;
+    if(!fQueryRows(mconnect, "SELECT r.puid, r.status, (SELECT i.ilocation FROM image i WHERE i.puid = r.puid AND i.servername = r.servername LIMIT 1), c.rec_dir,"
+                             " p.complete, p.dests FROM receive r LEFT JOIN conf_rec c ON c.conf_rec_id = r.rec_id"
+                             " LEFT JOIN process p ON p.puid = r.puid AND p.servername = r.servername WHERE r.move_retry = 1 AND r.servername = '"
+                             + fSqlEscape(mconnect, strServer) + "';", vecRows)) {
+        return;
+    }
+    for(const auto& row : vecRows) {
+        const std::string& strPUID = row[0];
+        const std::string strWhere = " WHERE puid = '" + fSqlEscape(mconnect, strPUID) + "' AND servername = '" + fSqlEscape(mconnect, strServer) + "'";
+        fProcQuery(mconnect, "UPDATE receive SET move_retry = 0" + strWhere + ";");
+        const std::string strRecID = fRecIdFromPUID(strPUID);
+        const std::string strIn = row[2].empty() ? "" : fNormDir(fs::path(fNormDir(row[2])).parent_path().string());
+        RecDirs dirs;
+        std::string strWhy;
+        fWriteLog(strPUID + " MOVE Asked to move it on from " + strIn + ".", "/var/log/primal/primal.log");
+        if(strIn.empty() || strRecID.empty() || !fGetRecDirs(mconnect, strRecID, strPUID, "MOVE", dirs)) {
+            fSetMoveError(mconnect, strPUID, "its receiver or its folder isn't known");
+            continue;
+        }
+        if(!fRecHasRoom(mconnect, strRecID, false, "moving " + strPUID, strWhy)) {
+            fSetMoveError(mconnect, strPUID, strWhy);
+            continue;
+        }
+        if(row[1] == "r" && !row[3].empty() && strIn == fNormDir(row[3]) && row[4].empty()) {
+            //Received: to processing.
+            if(dirs.strProcDir.empty()) {
+                fSetMoveError(mconnect, strPUID, "its receiver has no processing folder");
+            } else if(fMoveStudyDirs(mconnect, strPUID, strServer, strIn, dirs.strProcDir, "MOVE")) {
+                fProcQuery(mconnect, "UPDATE receive SET rerror = 0" + strWhere + ";");
+                fProcQuery(mconnect, "INSERT INTO process SET puid = '" + fSqlEscape(mconnect, strPUID) + "', servername = '" + fSqlEscape(mconnect, strServer)
+                                     + "', tstartproc = NOW(), complete = 0;");
+            }
+        } else if((row[1] == "p" || row[1] == "s") && row[4] == "1" && strIn == fNormDir(dirs.strProcDir)) {
+            //Processed: to outbound, then its sends are queued as processing left them.
+            std::vector<SendDest> vecDests;
+            std::vector<AnonMatch> vecAnon;
+            if(!fReadSendPlan(row[5], vecDests, vecAnon)) {
+                fSetMoveError(mconnect, strPUID, "where processing meant to send it wasn't recorded; reprocess it instead");
+            } else if(dirs.strOutDir.empty()) {
+                fSetMoveError(mconnect, strPUID, "its receiver has no outbound folder");
+            } else if(fMoveStudyDirs(mconnect, strPUID, strServer, strIn, dirs.strOutDir, "MOVE")) {
+                fProcQuery(mconnect, "UPDATE process SET perror = 0" + strWhere + ";");
+                try {
+                    fAfterProcessing(mconnect, strPUID, strServer, vecDests, dirs, vecAnon);
+                } catch(const std::exception& e) {
+                    fWriteLog(strPUID + " MOVE Error queueing its sends: " + e.what(), "/var/log/primal/primal.log");
+                    fProcQuery(mconnect, "UPDATE process SET perror = 1" + strWhere + ";");
+                }
+            }
+        } else if((row[1] == "p" || row[1] == "s") && strIn == fNormDir(dirs.strOutDir)) {
+            //Its sends have ended: to sent, or to error if all of them failed.
+            fMoveStudyToSent(mconnect, strPUID, strServer);
+        } else {
+            fWriteLog(strPUID + " MOVE Nothing to do: it isn't waiting to be moved.", "/var/log/primal/primal.log");
+        }
+    }
+}
+
 void fProcess() {
     std::string strQuery, strLogMessage, strPUID, strPservername, strThisServerName;
 
@@ -7295,7 +7692,11 @@ void fProcess() {
                     //Processed: move the study and any per-destination copies to out_dir, where
                     //fSend picks them up.  If that fails the study stays in proc_dir, unsent.
                     if(bOK) {
+                        fProcQuery(mconnect, "UPDATE process SET dests = " + fSqlStr(mconnect, fSendPlan(vecDests, vecAnon), 60000) + " WHERE puid = '" + fSqlEscape(mconnect, strPUID)
+                                             + "' AND servername = '" + fSqlEscape(mconnect, strPservername) + "';");
+                        fSetStatus(mconnect, strPUID, 'p');
                         if(dirs.strOutDir.empty()) {
+                            fSetMoveError(mconnect, strPUID, "its receiver has no outbound folder");
                             fWriteLog(strPUID + " PROC Receiver has no out_dir configured.  Cannot hand the study to sending.", "/var/log/primal/primal.log");
                             bOK = false;
                         } else {
@@ -7309,127 +7710,7 @@ void fProcess() {
                     bOK = false;
                 }
                 if(bOK) {
-                    strLogMessage = strPUID + " PROC Processing done, ending processing.";
-                    fWriteLog(strLogMessage, "/var/log/primal/primal.log");
-                    fProcQuery(mconnect, "UPDATE process SET complete=1, tendproc=NOW() WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
-                    //One send row per active destination of the receiver.  fSend sends each from
-                    //<out_dir>/<PUID>.<dest> if processing made a copy for it, else <out_dir>/<PUID>.
-                    //A script rule may queue the sends itself (get_key_image.bash queues its key image,
-                    //held for HL7); then the receiver's destinations aren't queued, so the files that came
-                    //in (e.g. the presentation state) aren't sent as well.
-                    long lngScriptSends = 0;
-                    {
-                        std::vector<std::vector<std::string>> vecCount;
-                        if(fQueryRows(mconnect, "SELECT COUNT(*) FROM send WHERE puid=\"" + fSqlEscape(mconnect, strPUID) + "\" AND servername=\"" + fSqlEscape(mconnect, strPservername) + "\";", vecCount)
-                           && !vecCount.empty() && !vecCount[0].empty()) {
-                            lngScriptSends = std::atol(vecCount[0][0].c_str());
-                        }
-                    }
-                    if(lngScriptSends > 0) {
-                        fWriteLog(strPUID + " PROC " + std::to_string(lngScriptSends) + " send(s) already queued by a script rule; not queueing the receiver's destinations.", "/var/log/primal/primal.log");
-                    } else if(vecDests.empty()) {
-                        //Nothing will ever send it, so don't leave it in out_dir: move it on to sent_dir now.
-                        fWriteLog(strPUID + " SEND  WARNING: receiver " + fRecIdFromPUID(strPUID) + " has no active send destinations configured; moving the study to sent_dir unsent.", "/var/log/primal/primal.log");
-                        fMoveStudyToSent(mconnect, strPUID, strPservername);
-                    }
-
-                    //Anonymize rules: each destination they cover (the first matching rule for it) gets an
-                    //anonymized copy of what it would have been sent, and the original isn't sent there.  One
-                    //copy per folder and rule.  A copy with images that may have details burned into the
-                    //pixels is held (sent nowhere) for someone to look at.  If a copy can't be made, those
-                    //destinations get nothing and the study is marked in error.
-                    std::map<int, const AnonMatch*> mapAnonFor;
-                    if(lngScriptSends > 0 && !vecAnon.empty()) {
-                        fWriteLog(strPUID + " PROC ERROR: an Anonymize rule matched, but a script rule already queued its own sends, which can't be replaced by an anonymized copy.  Nothing anonymized; study marked in error.",
-                                  "/var/log/primal/primal.log");
-                        fProcQuery(mconnect, "UPDATE process SET perror=1 WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
-                    } else {
-                        for(const AnonMatch& match : vecAnon) {
-                            for(const SendDest& dest : vecDests) {
-                                if((match.intDest == 0 || match.intDest == dest.intId) && !mapAnonFor.count(dest.intId)) {
-                                    mapAnonFor[dest.intId] = &match;
-                                }
-                            }
-                        }
-                    }
-                    std::map<std::pair<std::string, const AnonMatch*>, std::vector<const SendDest*>> mapAnonGroups;
-                    for(const SendDest& dest : vecDests) {
-                        auto it = mapAnonFor.find(dest.intId);
-                        if(it == mapAnonFor.end()) {
-                            continue;
-                        }
-                        fs::path srcPath = fs::path(dirs.strOutDir) / (strPUID + "." + std::to_string(dest.intId));
-                        if(!fs::is_directory(srcPath)) {
-                            srcPath = fs::path(dirs.strOutDir) / strPUID;
-                        }
-                        if(fs::is_directory(srcPath) && fListDcmFiles(srcPath).empty()) {
-                            fWriteLog(strPUID + " PROC WARNING: Drop rules took out every file for destination " + std::to_string(dest.intId) + " (" + dest.strName + "); nothing to anonymize or send.", "/var/log/primal/primal.log");
-                            continue;
-                        }
-                        mapAnonGroups[{ srcPath.string(), it->second }].push_back(&dest);
-                    }
-                    for(const auto& group : mapAnonGroups) {
-                        const AnonMatch& match = *group.first.second;
-                        std::string strDestNames;
-                        for(const SendDest* pDest : group.second) {
-                            strDestNames += (strDestNames.empty() ? "" : ", ") + std::to_string(pDest->intId) + " (" + pDest->strName + ")";
-                        }
-                        std::string strFlag, strWhy;
-                        int intImages = 0;
-                        const std::string strNew = fMakeAnonCopy(mconnect, strPUID, group.first.first, match.opt, intImages, strFlag, strWhy);
-                        if(strNew.empty()) {
-                            fWriteLog(strPUID + " PROC ERROR: " + match.strRule + " could not make the anonymized copy: " + strWhy + "  Nothing sent to destination(s) "
-                                      + strDestNames + "; study marked in error.", "/var/log/primal/primal.log");
-                            fProcQuery(mconnect, "UPDATE process SET perror=1 WHERE PUID=\"" + strPUID + "\" AND servername=\"" + strPservername + "\" limit 1;");
-                            fAnonRecordRule(mconnect, strPUID, "", match.opt, match.strRule, false, "Not anonymized: " + strWhy + "  Nothing was sent to " + strDestNames + ".");
-                            continue;
-                        }
-                        if(!strFlag.empty()) {
-                            fWriteLog(strNew + " PROC HELD: " + strFlag + ".  Not sent to destination(s) " + strDestNames + "; look at the images and send it from its page.",
-                                      "/var/log/primal/primal.log");
-                            fAnonRecordRule(mconnect, strPUID, strNew, match.opt, match.strRule, true, "Held, not sent: " + strFlag + ".  Look at the images and send it by hand (meant for "
-                                            + strDestNames + ").");
-                            continue;
-                        }
-                        const fs::path newPath = fs::path(dirs.strOutDir) / strNew;
-                        for(const SendDest* pDest : group.second) {
-                            fProcQuery(mconnect, "INSERT INTO send SET puid=\"" + strNew + "\", servername=\"" + strPservername + "\", tdestnum=" + std::to_string(pDest->intId)
-                                                 + ", tdest=\"" + fSqlEscape(mconnect, fTrunc(pDest->strName, 64)) + "\", slocation=\"" + fSqlEscape(mconnect, newPath.string())
-                                                 + "\", tstartsend=NOW(), complete=0;");
-                            fWriteLog(strNew + " PROC Queued for sending to destination " + std::to_string(pDest->intId) + " (" + pDest->strName + ") from " + newPath.string()
-                                      + " (anonymized copy of " + strPUID + ").", "/var/log/primal/primal.log");
-                        }
-                        fAnonRecordRule(mconnect, strPUID, strNew, match.opt, match.strRule, true, std::to_string(intImages) + " image(s) anonymized; sent to " + strDestNames + ".");
-                    }
-
-                    long lngQueued = 0;
-                    for(const SendDest& dest : (lngScriptSends > 0 ? std::vector<SendDest>() : vecDests)) {
-                        if(mapAnonFor.count(dest.intId)) {
-                            continue;   //It gets the anonymized copy (or nothing, above).
-                        }
-                        //slocation: the folder this destination gets, i.e. its own copy if processing made one.
-                        fs::path sendPath = fs::path(dirs.strOutDir) / (strPUID + "." + std::to_string(dest.intId));
-                        if(!fs::is_directory(sendPath)) {
-                            sendPath = fs::path(dirs.strOutDir) / strPUID;
-                        }
-                        //Drop rules may have taken every file out of what this destination gets.
-                        if(fs::is_directory(sendPath) && fListDcmFiles(sendPath).empty()) {
-                            fWriteLog(strPUID + " PROC WARNING: Drop rules took out every file for destination " + std::to_string(dest.intId) + " (" + dest.strName + "); nothing queued for it.", "/var/log/primal/primal.log");
-                            continue;
-                        }
-                        fProcQuery(mconnect, "INSERT INTO send SET puid=\"" + strPUID + "\", servername=\"" + strPservername + "\", tdestnum=" + std::to_string(dest.intId)
-                                             + ", tdest=\"" + fSqlEscape(mconnect, fTrunc(dest.strName, 64)) + "\", slocation=\"" + fSqlEscape(mconnect, sendPath.string())
-                                             + "\", tstartsend=NOW(), complete=0;");
-                        fWriteLog(strPUID + " PROC Queued for sending to destination " + std::to_string(dest.intId) + " (" + dest.strName + ") from " + sendPath.string() + ".", "/var/log/primal/primal.log");
-                        lngQueued++;
-                    }
-                    if(lngScriptSends == 0 && !vecDests.empty() && lngQueued == 0 && mapAnonFor.size() == vecDests.size()) {
-                        fWriteLog(strPUID + " PROC Every destination gets an anonymized copy; the original is kept and not sent.  Moving it to sent_dir.", "/var/log/primal/primal.log");
-                        fMoveStudyToSent(mconnect, strPUID, strPservername);
-                    } else if(lngScriptSends == 0 && !vecDests.empty() && lngQueued == 0) {
-                        fWriteLog(strPUID + " SEND  WARNING: every file was dropped by rules; nothing to send.  Moving the study to sent_dir.", "/var/log/primal/primal.log");
-                        fMoveStudyToSent(mconnect, strPUID, strPservername);
-                    }
+                    fAfterProcessing(mconnect, strPUID, strPservername, vecDests, dirs, vecAnon);
                 } else {
                     //Mark it finished with an error so it isn't retried every second, and don't send it.
                     strLogMessage = strPUID + " PROC Processing failed; study not sent.";
@@ -7588,6 +7869,7 @@ static bool fRestoreStudy(MYSQL* mconnect, const std::string& strPUID, const std
         strDir = target.string();
         fProcQuery(mconnect, "UPDATE image SET ilocation = '" + fSqlEscape(mconnect, strDir) + "' WHERE puid = '" + strPUIDSql
                              + "' AND servername = '" + strServer + "';");
+        fSetStatus(mconnect, strPUID, fScalar(mconnect, "SELECT COUNT(*) FROM send WHERE puid = '" + strPUIDSql + "' AND complete = 1;") == "0" ? 'p' : 's', true);
     };
     std::error_code ec;
     if(fs::is_directory(target, ec) && !fs::is_empty(target, ec)) {
@@ -7608,7 +7890,7 @@ static bool fRestoreStudy(MYSQL* mconnect, const std::string& strPUID, const std
     const fs::path source = vecCopies[0];
     const fs::path tmpDir = fs::path(dirs.strSentDir) / ("." + strPUID + ".restoring");
     fs::remove_all(tmpDir, ec);
-    fs::create_directories(tmpDir, ec);
+    fs::create_directory(tmpDir, ec);
     if(ec) {
         strWhy = "could not make " + tmpDir.string() + ": " + ec.message();
         return false;
@@ -8690,7 +8972,7 @@ static std::string fSendStudy(MYSQL* mconnect, const std::string& strPUID, const
         fWriteLog(strPUID + " SEND  Archiving " + strAccn + " (not encrypted: the destination's Encrypt on store is No) to " + archivePath.string() + ".",
                   "/var/log/primal/primal.log");
         try {
-            fs::create_directories(archivePath);
+            fs::create_directory(archivePath);   //Only this: a missing archive folder isn't made.
             long lngFiles = 0;
             for(const auto& entry : fs::directory_iterator(strLocation)) {
                 if(!entry.is_regular_file() || entry.path().extension() == ".dropped") {
@@ -8726,7 +9008,7 @@ static std::string fSendStudy(MYSQL* mconnect, const std::string& strPUID, const
             }
             if(bAllEnc) {
                 const fs::path archivePath = fs::path(dest.strArcDir) / fs::path(strLocation).filename();
-                fs::create_directories(archivePath);
+                fs::create_directory(archivePath);   //Only this: a missing archive folder isn't made.
                 for(const auto& encFile : vecEnc) {
                     fs::copy_file(encFile, archivePath / encFile.filename(), fs::copy_options::overwrite_existing);
                 }
@@ -9046,6 +9328,7 @@ void fSend() {
                                         }
                                         strLogMessage = strPUID + " SEND  Finished sending " + strAccn + " to " + strSendHIP + ".";
                                         fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                                        fSetStatus(mconnect, strPUID, 's');
                                         strQuery4 = "UPDATE send SET complete = 1, serror = 0, tendsend = NOW() WHERE id = '" + strID + "';";
                                         mysql_query(mconnect, strQuery4.c_str());
                                         if(*mysql_error(mconnect)) {
@@ -9235,6 +9518,7 @@ void fSend() {
                             }
                             strLogMessage = strPUID + " SEND  Finished sending " + strAccn + " to " + strSendHIP + ".";
                             fWriteLog(strLogMessage, "/var/log/primal/primal.log");
+                            fSetStatus(mconnect, strPUID, 's');
                             strQuery4 = "UPDATE send SET complete = 1, serror = 0, tendsend = NOW() WHERE id = '" + strID + "';";
                             mysql_query(mconnect, strQuery4.c_str());
                             if(*mysql_error(mconnect)) {
@@ -9323,219 +9607,242 @@ static bool fIsStudyFolder(const std::string& strName, const std::string& strRec
 }
 
 //A folder path without trailing slashes or "." and ".." parts, for comparing receiver folders.
-//Studies left in a receiver's out_dir after their sends ended: at least one send gave up (complete 2) and none
-//is waiting, retrying, held or queued.  Before 5.05.00 a failed send kept the study in out_dir for good; now
-//the last give-up moves it on (fSendFailed), and this catches the ones left from before, or missed.  Only
-//folders 10 minutes old or more, so a study processing has just put there (its sends not queued yet) is
-//never taken.  Each goes through fMoveStudyToSent: sent_dir if any destination got it, else error_dir.
-static void fSweepFinishedSends(MYSQL* mconnect, const std::string& strRecID, const std::string& strOutDir) {
-    std::error_code ec;
-    if(strOutDir.empty() || !fs::is_directory(strOutDir, ec)) {
+//What the retention routine needs of a receiver.
+struct AgeRec {
+    std::string strName, strKeep, strSent;
+    std::set<std::string> setOther;     //Its receive, processing, outbound, hold and error folders.
+};
+
+//One retention pass over the studies whose files are on this server: those receive.status doesn't say are gone.
+//Where each one's files are is its image rows' location, so nothing is looked for on the disk itself.
+//  - A study whose folder isn't there any more is marked missing (m).
+//  - A sent study is removed once its folder has been there as long as its receiver's ret_period, in minutes (-1
+//    keeps it for good, 0 removes it at the next pass).  Its age is the time since the folder was moved there (its
+//    status-change time).  A deleted receiver's studies go by the !Global! receiver's ret_period.
+//  - Early pruning: while its disk is disk_prune_pct full or more, the oldest of the rest go too.
+//Never removed: a study with a send waiting, one never sent (unless it is in a sent folder: it had no sends), one in
+//its receiver's other folders, and anything in an Archive destination's folder.  The database rows stay, the
+//location too: status x (or a: there is an archive copy) says the files are gone.
+static void fAgePass(MYSQL* mconnect) {
+    const std::string strServer = fSqlEscape(mconnect, fServerName());
+    std::vector<std::vector<std::string>> vecRows;
+    if(!fQueryRows(mconnect, "SELECT conf_rec_id, conf_name, ret_period, sent_dir, rec_dir, proc_dir, out_dir, hold_dir, error_dir FROM conf_rec;", vecRows)) {
         return;
     }
-    const std::string strServer = fServerName();
-    const time_t tNow = time(nullptr);
-    std::vector<std::string> vecPUIDs;
-    for(fs::directory_iterator it(strOutDir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
-        std::string strPUID;
-        const std::string strEntry = it->path().filename().string();
-        if(!fIsStudyFolder(strEntry, strRecID, strPUID) || strEntry != strPUID) {
-            continue;   //Copies (<PUID>.<dest>) move with their study.
+    std::map<std::string, AgeRec> mapRecs;
+    std::set<std::string> setSent, setOther, setArc;
+    std::string strGlobalKeep;
+    bool bGlobal = false;
+    for(const auto& row : vecRows) {
+        AgeRec rec;
+        rec.strName = row[1];
+        rec.strKeep = row[2];
+        rec.strSent = fNormDir(row[3]);
+        for(size_t i = 4; i <= 8; i++) {
+            if(!row[i].empty()) {
+                rec.setOther.insert(fNormDir(row[i]));
+            }
         }
-        struct stat st;
-        if(lstat(it->path().c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || tNow - st.st_ctime < 600) {
-            continue;
+        if(row[1] == "!Global!") {
+            strGlobalKeep = row[2];
+            bGlobal = true;
+        } else {
+            setOther.insert(rec.setOther.begin(), rec.setOther.end());
         }
-        vecPUIDs.push_back(strPUID);
+        setSent.insert(rec.strSent);
+        mapRecs[row[0]] = rec;
     }
-    for(const std::string& strPUID : vecPUIDs) {
+    //Every Archive destination's folder, of any receiver.
+    if(!fQueryRows(mconnect, "SELECT DISTINCT send_arc_dir FROM conf_send WHERE send_type = '4';", vecRows)) {
+        return;   //Can't tell where the archives are: remove nothing this pass.
+    }
+    for(const auto& row : vecRows) {
+        if(!row[0].empty()) {
+            setArc.insert(fNormDir(row[0]));
+        }
+    }
+    const std::string strFrom = "SELECT r.puid, (SELECT i.ilocation FROM image i WHERE i.puid = r.puid AND i.servername = r.servername LIMIT 1), r.status"
+                                " FROM receive r WHERE r.servername = '" + strServer + "' AND r.status IN ('r', 'p', 's') AND r.complete = 1"
+                                " AND NOT EXISTS (SELECT 1 FROM process p WHERE p.puid = r.puid AND p.servername = r.servername AND p.complete = 0)";
+    if(!fQueryRows(mconnect, strFrom + ";", vecRows)) {
+        return;
+    }
+
+    struct AgeStudy {
+        time_t tMoved;
+        std::string strPUID, strDir, strKeeper;
+        fs::path path;
+        long lngKeep;
+        bool bSentDir;
+    };
+    std::vector<AgeStudy> vecStudies;
+    std::vector<std::pair<std::string, std::string>> vecGone;   //PRIMAL ID, location.
+    for(const auto& row : vecRows) {
         if(do_shutdown) {
             return;
         }
-        std::vector<std::vector<std::string>> vecCount;
-        if(!fQueryRows(mconnect, "SELECT COALESCE(SUM(complete = 0 OR complete > 4), 0), COALESCE(SUM(complete = 2), 0) FROM send WHERE puid = '"
-                                 + fSqlEscape(mconnect, strPUID) + "' AND servername = '" + fSqlEscape(mconnect, strServer) + "';", vecCount)
-           || vecCount.empty() || vecCount[0].size() < 2 || vecCount[0][0] != "0" || vecCount[0][1] == "0") {
+        AgeStudy st;
+        st.strPUID = row[0];
+        const std::string strRecID = fRecIdFromPUID(st.strPUID);
+        st.path = fNormDir(row[1]);
+        st.strDir = st.path.parent_path().string();
+        std::string strPUID;
+        //Only a study's own folder, <folder>/<PRIMAL ID>.
+        if(row[1].empty() || row[1][0] != '/' || st.strDir.empty() || st.strDir == "/" || strRecID.empty()
+           || !fIsStudyFolder(st.path.filename().string(), strRecID, strPUID) || strPUID != st.strPUID || st.path.filename().string() != strPUID
+           || setArc.count(st.strDir)) {
             continue;
         }
-        fWriteLog(strPUID + " SEND  Its sends have ended (" + vecCount[0][1] + " failed) but it is still in " + strOutDir + "; moving it on.",
-                  "/var/log/primal/primal.log");
-        fMoveStudyToSent(mconnect, strPUID, strServer);
-    }
-}
-
-//One retention pass over this server's receivers.  A receiver's ret_period is how many minutes a study is
-//kept in its sent_dir after it has been sent: -1 keeps it forever, 0 removes it at the next pass.  A
-//study's age there is the time since its folder was moved into sent_dir (the folder's status-change
-//time, which the move sets), as age.bash did.  Removed studies keep their database rows; their image
-//and send locations are cleared, as age2.bash did.
-static void fAgePass(MYSQL* mconnect) {
-    static std::set<std::string> setWarned;   //Receivers already warned about, so each warning is logged once.
-    const std::string strServer = fSqlEscape(mconnect, fServerName());
-    std::vector<std::vector<std::string>> vecRecs;
-    if(!fQueryRows(mconnect, "SELECT conf_rec_id, conf_name, ret_period, sent_dir, rec_dir, proc_dir, out_dir, hold_dir, error_dir"
-                             " FROM conf_rec WHERE conf_server = '" + strServer + "' AND conf_name NOT LIKE '!%';", vecRecs)) {
-        return;
-    }
-    //Every Archive destination's folder, of any receiver (a receiver can archive into another's folders).
-    std::vector<std::string> vecArcDirs;
-    {
-        std::vector<std::vector<std::string>> vecArcRows;
-        if(!fQueryRows(mconnect, "SELECT DISTINCT send_arc_dir FROM conf_send WHERE send_type = '4';", vecArcRows)) {
-            return;   //Can't tell where the archives are: remove nothing this pass.
-        }
-        for(const auto& row : vecArcRows) {
-            if(!row.empty() && !row[0].empty()) {
-                vecArcDirs.push_back(row[0]);
+        struct stat stInfo;
+        if(lstat(st.path.c_str(), &stInfo) != 0) {
+            if(errno == ENOENT) {
+                vecGone.emplace_back(st.strPUID, row[1]);
             }
-        }
-    }
-    for(const auto& rec : vecRecs) {
-        if(rec.size() < 9 || do_shutdown) {
             continue;
         }
-        const std::string& strRecID = rec[0];
-        const std::string& strName = rec[1];
-        fSweepFinishedSends(mconnect, strRecID, rec[6]);   //Whatever its retention; rec[6] is out_dir.
-        auto warnOnce = [&](const std::string& strWhy) {
-            if(setWarned.insert(strRecID + ":" + strWhy).second) {
-                fWriteLog("AGE  Receiver " + strName + " (" + strRecID + "): " + strWhy + "  Not removing anything for it.", "/var/log/primal/primal.log");
+        if(!S_ISDIR(stInfo.st_mode)) {
+            continue;   //A link is never followed.
+        }
+        st.tMoved = stInfo.st_ctime;
+        const auto itRec = mapRecs.find(strRecID);
+        const bool bDeleted = (itRec == mapRecs.end());
+        std::string strKeep;
+        if(bDeleted) {
+            if(!bGlobal) {
+                fLogOnce("age:noglobal", "AGE  There is no !Global! receiver, so there is no keep time for deleted receivers' studies.  Not removing any.");
+                continue;
             }
-        };
-        long lngKeep = 0;
+            strKeep = strGlobalKeep;
+            st.strKeeper = "deleted receiver; !Global! keeps studies ";
+            st.bSentDir = setSent.count(st.strDir) && !setOther.count(st.strDir);
+        } else {
+            const AgeRec& rec = itRec->second;
+            strKeep = rec.strKeep;
+            st.strKeeper = "receiver " + rec.strName + " keeps sent studies ";
+            if(rec.setOther.count(st.strDir)) {
+                if(st.strDir == rec.strSent) {
+                    fLogOnce("age:shared:" + strRecID + ":" + st.strDir, "AGE  Receiver " + rec.strName + " (" + strRecID + "): sent_dir " + st.strDir
+                             + " is also one of its receive, processing, outbound, hold or error folders.  Not removing anything for it.");
+                }
+                continue;
+            }
+            st.bSentDir = (st.strDir == rec.strSent);
+        }
         try {
             size_t pos = 0;
-            lngKeep = std::stol(rec[2], &pos);
-            if(pos != rec[2].size()) {
+            st.lngKeep = std::stol(strKeep, &pos);
+            if(pos != strKeep.size()) {
                 throw std::invalid_argument("trailing");
             }
         } catch(const std::exception&) {
-            warnOnce("ret_period '" + rec[2] + "' is not a whole number of minutes.");
+            fLogOnce("age:keep:" + (bDeleted ? "!Global!" : strRecID) + ":" + strKeep, "AGE  Receiver " + (bDeleted ? "!Global!" : strRecID) + ": ret_period '" + strKeep
+                     + "' is not a whole number of minutes.  Not removing anything for it.");
             continue;
         }
-        if(lngKeep < 0) {
+        if(st.lngKeep < 0) {
             continue;   //Keep forever.
         }
-        const std::string strSent = fNormDir(rec[3]);
-        if(strSent.empty() || strSent[0] != '/' || strSent == "/") {
-            warnOnce("sent_dir '" + rec[3] + "' is not a usable folder.");
-            continue;
+        st.strKeeper += std::to_string(st.lngKeep) + " minutes";
+        vecStudies.push_back(st);
+    }
+    std::sort(vecStudies.begin(), vecStudies.end(), [](const AgeStudy& a, const AgeStudy& b) { return a.tMoved < b.tMoved; });   //Oldest first.
+
+    //Per-destination copies (<PRIMAL ID>.<dest>), by folder, listed when first needed.
+    std::map<std::string, std::multimap<std::string, fs::path>> mapCopies;
+    long lngRemoved = 0;
+    //Remove one study's files; false if it was left or couldn't be removed.
+    auto removeStudy = [&](const AgeStudy& st, const std::string& strReason) {
+        const std::string strWhere = " WHERE puid = '" + fSqlEscape(mconnect, st.strPUID) + "' AND servername = '" + strServer + "'";
+        std::vector<std::vector<std::string>> vecCount;
+        if(!fQueryRows(mconnect, "SELECT COALESCE(SUM(complete = 0 OR complete > 4), 0), COALESCE(SUM(complete = 1), 0), COUNT(*) FROM send" + strWhere + ";", vecCount)
+           || vecCount.empty() || vecCount[0][0] != "0") {
+            return false;   //A send waiting (a resend queued from the web page, say).
         }
-        bool bShared = false;
-        for(size_t i = 4; i <= 8; i++) {
-            if(!rec[i].empty() && fNormDir(rec[i]) == strSent) {
-                bShared = true;
-            }
-        }
-        if(bShared) {
-            //Studies there may not have been sent yet.
-            warnOnce("sent_dir " + strSent + " is also one of its receive, processing, outbound, hold or error folders.");
-            continue;
-        }
-        //An Archive destination's folder holds the archive copies as <send_arc_dir>/<PUID>, which look just like
-        //sent studies, so a sent_dir that is an archive folder would remove the archive.  (Only the folder itself
-        //matters: retention looks at the top of sent_dir only, so an archive inside it, or it inside an archive,
-        //is never touched.)
-        bool bArchive = false;
-        for(const auto& arc : vecArcDirs) {
-            if(fNormDir(arc) == strSent) {
-                bArchive = true;
-                break;
-            }
-        }
-        if(bArchive) {
-            warnOnce("sent_dir " + strSent + " is also the archive folder of an Archive destination.");
-            continue;
+        if(!st.bSentDir && vecCount[0][1] == "0") {
+            return false;   //Never sent.
         }
         std::error_code ec;
-        if(!fs::is_directory(strSent, ec)) {
+        if(!mapCopies.count(st.strDir)) {
+            auto& copies = mapCopies[st.strDir];
+            for(fs::directory_iterator it(st.strDir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+                const std::string strEntry = it->path().filename().string();
+                std::string strPUID;
+                struct stat stInfo;
+                if(fIsStudyFolder(strEntry, fRecIdFromPUID(strEntry), strPUID) && strEntry != strPUID && lstat(it->path().c_str(), &stInfo) == 0 && S_ISDIR(stInfo.st_mode)) {
+                    copies.emplace(strPUID, it->path());
+                }
+            }
+        }
+        std::vector<fs::path> vecPaths;
+        const auto range = mapCopies[st.strDir].equal_range(st.strPUID);
+        for(auto it = range.first; it != range.second; ++it) {
+            vecPaths.push_back(it->second);
+        }
+        vecPaths.push_back(st.path);
+        for(const fs::path& path : vecPaths) {
+            fs::remove_all(path, ec);
+            if(ec) {
+                fWriteLog(st.strPUID + " AGE  Could not remove " + path.string() + ": " + ec.message() + ".", "/var/log/primal/primal.log");
+                return false;
+            }
+            fProcQuery(mconnect, "UPDATE send SET slocation = NULL" + strWhere + " AND REGEXP_REPLACE(slocation, '/+', '/') = '" + fSqlEscape(mconnect, path.string()) + "';");
+            fWriteLog(st.strPUID + " AGE  Removed " + path.string() + " (" + strReason + ").", "/var/log/primal/primal.log");
+        }
+        const std::string strArchived = fScalar(mconnect, "SELECT COUNT(*) FROM send s JOIN conf_send c ON c.conf_send_id = s.tdestnum WHERE s.puid = '"
+                                                + fSqlEscape(mconnect, st.strPUID) + "' AND s.complete = 1 AND c.send_type = '4';");
+        fSetStatus(mconnect, st.strPUID, (strArchived.empty() || strArchived == "0") ? 'x' : 'a');
+        lngRemoved++;
+        return true;
+    };
+
+    const time_t tNow = time(nullptr);
+    std::vector<const AgeStudy*> vecLeft;
+    for(const AgeStudy& st : vecStudies) {
+        if(do_shutdown) {
+            return;
+        }
+        if((tNow - st.tMoved) / 60 < st.lngKeep || !removeStudy(st, st.strKeeper)) {
+            vecLeft.push_back(&st);
+        }
+    }
+    const int intPrune = g_intDiskPrunePct;
+    std::set<std::string> setPruning;
+    for(const AgeStudy* pStudy : vecLeft) {
+        if(do_shutdown || intPrune <= 0) {
+            break;
+        }
+        const DiskInfo info = fDiskInfo(pStudy->strDir);
+        if(!info.bOK || info.intPct < intPrune) {
             continue;
         }
+        if(setPruning.insert(info.strMount).second) {
+            fWriteLog("AGE  " + info.strMount + " is " + std::to_string(info.intPct) + "% full, at or above disk_prune_pct (" + std::to_string(intPrune)
+                      + "%): removing the oldest sent studies early.", "/var/log/primal/primal.log");
+        }
+        removeStudy(*pStudy, "early: " + info.strMount + " was " + std::to_string(info.intPct) + "% full, prune level " + std::to_string(intPrune) + "%");
+    }
+    if(lngRemoved > 0) {
+        fWriteLog("AGE  Removed the files of " + std::to_string(lngRemoved) + " study(ies).", "/var/log/primal/primal.log");
+    }
 
-        const time_t tNow = time(nullptr);
-        long lngRemoved = 0;
-        //This receiver's study folders in sent_dir, oldest first (by the time they were moved there).
-        std::vector<std::pair<time_t, fs::path>> vecFolders;
-        for(fs::directory_iterator it(strSent, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
-            std::string strPUID;
-            const std::string strEntry = it->path().filename().string();
-            if(!fIsStudyFolder(strEntry, strRecID, strPUID)) {
-                continue;
-            }
-            struct stat st;
-            //lstat: a link is never followed, and a link isn't a study folder.
-            if(lstat(it->path().c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-                continue;
-            }
-            vecFolders.emplace_back(st.st_ctime, it->path());
+    //Those not in their folder: looked at again after a moment, in case one was just being moved.
+    if(!vecGone.empty()) {
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+    for(const auto& gone : vecGone) {
+        std::vector<std::vector<std::string>> vecNow;
+        struct stat stInfo;
+        if(do_shutdown) {
+            return;
         }
-        std::sort(vecFolders.begin(), vecFolders.end());
-        //Remove one study folder; false if it was left (a send still waiting for it) or couldn't be removed.
-        auto removeFolder = [&](const fs::path& pathOld, const std::string& strReason) {
-            std::string strPUID;
-            fIsStudyFolder(pathOld.filename().string(), strRecID, strPUID);
-            const std::string strPUIDSql = fSqlEscape(mconnect, strPUID);
-            //A study that has a send waiting (a resend queued from the web page, say) is left for now.
-            std::vector<std::vector<std::string>> vecCount;
-            if(!fQueryRows(mconnect, "SELECT COUNT(*) FROM send WHERE puid = '" + strPUIDSql + "' AND servername = '" + strServer
-                                     + "' AND (complete = 0 OR complete > 4);", vecCount)
-               || vecCount.empty() || vecCount[0].empty() || vecCount[0][0] != "0") {
-                return false;
-            }
-            fs::remove_all(pathOld, ec);
-            if(ec) {
-                fWriteLog(strPUID + " AGE  Could not remove " + pathOld.string() + ": " + ec.message() + ".", "/var/log/primal/primal.log");
-                return false;
-            }
-            lngRemoved++;
-            //The locations as prim_server stored them: the receiver's sent_dir as written in conf_rec, plus the folder.
-            std::set<std::string> setPaths = { pathOld.string(), (fs::path(rec[3]) / pathOld.filename()).string(), rec[3] + pathOld.filename().string() };
-            std::string strIn;
-            for(const std::string& strPath : setPaths) {
-                strIn += (strIn.empty() ? "'" : ", '") + fSqlEscape(mconnect, strPath) + "'";
-            }
-            for(const std::string& strQuery : {
-                    "UPDATE image SET ilocation = NULL WHERE puid = '" + strPUIDSql + "' AND servername = '" + strServer + "' AND ilocation IN (" + strIn + ");",
-                    "UPDATE send SET slocation = NULL WHERE puid = '" + strPUIDSql + "' AND servername = '" + strServer + "' AND slocation IN (" + strIn + ");" }) {
-                if(mysql_query(mconnect, strQuery.c_str()) != 0) {
-                    fWriteLog(strPUID + " AGE  SQL Error: " + std::string(mysql_error(mconnect)) + " Query: " + strQuery, "/var/log/primal/primal.log");
-                }
-            }
-            fWriteLog(strPUID + " AGE  Removed " + pathOld.string() + " (" + strReason + ").", "/var/log/primal/primal.log");
-            return true;
-        };
-        //Past the receiver's keep time.
-        std::vector<std::pair<time_t, fs::path>> vecLeft;
-        for(const auto& folder : vecFolders) {
-            if(do_shutdown) {
-                break;
-            }
-            if((tNow - folder.first) / 60 >= lngKeep && removeFolder(folder.second, "receiver " + strName + " keeps sent studies " + std::to_string(lngKeep) + " minutes")) {
-                continue;
-            }
-            vecLeft.push_back(folder);
+        if(!fQueryRows(mconnect, strFrom + " AND r.puid = '" + fSqlEscape(mconnect, gone.first) + "';", vecNow) || vecNow.empty() || vecNow[0][1] != gone.second
+           || lstat(gone.second.c_str(), &stInfo) == 0 || errno != ENOENT
+           || fScalar(mconnect, "SELECT COUNT(*) FROM send WHERE puid = '" + fSqlEscape(mconnect, gone.first) + "' AND servername = '" + strServer
+                                + "' AND (complete = 0 OR complete > 4);") != "0") {
+            continue;
         }
-        //Early pruning: while the sent folder's disk is disk_prune_pct full or more, the oldest of the rest go too
-        //(sent studies only: an archived one can be restored, and the error folder is never touched).
-        const int intPrune = g_intDiskPrunePct;
-        if(intPrune > 0) {
-            DiskInfo info = fDiskInfo(strSent);
-            if(info.bOK && info.intPct >= intPrune && !vecLeft.empty()) {
-                fWriteLog("AGE  " + info.strMount + " is " + std::to_string(info.intPct) + "% full, at or above disk_prune_pct (" + std::to_string(intPrune)
-                          + "%): removing receiver " + strName + "'s oldest sent studies early.", "/var/log/primal/primal.log");
-            }
-            for(const auto& folder : vecLeft) {
-                if(do_shutdown || !info.bOK || info.intPct < intPrune) {
-                    break;
-                }
-                if(removeFolder(folder.second, "early: " + info.strMount + " was " + std::to_string(info.intPct) + "% full, prune level " + std::to_string(intPrune) + "%")) {
-                    info = fDiskInfo(strSent);
-                }
-            }
-        }
-        if(lngRemoved > 0) {
-            fWriteLog("AGE  Receiver " + strName + ": removed " + std::to_string(lngRemoved) + " study folder(s) from " + strSent + ".", "/var/log/primal/primal.log");
-        }
+        fSetStatus(mconnect, gone.first, 'm');
+        fWriteLog(gone.first + " AGE  Its files should be in " + gone.second + ", but aren't: marked missing.", "/var/log/primal/primal.log");
     }
 }
 
@@ -9678,6 +9985,9 @@ int main(int argc, char* argv[]) {
     //usable one, or if it clashes with another server's registration.
     if(!fCheckServerName() || !fRegisterServer()) {
         return 1;
+    }
+    if(const int intExit = fCheckFolders()) {
+        return intExit;
     }
     //dcmdata needs its data dictionary (installed with DCMTK) to read files.
     if(!dcmDataDict.isDictionaryLoaded()) {

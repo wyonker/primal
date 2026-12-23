@@ -1,4 +1,4 @@
--- Version 1.15.00
+-- Version 1.16.00
 -- 2026-12-23
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
@@ -39,7 +39,14 @@ create table receive (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
     senderAET varchar(128),
 	callingAET varchar(32),
 	complete tinyint(1) not null DEFAULT 0,
+	-- The last step it finished, set before the study is moved on: '' receiving, r received, p processed, s sent
+	-- somewhere.  Or its files are gone: x purged, a purged with an archive copy, m missing, d deleted.
+	status char(1) not null default '',
+	move_error varchar(512),
+	move_retry tinyint(1) not null default 0,
 	primary key (puid, servername),
+	INDEX status (servername, status),
+	INDEX move_retry (move_retry),
 	INDEX startrec (tstartrec),
 	INDEX group_puid (group_puid, tstartrec),
 	INDEX studyID (studyID),
@@ -198,6 +205,7 @@ create table process (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
     tendproc datetime,
     perror int(1) DEFAULT 0,
 	complete tinyint(1) DEFAULT 0,
+	dests text,
 	primary key (puid, servername));
 create table send (id bigint(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	puid varchar(32) not null,
@@ -332,6 +340,8 @@ create table server (server_id int(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	first_seen datetime not null,
 	last_seen datetime,
 	active int(1) not null default 1,
+	start_error text,
+	start_error_at datetime,
 	primary key (servername),
 	unique key machine_id (machine_id));
 create table conf_rec (conf_rec_id bigint(20) UNSIGNED UNIQUE not null AUTO_INCREMENT,
@@ -356,6 +366,7 @@ create table conf_rec (conf_rec_id bigint(20) UNSIGNED UNIQUE not null AUTO_INCR
 	pass_through int(1) not null default 0,
 	ret_period int(10) not null default 4320,
 	active int(1) not null default 1,
+	new_dirs tinyint(1) not null default 1,
  	primary key (conf_rec_id));
 create table conf_proc (conf_proc_id int(10) UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	conf_rec_id bigint(20) UNSIGNED not null default 0,
@@ -433,7 +444,9 @@ create table user_columns	(user_id varchar(32) not null primary key,
 	Column17_Visible BOOLEAN not null default FALSE,
 	Column17_Order tinyint(4) not null default 17,
 	Column18_Visible BOOLEAN not null default FALSE,
-	Column18_Order tinyint(4) not null default 18);
+	Column18_Order tinyint(4) not null default 18,
+	Column19_Visible BOOLEAN not null default FALSE,
+	Column19_Order tinyint(4) not null default 19);
 create table ticket			(ticket_num INT(8) not null AUTO_INCREMENT PRIMARY key, 
 	destination varchar(64) not null, 
 	proc_id INT(8) not null);
@@ -442,7 +455,7 @@ create table procedure_matching	(procedure_id int(10) UNSIGNED UNIQUE not null A
 	study_description varchar(256),
 	body_part varchar(64)
 	);
-insert into user (loginid, login_sec_level, username, active, password, rec_sec) values('primal', '255', 'primal', '-1', 'cHJpbWFs', 'ALL');
+insert into user (loginid, login_sec_level, username, active, password, rec_sec) values('primal', '255', 'primal', '-1', 'cHJpbWFs', '');
 insert into page_columns (id, name, dorder) values(1, 'Start Receive', 1);
 insert into page_columns (id, name, dorder) values(2, 'Patient Name', 2);
 insert into page_columns (id, name, dorder) values(3, 'Patient ID', 3);
@@ -461,6 +474,7 @@ insert into page_columns (id, name, dorder) values(15, '# images sent', 15);
 insert into page_columns (id, name, dorder) values(16, 'PRIMAL ID', 16);
 insert into page_columns (id, name, dorder) values(17, 'Sender AET', 17);
 insert into page_columns (id, name, dorder) values(18, 'Case ID', 18);
+insert into page_columns (id, name, dorder) values(19, 'Status', 19);
 insert into locker (pproc, plock) values ('config_edit', '0');
 create index image_puid_indx on image(puid);
 create index series_modality on series(Modality);
@@ -472,7 +486,7 @@ insert into config (conf_name, conf_value) values ('disk_resume_pct', '90');
 insert into config (conf_name, conf_value) values ('disk_prune_pct', '80');
 insert into config (conf_name, conf_value) values ('disk_override', '0');
 insert into config (conf_name, conf_value) values ('audit_keep_years', '10');
-insert into config (conf_name, conf_value) values ('DBVER', '18');
+insert into config (conf_name, conf_value) values ('DBVER', '19');
 INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
 INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = '1', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;

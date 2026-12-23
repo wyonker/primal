@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.01.08
+	//Version 1.01.09
 	//2026-12-23
 	//Edit a user: login, security level, receiver access (from conf_rec; the old primal.conf is not used)
 	//and study-list columns.
@@ -187,6 +187,10 @@ if($_SERVER['REQUEST_METHOD'] == 'POST') {
 			$query .= " where loginid = " . fQ($_SESSION['orig_loginid']) . ";";
 			$result = $conn->query($query);
 			if($result) {
+				//Your own receiver access counts at once; other users' at their next login.
+				if(strcasecmp($_SESSION['orig_loginid'], (string)$_SESSION['loginid']) == 0) {
+					$_SESSION['rec_sec'] = $strRecAccess;
+				}
 				$arrNew = array('loginid' => $_POST['add_loginid'], 'login_sec_level' => (int)$_POST['add_login_sec_level'], 'username' => $_POST['add_user_name'],
 					'active' => (int)$_POST['add_active'], 'page_size' => (int)$_POST['add_page_size'], 'sec_bit' => $sec_bit,
 					'session_timeout' => (int)$_POST['add_session_timeout'], 'rec_sec' => $strRecAccess, 'ad_user' => (int)$_POST['add_ad_user']);
@@ -493,6 +497,9 @@ echo '</table><br>';
 echo '<br><br>';
 echo '<table border="1">';
 echo '<tr><td colspan="2"><p style="font-size:20px">Receiver Access</p></td></tr>';
+echo '<tr><td colspan="2" style="white-space:normal; text-align:left"><div style="width:0; min-width:100%"><small>The user sees studies and HL7'
+	. ' messages of the ticked receivers only; with none ticked, none.  This goes for primal too, and a new receiver has to be ticked for'
+	. ' each user who needs it.  Users get a change at their next login.</small></div></td></tr>';
 echo '<tr><th>Receiver</th><th>Visible</th></tr>';
 if (empty($arrReceivers)) {
 	echo '<tr><td colspan="2">No receivers are set up yet.</td></tr>';

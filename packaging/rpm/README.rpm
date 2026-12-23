@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.01.00, 2026-12-23
+Version 1.01.01, 2026-12-23
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -56,7 +56,8 @@ New server
      The page then asks for the server's name, the primal account's password and email address, whether
      to make the encryption key, and the AD settings.  Its last command shows the answers, asks for a
      yes, writes the settings and starts PRIMAL.  Until then nobody can log in.
-  5. Log in as primal and add receivers and destinations in Setup.  Their folders default to
+  5. Log in as primal and add receivers and destinations in Setup.  Then tick each receiver, under
+     Receiver Access on Edit User, for every user who may see its studies, primal too.  Folders default to
      /var/opt/primal.  The packages open no firewall ports: open each receiver's DICOM port:
        firewall-cmd --permanent --add-port=104/tcp
        firewall-cmd --reload

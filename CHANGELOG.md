@@ -43,6 +43,64 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 6.01.00 (2026-12-23)
+
+Receiver access is always given on purpose, for primal too, studies of deleted receivers are looked after, and each study
+has a status that shows where it stopped.
+
+- Study status: a new Status column in the study list, and a line on the study page (receive.status).
+  - r received, p processed, s sent to at least one destination.  It is written when the step is finished, before the
+    study is moved to the next folder.  So a study whose move failed (a full disk, say) can be told from one whose
+    step failed: it is shown in red, with the reason on its page.
+  - Try again on its page moves it and carries on from there, without processing it a second time.  Nothing retries by
+    itself.  Before, these studies stayed where they were for good.  The 5.05.00 cleanup that moved studies whose
+    sends had failed out of outbound every few minutes is gone too: the button does it.
+  - x purged, a purged with an archive copy, m missing.  They all behave the same.  d (deleted) is reserved.
+  - The folder a study was in stays on record when its files are removed.
+- A study whose files should be on the disk but aren't is marked missing when someone opens it, or by prim_server
+  within minutes.  Its page says so.
+- prim_server doesn't start when a folder an active receiver needs is missing (receive, processing, outbound, sent,
+  error, or the archive folder of an active destination).  primal.log and Server Overview (overview.php 1.01.02) list
+  the missing folders.  It doesn't try again by itself: click Start on Server Overview (or `systemctl start
+  prim_server`) once they are there.  It makes a receiver's folders only once, when the receiver is new.
+  Before, it made missing folders again, which could put studies on the wrong disk.
+- The retention routine works from the database (receive and image) instead of looking through the sent folders.
+  Folders PRIMAL has no record of are no longer removed.
+- "ALL" receiver access is gone.  Only the primal account was created with it, and no page could set it.  Every
+  user, primal included, sees studies and HL7 messages only of the receivers ticked for them under Receiver Access
+  on Edit User (functions.php 1.00.37, resend.php 1.05.04, tagedit.php 1.02.02, hl7.php 1.00.02).  A new receiver
+  has to be ticked for each user who needs it.
+- Deleted receivers:
+  - Only primal sees their studies and HL7 messages, whoever had access before, and the same goes for those with
+    receiver 0 (receiver not known).
+  - They are grey in the study list and the HL7 list, and on their own pages, and marked "deleted receiver".  The
+    receiver's number is the first part of the PRIMAL ID.
+  - prim_server (4.17.00) now removes their studies once they are older than the !Global! receiver's retention
+    period, or early when the disk reaches disk_prune_pct.  Before, they stayed on the disk for good.  Studies that
+    were never sent, and archive copies, are not removed.
+- The study page and an HL7 message's page show the receiver's number and name.
+- New Documentation page (docs.php 1.00.00), linked from Setup (setup.php 1.02.03).  It starts with receiver access,
+  deleted receivers and how long studies are kept.
+- Edit User (update_user.php 1.01.09) says how receiver access works.  Changing your own access counts at once;
+  other users get it at their next login.  README.rpm 1.01.01 mentions it too.
+- The study list says so when a user has no receivers (index.php 1.04.07).
+- The setup page's last step says to tick the first receiver for primal (newsetup.php 2.00.01).
+
+*Database* – step 19 (`db/019.sql`): clears "ALL" from users who had it; receive.status, move_error and move_retry (status
+worked out for the studies there are); process.dests; conf_rec.new_dirs; server.start_error; the Status column.
+
+*Upgrade notes*
+
+- **PRIMAL may not start after the upgrade until you make a folder.**  Older versions made some folders only when first
+  needed, so a receiver none of whose studies ever failed may have no error folder.  Server Overview and primal.log
+  give the `mkdir` command for all that are missing.  Mount the storage first, if that is why.  Then start PRIMAL.
+- After the upgrade primal sees no studies until its receivers are ticked: Setup, Edit User, primal, Receiver
+  Access.  The same goes for any other user who had "ALL".  To list them beforehand:
+  `mysql -e "SELECT loginid FROM primal.user WHERE rec_sec = 'ALL';"`
+- **Studies of receivers you deleted earlier are removed** within minutes of the upgrade, if they are older than the
+  !Global! receiver's retention period (Setup, Defaults; 4320 minutes, 3 days, unless changed).  To keep them, set it
+  to -1 before upgrading, or copy them elsewhere first.
+
 ## 6.00.00 (2026-12-23)
 
 A new server is set up from the packages alone, with a guided setup page.  install.bash is only needed to build

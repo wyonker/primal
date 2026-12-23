@@ -75,6 +75,11 @@ tr {
 	background: #F5F1E4;
 }
 
+/*Studies and HL7 messages whose receiver has been deleted (fReceiverGone); red cells stay red*/
+tr.gone, table.gone tr {
+	background: #b4b4b4;
+}
+
 /*Change tr based on hover, needs to find another solution for compatibility*/
 table {
 	padding: 0;

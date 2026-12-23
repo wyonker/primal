@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.01.01
+	//Version 1.01.02
 	//2026-12-23
 	//Server overview, for security level 254: prim_server's state (with Start, Stop and Restart), the DCMTK
 	//programs running, each receiver's storescp listener against its settings, the end of primal.log (with a link
@@ -521,6 +521,10 @@ if(!$bInstalled) {
 	}
 	if($strState == 'failed' && $arrStatus['Result'] != '') {
 		echo '<tr><th align="left">Reason</th><td>' . fOvH($arrStatus['Result']) . '</td></tr>';
+	}
+	$arrStart = ($strState == 'active') ? null : fOvRows("SELECT start_error, start_error_at FROM server WHERE servername = '$strServerQ' AND start_error IS NOT NULL;");
+	if(!empty($arrStart)) {
+		echo '<tr><th align="left">Did not start</th><td style="color:#c00; white-space:normal; max-width:50em">' . fOvH($arrStart[0]['start_error']) . '</td></tr>';
 	}
 	$strLastRec = fOvValue("SELECT MAX(tstartrec) FROM receive WHERE servername = '$strServerQ';");
 	$strLastSent = fOvValue("SELECT MAX(tendsend) FROM send WHERE servername = '$strServerQ' AND complete = 1 AND serror = 0;");

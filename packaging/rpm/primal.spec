@@ -1,4 +1,4 @@
-# Version 1.03.00
+# Version 1.03.01
 # 2026-12-23
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
@@ -240,6 +240,9 @@ exit 0
 %doc %{primal_root}/share/CHANGELOG.md
 
 %changelog
+* Wed Dec 23 2026 Will Yonker - %{primal_version}-1
+- prim_server also removes old studies of deleted receivers.  Documentation page.
+
 * Wed Dec 23 2026 Will Yonker - %{primal_version}-1
 - primal_setup, and a web setup page, set a new server up from the packages alone.
 

@@ -2,6 +2,8 @@
 # prim_server stops cleanly on SIGTERM: it stops its storescp listeners and lets each thread finish its
 # current step.  KillMode=mixed sends SIGTERM to prim_server only, so it can do that itself; anything still
 # running after TimeoutStopSec (longer than the 10-minute script-rule timeout) is killed.
+# It is started again by itself if it stops unexpectedly, but not when it refused to start because a receiver's folder
+# is missing (exit status 78): an administrator starts it once that is fixed.
 [Unit]
 Description=PRIMAL Server
 Wants=network-online.target
@@ -11,6 +13,7 @@ After=network-online.target mariadb.service
 ExecStart=/opt/primal/bin/prim_server
 Restart=always
 RestartSec=10
+RestartPreventExitStatus=78
 KillMode=mixed
 TimeoutStopSec=11min
 

@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.02.01
+	//Version 1.02.02
 	//2026-12-23
 	//Editing a study's DICOM tags.  An edit never changes the study it is made on: the prim_server that
 	//holds the study copies it under a new PRIMAL ID (an edited copy, receive.edit_of) and changes the copy
@@ -226,12 +226,10 @@ if(!empty($arrJust) && (int)$arrJust[0]['action'] == 2 && (int)$arrJust[0]['stat
 	fPage('<h3>The edited copy ' . fH($strPUID) . ' has been deleted.</h3><a href="index.php">Main Page</a>');
 }
 
-//The user's receivers.  A user limited to some gets the same answer for a study that isn't there.
-if(fUserReceivers() !== null) {
-	$arrRec = fRows("SELECT rec_id FROM receive WHERE puid = " . $strPUIDq . " LIMIT 1;");
-	if(empty($arrRec) || !fReceiverAllowed($arrRec[0]['rec_id'], $strPUID)) {
-		fPage('<h3>Error:  There is no study with PRIMAL ID ' . fH($strPUID) . ' that you have access to.</h3><a href="index.php">Main Page</a>');
-	}
+//The user's receivers.  The answer is the same for a study that isn't there.
+$arrRec = fRows("SELECT rec_id FROM receive WHERE puid = " . $strPUIDq . " LIMIT 1;");
+if(empty($arrRec) || !fReceiverAllowed($arrRec[0]['rec_id'], $strPUID)) {
+	fPage('<h3>Error:  There is no study with PRIMAL ID ' . fH($strPUID) . ' that you have access to.</h3><a href="index.php">Main Page</a>');
 }
 
 $arrStudy = fRows("SELECT r.servername, r.edit_of, r.anon_of, r.complete AS rcomplete, p.complete AS pcomplete, t.AccessionNum, a.pname, a.pid"
@@ -268,9 +266,9 @@ $strCant = '';
 $bArchived = false;
 if(!$bThisServer) {
 	$strCant = "This study's files are on " . fH($strServer) . ": open this page there to edit its tags.";
-} elseif(empty($arrImages) || $strLocation == '' || !is_dir($strLocation)) {
+} elseif(empty($arrImages) || ($strGone = fStudyFilesGone($strPUID, $strServer, $strLocation, true)) != '') {
 	$bArchived = fStudyArchived($strPUID);
-	$strCant = "This study's DICOM files are no longer stored" . ($bArchived ? "." : ", so its tags can't be edited.");
+	$strCant = "This study's DICOM files are " . (($strGone ?? '') == 'm' ? "missing" : "no longer stored") . ($bArchived ? "." : ", so its tags can't be edited.");
 } elseif($bEncrypted) {
 	$strCant = "This study's images are stored encrypted, so their tags can't be edited.";
 } elseif($bBusy) {

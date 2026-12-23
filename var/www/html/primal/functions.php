@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.36
+	//Version 1.00.37
 	//2026-12-23
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 18);
+define('PRIMAL_DBVER', 19);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.
@@ -61,33 +61,60 @@ function fRequireLevel($intLevel) {
 	}
 }
 //The receivers the logged-in user may see studies and HL7 messages of (user.rec_sec, Receiver Access on Edit User):
-//null for all of them ("ALL"), or their numbers (none: an empty array).
+//their numbers, or an empty array for none.  There is no "all receivers": each one is given on purpose, to primal
+//too.  What has no receiver any more, which nobody can be given, is for primal alone (fSeesOrphans): receiver 0,
+//recorded when the receiver isn't known, and receivers that have been deleted.
 function fUserReceivers() {
 	$strRecSec = trim((string)($_SESSION['rec_sec'] ?? ''));
-	if(strtoupper($strRecSec) == 'ALL') {
-		return null;
-	}
 	$arrRecIDs = array();
 	foreach(preg_split('/\s+/', $strRecSec, -1, PREG_SPLIT_NO_EMPTY) as $strID) {
 		if(ctype_digit($strID)) {
 			$arrRecIDs[] = (int)$strID;
 		}
 	}
-	return array_values(array_unique($arrRecIDs));
+	//Not those deleted since: their studies are for primal alone.
+	return array_values(array_intersect(array_unique($arrRecIDs), array_keys(fReceiverNames() ?? array())));
 }
-//The same as a condition on a query's receiver column, or '' for all receivers.
-function fReceiverWhere($strColumn) {
-	$arrRecIDs = fUserReceivers();
-	if($arrRecIDs === null) {
+function fSeesOrphans() {
+	return strcasecmp((string)($_SESSION['loginid'] ?? ''), 'primal') == 0;
+}
+//The receivers there are, number => name, read once a page; null when they can't be read.
+function fReceiverNames() {
+	global $conn;
+	static $arrNames = null;
+	if($arrNames === null && ($result = $conn->query('SELECT conf_rec_id, conf_name FROM conf_rec;')) instanceof mysqli_result) {
+		$arrNames = array();
+		while($row = $result->fetch_assoc()) {
+			$arrNames[(int)$row['conf_rec_id']] = (string)$row['conf_name'];
+		}
+	}
+	return $arrNames;
+}
+//"deleted receiver" (its number is in the PRIMAL ID) or, for 0, "receiver not known"; '' for a receiver that is there.
+//What this is said of is shown in grey (default.css, .gone).
+function fReceiverGone($varRec) {
+	$arrNames = fReceiverNames();
+	if($arrNames === null || $varRec === null || isset($arrNames[(int)$varRec])) {
 		return '';
 	}
-	return count($arrRecIDs) > 0 ? $strColumn . ' IN (' . implode(',', $arrRecIDs) . ')' : '1 = 0';
+	return (int)$varRec == 0 ? 'receiver not known' : 'deleted receiver';
 }
-//Whether the user may see something of receiver $varRec (null: its receiver isn't known, so only with "ALL").
+//For showing: "97 (CT1)", or what fReceiverGone says.
+function fReceiverLabel($intRec) {
+	$strGone = fReceiverGone($intRec);
+	$strName = (fReceiverNames() ?? array())[(int)$intRec] ?? '';
+	return $strGone !== '' ? $strGone : (int)$intRec . ($strName === '' ? '' : ' (' . $strName . ')');
+}
+//The same as a condition on a query's receiver column.
+function fReceiverWhere($strColumn) {
+	$arrRecIDs = fUserReceivers();
+	$strWhere = count($arrRecIDs) > 0 ? $strColumn . ' IN (' . implode(',', $arrRecIDs) . ')' : '1 = 0';
+	return fSeesOrphans() ? '(' . $strWhere . ' OR ' . $strColumn . ' NOT IN (SELECT conf_rec_id FROM conf_rec))' : $strWhere;
+}
+//Whether the user may see something of receiver $varRec (null: its receiver isn't known, so no).
 //A refusal goes in the audit log.
 function fReceiverAllowed($varRec, $strPUID) {
-	$arrRecIDs = fUserReceivers();
-	if($arrRecIDs === null || ($varRec !== null && in_array((int)$varRec, $arrRecIDs, true))) {
+	if($varRec !== null && (in_array((int)$varRec, fUserReceivers(), true) || (fSeesOrphans() && fReceiverGone($varRec) !== ''))) {
 		return true;
 	}
 	fAuditView('view_refused', $strPUID, 'receiver ' . ($varRec === null ? 'unknown' : (int)$varRec) . ' is not one of theirs');
@@ -294,7 +321,7 @@ function fAuditActions() {
 			'header_view' => 'Viewed DICOM tags', 'file_view' => 'Viewed a study file', 'search' => 'Searched studies',
 			'view_refused' => 'Refused: not their receiver', 'hl7_view' => 'Opened an HL7 message', 'hl7_list' => 'Listed HL7 messages', 'log_view' => 'Viewed a log', 'audit_view' => 'Viewed the audit log'),
 		'Studies' => array('resend' => 'Sent a study', 'reprocess' => 'Reprocessed a study', 'restore' => 'Restored from the archive',
-			'edit' => 'Edited DICOM tags', 'anonymize' => 'Anonymized a study', 'delete_copy' => 'Deleted an unsent copy'),
+			'move_retry' => 'Moved a stuck study on', 'edit' => 'Edited DICOM tags', 'anonymize' => 'Anonymized a study', 'delete_copy' => 'Deleted an unsent copy'),
 		'Logins' => array('login' => 'Logged in', 'login_failed' => 'Failed login', 'login_refused' => 'Login refused', 'logout' => 'Logged out',
 			'access_request' => 'Access request'),
 		'Administration' => array('user_add' => 'Added a user', 'user_change' => 'Changed a user', 'password' => 'Changed a password',
@@ -933,7 +960,90 @@ function fPrimServerControl($strAction) {
 //prim_server can bring that copy back (decrypting it if it is encrypted) into the receiver's sent folder
 //(archive_restore): a resend does it by itself; viewing or editing asks first.
 
-//Whether the study has an archive copy (a finished send to an Archive destination).
+//Where studies stand (receive.status), as $strGroup => array of studies, each array('letter', 'text', 'gone', 'stuck',
+//'error', 'retry').  $strWhere and $strGroup are SQL on receive AS r.  The letter is the last step the study
+//finished, and its folder says where it is: a study that finished a step and is still in the folder before the next
+//one is stuck (its move failed).
+function fStudyStates($strWhere, $strGroup = 'r.puid') {
+	global $conn;
+	$arrStates = array();
+	$result = $conn->query('SELECT ' . $strGroup . ' AS g, r.puid, r.status, r.complete AS rdone, r.rerror, r.edit_of, r.anon_of, r.move_error, r.move_retry,'
+		. ' p.complete AS pdone, p.perror, TIMESTAMPDIFF(SECOND, p.tendproc, NOW()) AS page, c.rec_dir, c.proc_dir, c.out_dir,'
+		. ' (SELECT i.ilocation FROM image AS i WHERE i.puid = r.puid AND i.servername = r.servername LIMIT 1) AS loc,'
+		. " (SELECT CONCAT_WS(',', COUNT(*), COALESCE(SUM(s.complete = 0 OR s.complete > 4), 0), COALESCE(SUM(s.complete = 2), 0),"
+		. ' COALESCE(TIMESTAMPDIFF(SECOND, MAX(s.tendsend), NOW()), 0)) FROM send AS s WHERE s.puid = r.puid AND s.servername = r.servername) AS sends'
+		. ' FROM receive AS r LEFT JOIN process AS p ON p.puid = r.puid AND p.servername = r.servername'
+		. ' LEFT JOIN conf_rec AS c ON c.conf_rec_id = r.rec_id WHERE ' . $strWhere . ' ORDER BY r.tstartrec, r.id');
+	$fDir = function($strDir) {
+		return rtrim(preg_replace('#/+#', '/', trim((string)$strDir)), '/');
+	};
+	while($result && ($row = $result->fetch_assoc())) {
+		list($intSends, $intWaiting, $intFailed, $intSentAge) = array_map('intval', explode(',', (string)$row['sends']));
+		$strIn = $fDir(dirname($fDir($row['loc'])));
+		$strAt = (string)$row['status'];
+		$bDone = (int)$row['pdone'] == 1;
+		$bCopy = (string)$row['edit_of'] != '' || (string)$row['anon_of'] != '';
+		$strStuck = '';
+		$bIn = function($strField) use ($row, $strIn, $fDir) {
+			return $strIn != '' && $strIn === $fDir($row[$strField]);
+		};
+		if($strAt == 'r' && (int)$row['rdone'] == 1 && $row['pdone'] === null && $bIn('rec_dir')) {
+			$strStuck = 'Finished receiving, but could not be moved to processing';
+		} elseif(($strAt == 'p' || $strAt == 's') && $bDone && $bIn('proc_dir')) {
+			$strStuck = 'Finished processing, but could not be moved to outbound';
+		} elseif(($strAt == 'p' || $strAt == 's') && $bIn('out_dir') && $intWaiting == 0
+			&& (($intSends > 0 && $intSentAge > 120) || ($intSends == 0 && $bDone && !$bCopy && (int)$row['page'] > 120))) {
+			$strStuck = ($strAt == 's') ? 'Sent, but could not be moved to the sent folder'
+				: ($intSends > 0 ? 'Every send failed, and it could not be moved to the error folder' : 'Nothing to send, but it could not be moved to the sent folder');
+		}
+		$strFailed = $intFailed > 0 ? ', ' . $intFailed . ' send' . ($intFailed == 1 ? '' : 's') . ' failed' : '';
+		$arrText = array('' => (int)$row['rdone'] == 0 ? 'Receiving' : 'Receiving failed',
+			'r' => (int)$row['perror'] ? 'Received, but processing failed' : ($row['pdone'] === null ? 'Received' : 'Received, being processed'),
+			'p' => $intWaiting > 0 ? 'Processed, waiting to be sent' . $strFailed : ($intSends > 0 ? 'Processed, but every send failed'
+				: ($bCopy ? 'Not sent yet' : ((int)$row['perror'] ? 'Processed, but queueing its sends failed' : 'Processed, not sent (no destinations)'))),
+			's' => 'Sent' . ($intWaiting > 0 ? ', ' . $intWaiting . ' more waiting' : '') . $strFailed,
+			'x' => 'Purged: its files were removed, and there is no archive copy', 'a' => 'Purged: its files were removed; it can be restored from the archive',
+			'm' => 'Missing: its files should be on the server, but are not', 'd' => 'Deleted');
+		$arrStates[$row['g']][] = array('letter' => $strAt, 'text' => $strStuck != '' ? $strStuck : ($arrText[$strAt] ?? $strAt),
+			'gone' => fStatusGone($strAt), 'stuck' => $strStuck != '', 'error' => (string)$row['move_error'], 'retry' => (int)$row['move_retry'] == 1);
+	}
+	return $arrStates;
+}
+//Whether a receive.status says the study's files aren't on its server: x, a, m and d all behave the same.
+function fStatusGone($strStatus) {
+	return in_array((string)$strStatus, array('x', 'a', 'm', 'd'), true);
+}
+//Whether the study's files are where they should be: '' they are, or a status they aren't (x, a, m, d).  A study whose
+//folder isn't there is marked missing (m), whatever the reason.
+//Another server's folders can't be checked from here: its status is taken as it is.
+function fStudyFilesGone($strPUID, $strServer, $strLocation, $bThisServer) {
+	global $conn;
+	$strWhere = " WHERE r.puid = '" . $conn->real_escape_string($strPUID) . "' AND r.servername = '" . $conn->real_escape_string($strServer) . "'";
+	$fNow = function() use ($conn, $strWhere) {
+		$result = $conn->query('SELECT r.status, (SELECT i.ilocation FROM image AS i WHERE i.puid = r.puid AND i.servername = r.servername LIMIT 1) AS loc FROM receive AS r' . $strWhere . ' LIMIT 1;');
+		return $result ? ($result->fetch_assoc() ?? array()) : array();
+	};
+	$strStatus = (string)($fNow()['status'] ?? '');
+	if(fStatusGone($strStatus)) {
+		return $strStatus;
+	}
+	if($strLocation == '') {
+		return 'x';
+	}
+	if(!$bThisServer || is_dir($strLocation)) {
+		return '';
+	}
+	//Not there.  Looked at again after a moment, in case prim_server is just moving it.
+	sleep(1);
+	clearstatcache();
+	$arrNow = $fNow();
+	if(($arrNow['loc'] ?? '') !== $strLocation || is_dir($strLocation)) {
+		return '';   //It was just moved.
+	}
+	$conn->query("UPDATE receive AS r SET r.status = 'm'" . $strWhere . " AND r.status = '" . $conn->real_escape_string((string)($arrNow['status'] ?? '')) . "' AND r.complete = 1;");
+	return 'm';
+}
+//Whether the study was sent to an Archive destination, so there is a copy to restore.
 function fStudyArchived($strPUID) {
 	global $conn;
 	try {

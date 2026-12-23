@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 2.00.00
+	//Version 2.00.01
 	//2026-12-23
 	//Written by Will Yonker
 	//The guided setup of a new server, after its packages are installed.  config.php sends here while it still has the
@@ -410,7 +410,8 @@ if($intStep == 1) {
 		echo '<p>There is no encryption key yet: sends to Archive destinations fail until <code>sudo ' . NS_TOOL . ' key</code> makes one.</p>';
 	}
 	echo '<p>When it says PRIMAL is set up, click Next and log in as <b>primal</b> with the password you chose.  Setup opens: add your first'
-		. ' receiver there with the + button, then its destinations.  A receiver\'s DICOM port also has to be open in the firewall, for example:</p>';
+		. ' receiver there with the + button, then its destinations.  Then open primal under Edit User and tick the receiver under Receiver'
+		. ' Access: nobody, primal included, sees a receiver\'s studies until it is ticked for them.  A receiver\'s DICOM port also has to be open in the firewall, for example:</p>';
 	echo fNsCommand('sudo firewall-cmd --permanent --add-port=104/tcp && sudo firewall-cmd --reload');
 	$_SESSION['setup_first'] = 1;
 	echo '<p class="nav">' . $strBack . '<a class="button" href="login.php">Next</a></p>';

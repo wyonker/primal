@@ -1,13 +1,13 @@
 <?php
 	//License GPLv3
-	//Version 1.04.06
+	//Version 1.04.07
 	//2026-12-23
 	//The study list: one line per study and destination it was sent to (a study not sent yet has one line).
 	//A study is a group of receives (receive.group_puid): a sender that sends each series of a study in its
 	//own association makes one receive (PUID) per series, and prim_server puts those of one study that arrive
 	//close together (config study_group_minutes) in one group.  index.php?g=<group> lists the group's receives
 	//one by one, with every send of each.
-	//Studies are limited to the receivers in the user's rec_sec ("ALL" for every receiver).
+	//Studies are limited to the receivers in the user's rec_sec (Receiver Access on Edit User).
 	session_start();
 	header("Expires: Mon, 20 Dec 1998 01:00:00 GMT");
 	header("Last-Modified: " . gmdate("D, d M Y H:i:s") . " GMT");
@@ -293,18 +293,14 @@ $intPageSize = fPageSize($_SESSION['page_size'] ?? '');
 $intPage = (isset($_GET['p']) && ctype_digit((string)$_GET['p'])) ? (int)$_GET['p'] : 0;
 
 //Where: the user's receivers, then the filters.  A value with % is matched with LIKE.
-$arrWhere = array();
-$strRecWhere = fReceiverWhere('r.rec_id');
-if($strRecWhere !== '') {
-	$arrWhere[] = $strRecWhere;
-}
+$arrWhere = array(fReceiverWhere('r.rec_id'));
 $studies = array();
 $intTotal = 0;
 $intPages = 1;
 if($strGroupView !== '') {
 	//One group's receives, oldest first, one line per receive and send (every send, resends included).
 	$arrWhere[] = GROUP_SQL . ' = ' . fQ($strGroupView);
-	$strQuery = 'SELECT r.puid, 1 AS parts, r.tstartrec, r.tendrec, r.rec_images, r.rerror, r.senderAET, r.reprocess_of, a.pname, a.pid, a.dob AS pdob,'
+	$strQuery = 'SELECT r.puid, r.rec_id, 1 AS parts, r.tstartrec, r.tendrec, r.rec_images, r.rerror, r.senderAET, r.reprocess_of, a.pname, a.pid, a.dob AS pdob,'
 		. ' p.tstartproc, p.tendproc, p.perror, s.tdest, s.tstartsend, s.tendsend, s.timages, s.serror,'
 		. ' t.AccessionNum AS paccn, t.StudyDate AS sdatetime,'
 		. ' ' . MAIN_MOD_SQL . " AS pmod, (SELECT COUNT(DISTINCT e.Modality) FROM series AS e WHERE e.puid = r.puid AND e.Modality <> '') AS pmods"
@@ -370,6 +366,7 @@ if($strGroupView !== '') {
 		$arrSummary = array();
 		$result = $conn->query('SELECT ' . GROUP_SQL . ' AS gpuid, COUNT(*) AS parts, MIN(r.tstartrec) AS tstartrec,'
 			. ' SUBSTRING_INDEX(GROUP_CONCAT(r.puid ORDER BY r.tstartrec, r.id), \',\', 1) AS puid,'
+			. ' SUBSTRING_INDEX(GROUP_CONCAT(r.rec_id ORDER BY r.tstartrec, r.id), \',\', 1) AS rec_id,'
 			. ' IF(SUM(r.tendrec IS NULL) > 0, NULL, MAX(r.tendrec)) AS tendrec, SUM(r.rec_images) AS rec_images, MAX(r.rerror) AS rerror,'
 			. " GROUP_CONCAT(DISTINCT r.senderAET ORDER BY r.senderAET SEPARATOR ' ') AS senderAET,"
 			. ' MIN(a.pname) AS pname, MIN(a.pid) AS pid, MIN(a.dob) AS pdob, MIN(t.AccessionNum) AS paccn, MIN(t.StudyDate) AS sdatetime,'
@@ -422,6 +419,15 @@ if($strGroupView !== '') {
 				}
 			}
 		}
+	}
+}
+
+//Where each study stands (the Status column): per receive on a group's page, else over all of its receives.
+if(count($studies) > 0) {
+	$bPerGroup = ($strGroupView === '');
+	$arrStates = fStudyStates($bPerGroup ? $strIn : implode(' AND ', $arrWhere), $bPerGroup ? GROUP_SQL : 'r.puid');
+	foreach($studies as $intRow => $arrStudy) {
+		$studies[$intRow]['states'] = $arrStates[$bPerGroup ? $arrStudy['gpuid'] : $arrStudy['puid']] ?? array();
 	}
 }
 
@@ -484,7 +490,7 @@ foreach($arrShown as $intID => $intOrder) {
 }
 echo '</tr>';
 foreach($studies as $arrStudy) {
-	echo '<tr>';
+	echo fReceiverGone($arrStudy['rec_id']) !== '' ? '<tr class="gone">' : '<tr>';
 	foreach($arrShown as $intID => $intOrder) {
 		Show_Cell($intID, $arrStudy, $strGroupView === '');
 	}
@@ -512,6 +518,10 @@ if($intPages > 1) {
 		echo $fLink($intPage + 1, '&gt;&gt;');
 	}
 	echo $fLink($intPages - 1, 'Last');
+}
+if(count(fUserReceivers()) == 0) {
+	echo '<div>You don\'t have access to any receiver yet.  ' . ((int)$_SESSION['login_sec_level'] >= 250
+		? 'Tick receivers under Receiver Access on Edit User, in Setup.' : 'An administrator can give you access; then log in again.') . '</div><br>';
 }
 if(isset($err_msg)) {
 	echo '<div style="color:#FF0000;">' . fH($err_msg) . '</div><br>';
@@ -654,7 +664,8 @@ function Show_Header($intID, $intSortColumn, $intSortAsc, $intPage, $bList) {
 		14 => array('End Send Date', -1),
 		15 => array('#<br>images<br>sent', -1),
 		16 => array('PRIMAL ID', -1),
-		17 => array('Sender<br>AET', 10));
+		17 => array('Sender<br>AET', 10),
+		19 => array('Status', -1));
 	if(!isset($arrHeaders[$intID])) {
 		return;
 	}
@@ -672,6 +683,20 @@ function Show_Header($intID, $intSortColumn, $intSortAsc, $intPage, $bList) {
 //A cell: red when the step it belongs to (receive, process or send) failed.  In the study list ($bList), a study
 //received in several parts (receives) says so, and links to its own page, which lists them.
 function Show_Cell($intID, $arrStudy, $bList) {
+	if($intID == 19) {
+		//The status letters of its receives (receive.status), explained on hover; red when one couldn't be moved on.
+		$arrLetters = array();
+		$arrTexts = array();
+		$bStuck = false;
+		foreach($arrStudy['states'] ?? array() as $state) {
+			$arrLetters[$state['letter']] = ($state['letter'] === '' && count($arrStudy['states']) > 1) ? '-' : fH($state['letter']);
+			$arrTexts[$state['text']] = $state['text'];
+			$bStuck = $bStuck || $state['stuck'];
+		}
+		echo '<td align="center" title="' . fH(implode("\n", $arrTexts)) . '"' . ($bStuck ? ' bgcolor="#FF0000"><font color="#FFFFFF">' . implode(' ', $arrLetters) . '</font>'
+			: '>' . implode(' ', $arrLetters)) . '</td>';
+		return;
+	}
 	//Column id => array(field, error field)
 	$arrCells = array(1 => array('tstartrec', 'rerror'), 2 => array('pname', ''), 3 => array('pid', ''), 4 => array('paccn', ''),
 		5 => array('pdob', ''), 6 => array('pmod', ''), 7 => array('sdatetime', ''), 8 => array('tendrec', 'rerror'),
@@ -694,6 +719,9 @@ function Show_Cell($intID, $arrStudy, $bList) {
 		if(!empty($arrStudy['reprocess_of'])) {
 			//A reprocess (resend.php): a copy of another receive, processed and sent again.
 			$strValue .= '<br><small title="Reprocessed from ' . fH($arrStudy['reprocess_of']) . '">reprocessed</small>';
+		}
+		if(($strGone = fReceiverGone($arrStudy['rec_id'])) !== '') {
+			$strValue .= '<br><small>' . $strGone . '</small>';
 		}
 	} elseif($bList && $intParts > 1 && ($intID == 9 || $intID == 16)) {
 		$strValue .= '<br><small><a href="' . fH($strGroupLink) . '">' . $intParts . ' parts</a></small>';

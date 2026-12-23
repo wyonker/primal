@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.02.02
+	//Version 1.02.03
 	//2026-12-23
     session_start();
     header( "Expires: Mon, 20 Dec 1998 01:00:00 GMT" );
@@ -568,6 +568,7 @@ if((int)($_SESSION['login_sec_level'] ?? 0) >= 254) {
 	echo '<H3><a href="logs.php">Logs</a></H3>';
 	echo '<H3><a href="setup_key.php">Encryption Key (where it is, moving it to a key server)</a></H3>';
 }
+echo '<H3><a href="docs.php">Documentation</a></H3>';
 echo '<H3><a href="changelog.php">Change Log (what changed in each version)</a></H3>';
 
 if((!isset($_GET['rec'])) && (!isset($_GET['rule'])) && (!isset($_GET['dest']))) {

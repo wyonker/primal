@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.00.01
+	//Version 1.00.02
 	//2026-12-23
 	//HL7 Messages: the messages HL7 receivers (receiver type 3) have taken in.  An HL7 engine writes each
 	//message to mirth_primal.hl7_msg on the receiver's server; prim_server gives it a PRIMAL ID, runs the
@@ -49,8 +49,7 @@ function fHl7Name($strName) {
 
 //The HL7 receivers the user may see, by number.
 $arrRecs = [];
-$strRecWhere = fReceiverWhere('conf_rec_id');
-foreach(fRows("SELECT conf_rec_id, conf_name, conf_server FROM conf_rec WHERE rec_type = '3'" . ($strRecWhere !== '' ? " AND " . $strRecWhere : "") . " ORDER BY conf_rec_id;") as $row) {
+foreach(fRows("SELECT conf_rec_id, conf_name, conf_server FROM conf_rec WHERE rec_type = '3' AND " . fReceiverWhere('conf_rec_id') . " ORDER BY conf_rec_id;") as $row) {
 	$arrRecs[(int)$row['conf_rec_id']] = $row;
 }
 
@@ -83,12 +82,12 @@ if($strPUID != '') {
 		fAuditView('hl7_view', $msg['puid'], 'control ID ' . $msg['control_id'], (string)$msg['pid']);
 		$intRec = (int)$msg['rec_id'];
 		$arrInfo = [
-			"PRIMAL ID" => $msg['puid'], "Receiver" => $intRec . (isset($arrRecs[$intRec]) ? ' (' . $arrRecs[$intRec]['conf_name'] . ')' : ''),
+			"PRIMAL ID" => $msg['puid'], "Receiver" => fReceiverLabel($intRec),
 			"Server" => $msg['servername'], "Arrived" => $msg['tarrive'], "Processed" => $msg['tprocessed'],
 			"Message Type (MSH-9)" => $msg['msg_type'], "Control ID (MSH-10)" => $msg['control_id'], "Order Control (ORC-1)" => $msg['order_control'],
 			"Patient ID (PID-3.1)" => $msg['pid'], "Patient Name (PID-5)" => fHl7Name($msg['pname']), "Procedure (OBR-4)" => $msg['procedure_text'],
 			"Status" => ((int)$msg['perror'] ? 'Error: ' . $msg['error'] : 'Done'), "Inbox ID (mirth_primal.hl7_msg)" => $msg['inbox_id']];
-		echo '<table border="1">';
+		echo '<table border="1"' . (fReceiverGone($intRec) !== '' ? ' class="gone"' : '') . '>';
 		foreach($arrInfo as $strLabel => $strValue) {
 			echo '<tr><td>' . fH($strLabel) . '</td><td align="left">' . fH($strValue) . '</td></tr>';
 		}
@@ -102,11 +101,7 @@ if($strPUID != '') {
 	//The list: newest first, optionally one receiver's and matching a search.
 	$intRecFilter = (isset($_GET['rec']) && ctype_digit((string)$_GET['rec'])) ? (int)$_GET['rec'] : 0;
 	$strSearch = trim((string)($_GET['q'] ?? ''));
-	$arrWhere = [];
-	$strRecWhere = fReceiverWhere('rec_id');
-	if($strRecWhere !== '') {
-		$arrWhere[] = $strRecWhere;
-	}
+	$arrWhere = [fReceiverWhere('rec_id')];
 	if($intRecFilter > 0) {
 		$arrWhere[] = "rec_id = " . $intRecFilter;
 	}
@@ -116,12 +111,12 @@ if($strPUID != '') {
 			. " OR procedure_text LIKE " . $strLike . " OR puid LIKE " . $strLike . ")";
 	}
 	$arrList = fRows("SELECT puid, rec_id, tarrive, tprocessed, msg_type, control_id, order_control, pid, pname, procedure_text, perror, error FROM hl7msg"
-		. (empty($arrWhere) ? '' : ' WHERE ' . implode(' AND ', $arrWhere)) . " ORDER BY tprocessed DESC, id DESC LIMIT 200;");
+		. ' WHERE ' . implode(' AND ', $arrWhere) . " ORDER BY tprocessed DESC, id DESC LIMIT 200;");
 
 	fAuditView('hl7_list', '', $strSearch != '' ? 'search "' . $strSearch . '"' : '');
 	echo '<H3>HL7 Messages</H3>';
 	if(empty($arrRecs)) {
-		echo ($strRecWhere !== '' ? 'There are no HL7 receivers you have access to.' : 'There are no HL7 receivers.  Add one in System Setup with Receiver Type HL7.') . '<br><br>';
+		echo 'There are no HL7 receivers you have access to.<br><br>';
 	}
 	echo '<form method="get" action="hl7.php">Receiver: <select name="rec"><option value="0">All</option>';
 	foreach($arrRecs as $intRec => $row) {
@@ -136,7 +131,9 @@ if($strPUID != '') {
 	}
 	foreach($arrList as $row) {
 		$bError = (int)$row['perror'] == 1;
-		echo '<tr><td>' . fH($row['tprocessed']) . '</td><td>' . fH($row['tarrive']) . '</td><td>' . (int)$row['rec_id'] . '</td>'
+		$strGone = fReceiverGone($row['rec_id']);
+		echo ($strGone !== '' ? '<tr class="gone">' : '<tr>') . '<td>' . fH($row['tprocessed']) . '</td><td>' . fH($row['tarrive']) . '</td><td>'
+			. ($strGone !== '' ? $strGone : (int)$row['rec_id']) . '</td>'
 			. '<td><a href="hl7.php?p=' . urlencode($row['puid']) . '">' . fH($row['puid']) . '</a></td><td>' . fH($row['msg_type']) . '</td>'
 			. '<td>' . fH($row['order_control']) . '</td><td>' . fH($row['pid']) . '</td><td>' . fH(fHl7Name($row['pname'])) . '</td>'
 			. '<td>' . fH($row['procedure_text']) . '</td>'
