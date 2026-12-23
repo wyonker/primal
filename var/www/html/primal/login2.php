@@ -1,6 +1,6 @@
 <?php
     //License GPLv3
-	//Version 1.03.00
+	//Version 1.03.01
 	//2026-12-23
 	//Written by Will Yonker
 	//The login form's target (login.php).  Every login needs an account in the user table, which holds its
@@ -29,6 +29,11 @@
 	$password_entered = (string)($_POST['password'] ?? '');
 	$bAD = isset($_POST['cbLDAP']);
 
+if(fSetupPending()) {
+	//Not set up yet: no logins, with the default password least of all.
+	header('Location: newsetup.php');
+	exit();
+}
 //Back to the login page with message $intRetry (login.php).
 function fLoginBack($intRetry) {
 	$_SESSION['retry'] = $intRetry;
@@ -264,5 +269,8 @@ if($intActive == -1) {
 }
 write_to_log(($bAD ? "AD user " : "User ") . $row['loginid'] . " logged in with security level " . $row['login_sec_level'] . ".");
 check_db_version();
-header("location: " . (empty($_SESSION['need_email']) ? "index.php" : "primal_email.php"));
+//Straight from the setup page: on to Setup, to add the first receiver.
+$bSetupFirst = !empty($_SESSION['setup_first']) && (int)$row['login_sec_level'] >= PRIMAL_SETUP_LEVEL;
+unset($_SESSION['setup_first'], $_SESSION['ns']);
+header("location: " . (!empty($_SESSION['need_email']) ? "primal_email.php" : ($bSetupFirst ? "setup.php" : "index.php")));
 ?>

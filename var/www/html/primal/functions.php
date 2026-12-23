@@ -1,11 +1,11 @@
 <?php
 	// License GPLv3
-	//Version 1.00.35
+	//Version 1.00.36
 	//2026-12-23
 
 //The database layout (DBVER) these pages are written for.  Raise it together with DBVER in install.sql
 //whenever a db/NNN.sql step is added (see CHANGELOG.md); Check_DB_Version compares the database with it.
-define('PRIMAL_DBVER', 17);
+define('PRIMAL_DBVER', 18);
 
 //The pages talk to MariaDB in UTF-8, as the tables are (utf8mb4, database step 5) and as the pages are
 //served.  Set here, not in config.php, which each server keeps as it is on upgrade.
@@ -32,6 +32,18 @@ function fPrimalServerName() {
 		return $arrMatch[1];
 	}
 	return gethostname();
+}
+
+//Whether this server is still being set up (newsetup.php): config row setup_code, which primal_setup makes with a new
+//database and removes at the end.  Until then nobody can log in: primal still has the default password.
+function fSetupPending() {
+	global $conn;
+	try {
+		$result = $conn->query("SELECT 1 FROM config WHERE conf_name = 'setup_code' LIMIT 1;");
+		return $result instanceof mysqli_result && $result->num_rows > 0;
+	} catch(Throwable $e) {
+		return false;
+	}
 }
 
 //----- Shared by every page: access, headers, form tokens.
@@ -900,7 +912,7 @@ function fPrimServerControl($strAction) {
 	if($intRet != 0) {
 		$strError = trim(implode("\n", $arrOut));
 		if(strpos($strError, 'password') !== false || strpos($strError, 'not allowed') !== false) {
-			$strError .= "\nThe web server isn't allowed to control prim_server.  Re-run install.bash, or check /etc/sudoers.d/primal.";
+			$strError .= "\nThe web server isn't allowed to control prim_server.  Check /etc/sudoers.d/primal (from the primal-web package).";
 		} elseif(strpos($strError, 'PAM') !== false || strpos($strError, 'Permission denied') !== false) {
 			$strError .= "\nSELinux may be blocking it: as root, run /opt/primal/bin/primal_selinux.";
 		}

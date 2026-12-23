@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-	//Version 1.00.01
+	//Version 1.00.02
 	//2026-12-23
 	//The encryption key (security level 254): where the master key that encrypts archived studies is, and
 	//moving it to a key server (another server's MariaDB) and back.  The page only queues requests
@@ -136,7 +136,7 @@ if($bRemote) {
 	echo '<tr><th align="left">Key</th><td>In this server\'s database (primal.config, row MK)</td></tr>';
 } else {
 	echo '<tr><td><b style="color:#c00">There is no encryption key yet.</b>  Archive sends fail (and retry) until there is one.<br>'
-		. 'Run install.bash again and answer yes when it offers to make one.</td></tr>';
+		. 'To make one, run on this server:  <code>sudo /opt/primal/bin/primal_setup key</code></td></tr>';
 }
 echo '</table>';
 
@@ -193,8 +193,8 @@ if($bRemote) {
 		. ' onclick="return confirm(\'Move the encryption key back to this server?\');">Move the key back</button></p></form>';
 }
 echo '<p class="keynote">Keep an offline copy of the key (printed and locked away, or on an encrypted USB stick at another site).  '
-	. 'If the key is lost, the archive copies can\'t be decrypted.  As root on the server that holds it, '
-	. 'install.bash\'s key step says how to show it.</p>';
+	. 'If the key is lost, the archive copies can\'t be decrypted.  To show it, on the server that holds it (for this server\'s database): '
+	. '<code>sudo mysql -N -e "SELECT conf_value FROM primal.config WHERE conf_name = \'MK\';"</code></p>';
 
 Display_Footer();
 echo '</BODY></HTML>';

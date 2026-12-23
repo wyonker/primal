@@ -1,7 +1,7 @@
 <?php
 	//License GPLv3
-    //Version 1.02.01
-    //2026-12-21
+    //Version 1.02.02
+    //2026-12-23
     //Written by Will Yonker
     
     session_start();
@@ -10,7 +10,7 @@
     header( "Cache-Control: no-cache, must-revalidate" );
     header( "Pragma: no-cache" );
 	date_default_timezone_set('America/New_York');
-    //The web pages do not write config.php: install.bash sets up its database login.
+    //The web pages do not write config.php: primal_setup sets up its database login.
 echo '<!DOCTYPE html>';
 echo '<HTML>';
 echo '<HEAD>';
@@ -25,8 +25,8 @@ if(isset($_GET['e'])) {
         echo '<H1>PRIMAL Web Interface</H1>';
         echo '<BR>';
         echo '<h2>ERROR:  Unable to connect to the database with the login in config.php.</h2>';
-        echo '<h3>To fix the login, run install.bash as root on the PRIMAL server, from the PRIMAL source folder.  It keeps what works and gives the login in config.php access, or sets one up:</h3>';
-        echo '<pre>sudo ./install.bash</pre>';
+        echo '<h3>To fix the login, run this on the PRIMAL server.  It keeps what works and gives the login in config.php access, or sets one up:</h3>';
+        echo '<pre>sudo /opt/primal/bin/primal_setup</pre>';
         echo '<h3>Or fix $DBUser, $DBPass and $DBName in /etc/primal/config.php by hand.  Also check that MariaDB is running and the login is not locked.  Then <a href="index.php">try again</a>.</h3>';
         echo '</BODY>';
         echo '</HTML>';

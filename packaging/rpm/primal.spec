@@ -1,4 +1,4 @@
-# Version 1.02.00
+# Version 1.03.00
 # 2026-12-23
 # PRIMAL: primal-server (prim_server, its scripts, service and folders) and primal-web (the web pages).
 # Built from a source tarball made by build_rpms.bash; Version comes from etc/primal/primal.version.
@@ -103,6 +103,8 @@ install -d -m 0755 %{buildroot}%{primal_root}/share/db
 install -m 0644 home/dicom/install/db/*.sql %{buildroot}%{primal_root}/share/db/
 install -D -m 0755 home/dicom/install/primal_db.bash %{buildroot}%{primal_root}/bin/primal_db
 install -D -m 0755 packaging/rpm/primal_selinux %{buildroot}%{primal_root}/bin/primal_selinux
+# Sets a new server up (with the web setup page), or brings one up to date after an upgrade.
+install -D -m 0755 packaging/rpm/primal_setup %{buildroot}%{primal_root}/bin/primal_setup
 install -D -m 0644 packaging/rpm/README.rpm %{buildroot}%{primal_root}/share/README.rpm
 install -D -m 0644 packaging/rpm/prim_server.service %{buildroot}%{_unitdir}/prim_server.service
 install -D -m 0640 etc/primal/primal.db %{buildroot}%{_sysconfdir}/primal/primal.db
@@ -207,6 +209,7 @@ exit 0
 %{primal_root}/share/db
 %{primal_root}/bin/primal_db
 %{primal_root}/bin/primal_selinux
+%{primal_root}/bin/primal_setup
 %doc %{primal_root}/share/README.rpm
 %{_unitdir}/prim_server.service
 %dir %{_sysconfdir}/primal
@@ -237,6 +240,9 @@ exit 0
 %doc %{primal_root}/share/CHANGELOG.md
 
 %changelog
+* Wed Dec 23 2026 Will Yonker - %{primal_version}-1
+- primal_setup, and a web setup page, set a new server up from the packages alone.
+
 * Wed Dec 23 2026 Will Yonker - %{primal_version}-1
 - primal-web requires mod_ssl.  /var/log/primal is readable only by root and the primal group.
 

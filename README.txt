@@ -1,42 +1,20 @@
 Installation:
 
-This installation script has been updated for RHEL 8.  I tried to maintain CentOS 7 compatability but I'm not all that sure how successful that was.
+PRIMAL runs on RHEL, AlmaLinux and Rocky Linux 9 and 10.
 
 Hardware Requirements:
 4 CPU cores
 8GB RAM
-30GB hard disk
+30GB hard disk (encrypted), plus room for the studies
 
-* Install RHEL 8
-* Select web server
-* Log in as root
-* vim /etc/hostname
-  Be sure to set the fully qualified name.
-  If you are using multiple nodes, each hostname MUST be unique
-  It would be best if every node could resolve and reach every other node
-  At a minimum, the node you plan to use the web interface on MUST be 
-     able to resolve and reach each node on port 80 and 443
-  Reusing hostnames may cause issues.
-* Download the latest PRIMAL package to /tmp
-* cd /opt
-* mkdir primal
-* mv primal*.tar.xz primal/
-* cd primal
-* tar -xvf primal*.tar.xz
-* sudo ./install.bash
-* sudo vim /etc/primal/primal.conf
-     This configuration should start 2 receivers.  Each with very different
-     setups.  Configuration options are well documented in the file. 
-* cd /home/dicom
-* sudo ./startup.bash start ALL
+* Give the server its full name (hostnamectl set-hostname <name>)
+* Install the three PRIMAL packages with dnf, and start the web server:
+     sudo dnf install ./primal-*.rpm mariadb-server
+     sudo systemctl enable --now httpd php-fpm
+* Open https://<server>/primal/ and follow the setup page.  It shows the commands to run.
 
-That should be all that is required to recieve, modify and send DICOM files.
-
-The web interface can be accessed from:
-
-http://localhost/primal/index.php
-Username:  primal
-Password:  primal
+The whole description, and how to build the packages, is in packaging/rpm/README.rpm.
+To build and install from this source instead:  sudo ./install.bash
 
 Additionally there is a restful API that can be accssed at:
 

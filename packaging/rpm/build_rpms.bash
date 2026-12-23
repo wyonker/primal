@@ -1,6 +1,6 @@
 #!/bin/bash
-#Version 1.00.08
-#2026-12-21
+#Version 1.00.09
+#2026-12-23
 # Author:  Will Yonker
 # License GPLv3
 #
@@ -131,7 +131,7 @@ FILES="LICENSE CHANGELOG.md etc/primal/primal.db etc/primal/primal.version etc/p
 	home/dicom/install/install.sql home/dicom/install/db home/dicom/install/primal_db.bash var/www/html/primal
 	packaging/rpm/prim_server.service packaging/rpm/primal.sudoers packaging/rpm/primal.logrotate
 	packaging/rpm/primal-profile.sh packaging/rpm/primal-httpd.conf packaging/rpm/README.rpm
-	packaging/rpm/primal_selinux packaging/rpm/prim_service_web"
+	packaging/rpm/primal_selinux packaging/rpm/primal_setup packaging/rpm/prim_service_web"
 (cd "$REPO" && tar -czf "$TOP/SOURCES/primal-$VERSION.tar.gz" --transform "s,^,primal-$VERSION/," $FILES)
 cp "$HERE/primal-dcmtk.spec" "$TOP/SPECS/"
 #mock rebuilds from the source RPM, so the version goes into the spec itself.

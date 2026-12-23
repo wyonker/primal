@@ -1,5 +1,5 @@
 PRIMAL from RPM packages
-Version 1.00.11, 2026-12-23
+Version 1.01.00, 2026-12-23
 
 Packages
   primal-dcmtk   DCMTK 3.7.1 in /opt/primal (bin, lib64, etc/dcmtk, share).  Private to PRIMAL.
@@ -36,43 +36,44 @@ Building the RPMs
   install.bash (in the top folder) does all of this on the server it runs on: it installs the build
   requirements, asks for the DCMTK source (or first whether to keep an installed primal-dcmtk, or to
   use the DCMTK an earlier run built, instead of compiling it), builds with --local, installs the
-  packages and sets the server up (its name, the databases and their login, the web server).  The
-  packages it builds stay in packaging/rpm/out/local for other servers of the same release.
+  packages and runs primal_setup (New server, step 4).  The packages it builds stay in
+  packaging/rpm/out/local for other servers of the same release.
 
 New server
-  1. Copy the three packages to the server and install them from that folder:
+  1. Encrypt the disks (LUKS, or the virtual machine host's or storage's encryption): studies, the
+     database and its backups hold patient information, and PRIMAL doesn't encrypt them itself.
+  2. Copy the three packages to the server and install them from that folder:
        dnf install ./primal-dcmtk-3*.x86_64.rpm ./primal-server-*.x86_64.rpm \
                    ./primal-web-*.noarch.rpm mariadb-server
-  2. Create the databases (primal, mirth_primal, primpsg) and two logins: one for prim_server and
-     one for the web pages, so the web pages can be locked out on their own
-     (ALTER USER 'primal_web'@'localhost' ACCOUNT LOCK) while prim_server carries on.  primal_db
-     creates the databases, or, on a server that already has them, brings them up to date and keeps
-     their rows (see Updates):
-       systemctl enable --now mariadb
-       /opt/primal/bin/primal_db upgrade
-       mysql -e "CREATE USER 'primal'@'localhost' IDENTIFIED BY '<password>';
-                 GRANT ALL ON primal.* TO 'primal'@'localhost';
-                 GRANT ALL ON mirth_primal.* TO 'primal'@'localhost';
-                 CREATE USER 'primal_web'@'localhost' IDENTIFIED BY '<another password>';
-                 GRANT SELECT, INSERT, UPDATE, DELETE ON primal.* TO 'primal_web'@'localhost';"
-     With Mirth Connect, also grant its login the HL7 database:
-       mysql -e "GRANT ALL ON mirth_primal.* TO 'mirth'@'localhost';"
-  3. Put the first login in /etc/primal/primal.db (DBUSER, DBPASS) and the second in
-     /etc/primal/config.php ($DBUser, $DBPass, and $DBName = "primal"), along with the LDAP
-     settings.  The web pages show a "Not set up yet" page until config.php has a login.  Don't use
-     MariaDB's root login in either file: the web pages can't log in as root without a password.
-     AD logins: see "AD logins" below.
-  4. Several servers sharing one database: give each a SERVERNAME= in /etc/primal/primal.db before
-     starting it.  On a single server it may be left out and the hostname is used, unless the
-     hostname is a generic one such as localhost.localdomain: then set SERVERNAME= as well.
-  5. systemctl enable --now prim_server httpd php-fpm
-  6. The packages open no firewall ports.  Open the web server and each receiver's DICOM port:
+  3. Start the web server, and let browsers reach it:
+       systemctl enable --now httpd php-fpm
        firewall-cmd --permanent --add-service=https
+       firewall-cmd --reload
+  4. Open https://<server>/primal/ in a browser and follow the setup page.  It never runs anything as
+     root: it shows each command to run on the server.  The first one creates the databases and prints
+     the code the page asks for:
+       /opt/primal/bin/primal_setup
+     The page then asks for the server's name, the primal account's password and email address, whether
+     to make the encryption key, and the AD settings.  Its last command shows the answers, asks for a
+     yes, writes the settings and starts PRIMAL.  Until then nobody can log in.
+  5. Log in as primal and add receivers and destinations in Setup.  Their folders default to
+     /var/opt/primal.  The packages open no firewall ports: open each receiver's DICOM port:
        firewall-cmd --permanent --add-port=104/tcp
        firewall-cmd --reload
-  7. Log in to the web interface (https://<server>/primal/) as primal / primal and change that
-     password first.  Then set up receivers and destinations.  Their folders default to
-     /var/opt/primal.
+  Without the setup page:  /opt/primal/bin/primal_setup --no-web  asks for the server's name and the key
+  (or takes PRIMAL_SERVERNAME=<name> and PRIMAL_CREATE_KEY=yes or no).  Then log in as primal / primal,
+  which asks for a new password at once.  primal_setup --help lists the rest.
+
+  What primal_setup sets up
+  Two database logins, so the web pages can be locked out on their own
+  (ALTER USER 'primal_web'@'localhost' ACCOUNT LOCK) while prim_server carries on: primal, prim_server's,
+  in /etc/primal/primal.db, and primal_web, the pages', in /etc/primal/config.php, with SELECT, INSERT,
+  UPDATE and DELETE on the primal database only.  Their passwords are generated.  Don't use MariaDB's
+  root login in either file.  Run primal_setup again whenever one of them stops working.
+  With Mirth Connect, also grant its login the HL7 database:
+       mysql -e "GRANT ALL ON mirth_primal.* TO 'mirth'@'localhost';"
+  Several servers sharing one database: each needs its own SERVERNAME= in /etc/primal/primal.db.  Point
+  DBHOST at the shared database there, and $DBHost in config.php, by hand.
   Web logins and user changes are logged in PHP's error log (/var/log/php-fpm/www-error.log), and with
   everything users view and change in the audit log (Audit Log in the web interface).
 
@@ -105,6 +106,9 @@ Server set up by install.bash
 Updates
   Copy the new packages to the server and install them from that folder:
        dnf upgrade ./primal-*.rpm
+       /opt/primal/bin/primal_setup
+  primal_setup brings the databases up to date, checks the database logins and starts everything.  In
+  detail:
   This restarts prim_server.  primal.db, config.php, the sudo rule and DCMTK's .cfg files keep local
   changes (a changed packaged version is saved next to them as .rpmnew).
   Then bring the databases up to date (CHANGELOG.md in the PRIMAL source says which updates change

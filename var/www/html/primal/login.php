@@ -1,6 +1,6 @@
 <?php
 	//License GPLv3
-    //Version 1.10.04
+    //Version 1.10.05
     //2026-12-23
     //Written by Will Yonker
     
@@ -12,6 +12,11 @@
 	require_once ('config.php');
 	require_once ('functions.php');
 	date_default_timezone_set('America/New_York');
+	if(fSetupPending()) {
+		//Not set up yet: the setup page, or its last step for whoever is doing it.
+		header('Location: newsetup.php' . (isset($_SESSION['ns']) ? '?step=6&early=1' : ''));
+		exit();
+	}
 echo <<<EOT
 <HTML>
 <!DOCTYPE html>

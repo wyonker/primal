@@ -1,11 +1,11 @@
 <?php
-//Version 2.01.00
+//Version 2.01.01
 //2026-12-23
 //License GPLv3
 //Written by Will Yonker
 //The PRIMAL web pages' settings: their database login and the LDAP (AD) settings.  Installed as
 ///etc/primal/config.php (root:apache, 0640) and kept on upgrade.  The pages read it through their own
-//config.php (/usr/share/primal/web/config.php), which connects to the database.  install.bash sets up the
+//config.php (/usr/share/primal/web/config.php), which connects to the database.  primal_setup sets up the
 //database login; $DBUser "test" means it isn't set up yet.
     $DBHost = "localhost";
     $DBUser = "test";

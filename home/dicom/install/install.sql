@@ -1,4 +1,4 @@
--- Version 1.14.00
+-- Version 1.15.00
 -- 2026-12-23
 -- The complete table layout, for new installs (primal_db upgrade loads it when there are no PRIMAL
 -- databases yet).  Default receiver and archive folders are under /var/opt/primal.
@@ -392,7 +392,7 @@ create table conf_send (conf_send_id int(10) UNSIGNED UNIQUE not null AUTO_INCRE
 	primary key (conf_send_id));
 create table config (id int UNSIGNED UNIQUE not null AUTO_INCREMENT,
 	conf_name varchar(64) UNIQUE not null,
-	conf_value varchar(64) not null default '0',
+	conf_value varchar(256) not null default '0',
   	PRIMARY KEY (id));
 create table page_columns (id int(4) not null primary key,
 	name varchar(32) not null,
@@ -472,7 +472,7 @@ insert into config (conf_name, conf_value) values ('disk_resume_pct', '90');
 insert into config (conf_name, conf_value) values ('disk_prune_pct', '80');
 insert into config (conf_name, conf_value) values ('disk_override', '0');
 insert into config (conf_name, conf_value) values ('audit_keep_years', '10');
-insert into config (conf_name, conf_value) values ('DBVER', '17');
+insert into config (conf_name, conf_value) values ('DBVER', '18');
 INSERT INTO conf_rec SET conf_name = '!Global!', conf_server = 'localhost', rec_type = '1', rec_port = 2000, rec_dir = '/var/opt/primal/inbound', rec_log_full_path = '/var/log/primal/receive.log', rec_log_level = 'debug', rec_aet = 'PRIMAL', rec_time_out = 10, proc_dir = '/var/opt/primal/processing', proc_log_full_path = '/var/log/primal/process.log', out_dir = '/var/opt/primal/outbound', rec_comp_level = 6, out_log_full_path = '/var/log/primal/send.log', sent_dir = '/var/opt/primal/sent', hold_dir = '/var/opt/primal/hold', error_dir = '/var/opt/primal/error', dupe = 0, pass_through = 0, ret_period = 4320, active = 1;
 INSERT INTO conf_proc SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), proc_name = '!Global!', proc_type = 'tag', proc_tag = '0010,0010', proc_operator = '=', proc_cond = '%', proc_action = 'allow', proc_order = 0, proc_dest = 0, active = 1;
 INSERT INTO conf_send SET conf_rec_id = (SELECT conf_rec_id FROM conf_rec WHERE conf_name = '!Global!' LIMIT 1), send_name = '!Global!', send_aet = 'PRIMAL', send_aec = 'PRIMAL', send_hip = '0.0.0.0', send_type = '1', send_port = 104, send_time_out = 10, send_comp_level = 0, send_retry = 3, send_username = 'primal', send_password = 'primal', send_order = 0, active = 1;

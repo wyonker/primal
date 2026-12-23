@@ -91,7 +91,7 @@ std::vector<std::string > vecRCopt1;
 std::vector<std::string > vecRCcon2;
 std::vector<std::string > vecRCact1;
 
-const std::string strVersionNum = "4.16.00";
+const std::string strVersionNum = "4.16.01";
 const std::string strVersionDate = "2026-12-21";
 
 //const std::string strProcChainType = "PRIMRCSEND";
@@ -547,7 +547,7 @@ bool fCheckServerName() {
         if(fServerNameConfigured()) {
             fWriteLog("ERROR: SERVERNAME=" + strName + " in " + g_strDBConfFile + ": " + strError + ".", "/var/log/primal/primal.log");
         } else {
-            fWriteLog("ERROR: SERVERNAME is not set in " + g_strDBConfFile + " and this machine's hostname ('" + strName + "') can't be used: " + strError + ".  Set SERVERNAME= there (install.bash asks for it).", "/var/log/primal/primal.log");
+            fWriteLog("ERROR: SERVERNAME is not set in " + g_strDBConfFile + " and this machine's hostname ('" + strName + "') can't be used: " + strError + ".  Set SERVERNAME= there (primal_setup does).", "/var/log/primal/primal.log");
         }
         return false;
     }

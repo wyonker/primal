@@ -43,6 +43,49 @@ will not run them again.  A database too old to have a DBVER (before DBVER 2) is
 `primal_db rebuild`, the old reload-everything way; `primal_db upgrade` does that by itself when it
 finds one.
 
+## 6.00.00 (2026-12-23)
+
+A new server is set up from the packages alone, with a guided setup page.  install.bash is only needed to build
+PRIMAL from its source.
+
+- After `dnf install`, https://<server>/primal/ opens the setup page (newsetup.php 2.00.00).  The web pages never
+  run anything as root: the page shows each command for someone with root to run, and goes on when they click Next.
+  Its steps:
+  1. the command that creates the databases and prints a one-time code
+  2. the code, so a stranger who finds the page first can't set the server up (24 hours, 10 tries)
+  3. the server's name, and the primal account's password and email address
+  4. a warning to check that the disks are encrypted, which PRIMAL can't see, and the encryption key for archived
+     studies
+  5. AD logins
+  6. the command that shows the answers, asks for a yes, writes them to PRIMAL's settings and starts PRIMAL
+     (`primal_setup finish`).  The login after it opens Setup, to add the first receiver.
+- The answers are kept in the database until then, so closing the browser loses none of them.
+- Until the setup is finished nobody can log in, so the default password primal is never usable on a server set up
+  this way (login.php 1.10.05, login2.php 1.03.01, functions.php 1.00.36 fSetupPending).
+- New /opt/primal/bin/primal_setup (1.00.00, in primal-server), run as root.  On a new server it creates the
+  databases and logins and gives the code.  On others it brings the databases up to date, repairs the logins and
+  starts PRIMAL.  `primal_setup key` makes the encryption key, `--no-web` sets a server up without the page, and
+  `--help` lists the rest.
+- install.bash 36 runs primal_setup instead of doing those steps itself.  A new server now ends with the code for
+  the setup page; with PRIMAL_SERVERNAME set it is set up without the page, as before.
+- A new server's prim_server database login gets a generated password.  Before, install.bash kept the password
+  primal that primal.db is packaged with.
+- error.php 1.02.02, setup_key.php 1.00.02 and prim_server 4.16.01 name primal_setup instead of install.bash.
+- On EL9 (PHP 8.0) a database that can't be reached shows the page that says so (config.php 2.00.01).
+- README.rpm 1.01.00 and README.txt: installing with the setup page.
+- Tested on EL10 and EL9: upgrades on the test servers, and new servers in containers.
+
+*Database* – step 18 (`db/018.sql`): a setting in the config table (conf_value) can have 256 characters instead
+of 64, for the setup page's answers.
+
+*Upgrade notes*
+
+- After `dnf upgrade`, run `/opt/primal/bin/primal_setup` (it includes `primal_db upgrade`).  Nothing else changes on
+  a server that is set up already.
+- A server set up earlier may still have the database password primal: see DBPASS in /etc/primal/primal.db.  It only
+  works on the server itself.  To change it, set a new DBPASS there (and in the HL7 engine, if it uses this login),
+  then run primal_setup and restart prim_server.
+
 ## 5.08.00 (2026-12-23)
 
 Security: AD logins over LDAPS, an audit trail, private logs, and https on every server.

@@ -1,0 +1,573 @@
+#!/bin/bash
+# Version 1.00.00
+# 2026-12-23
+# License GPLv3
+# Sets PRIMAL up on this server after its packages are installed (dnf), or brings it up to date after an upgrade.
+# The web setup page (https://<server>/primal/) guides a new server through it: the web pages never run anything as
+# root, so they show these commands for someone with root to run.
+#
+#   primal_setup            a new server: creates the databases and their logins, starts the web server and prints a
+#                           one-time code for the setup page, which does the rest.  A server already set up: brings
+#                           the databases up to date, repairs the logins, and starts prim_server.  Harmless to repeat.
+#   primal_setup code       prints a new code for the setup page (they last 24 hours)
+#   primal_setup finish     the setup page's last step: shows the answers given there (the server's name, AD logins),
+#                           asks whether to apply them (PRIMAL_CONFIRM=yes answers that), writes them to
+#                           /etc/primal, and starts prim_server
+#   primal_setup key        makes the encryption key, if there is none
+#   primal_setup --no-web   a new server without the setup page: it asks here, or takes PRIMAL_SERVERNAME=<name> and
+#                           PRIMAL_CREATE_KEY=yes|no.  Then log in as primal / primal and change the password.
+#
+# PRIMAL_DBUSER and PRIMAL_DBPASS set prim_server's database login on a new server (default: primal, with a generated
+# password).  It opens no firewall ports and changes no system-wide settings: it says what is needed.
+# Packaged by primal-server as /opt/primal/bin/primal_setup; install.bash runs it too.
+
+PATH=/usr/bin:/usr/sbin
+PRIMAL_ROOT=/opt/primal
+PRIMAL_DB_FILE=/etc/primal/primal.db
+PRIMAL_WEB_CONF=/etc/primal/config.php
+#How long the setup page's code lasts, in hours.
+CODE_HOURS=24
+#The config rows of a setup under way: the page's code, and the answers given on the page.
+SETUP_ROWS="'setup_code', 'setup_until', 'setup_tries', 'setup_name', 'setup_ad', 'setup_ad_domain', 'setup_ad_short', 'setup_ad_base', 'setup_ad_server', 'setup_ad_ca'"
+
+fDie() { echo "Error:  $*" >&2; exit 1; }
+
+#Asks a yes/no question ($1); the environment variable named $2, when set, answers it.  Only yes counts.
+fAskYesNo()
+{
+	local ANSWER LC=0 PRESET="${!2:-}"
+	while [ $LC -lt 3 ]
+	do
+		LC=$((LC+1))
+		ANSWER="$PRESET"
+		[ -n "$PRESET" ] || read -r -p "$1 {yes/no}: " ANSWER
+		case "${ANSWER,,}" in
+			yes|y) return 0 ;;
+			no|n) return 1 ;;
+		esac
+		echo "Please answer yes or no."
+		[ -z "$PRESET" ] || return 1
+	done
+	return 1
+}
+
+#KEY= from primal.db.
+fDbConf() { sed -n "s/^[[:space:]]*$1[[:space:]]*=//p" "$PRIMAL_DB_FILE" 2>/dev/null | tr -d '\r' | head -1; }
+#$Name = "value"; from config.php, with PHP's \\, \" and \$ undone.
+fWebConf()
+{
+	local V
+	V=`sed -n "s/^[[:space:]]*\\\$$1[[:space:]]*=[[:space:]]*\"\(.*\)\";.*/\1/p" "$PRIMAL_WEB_CONF" 2>/dev/null | head -1`
+	V=${V//\\\\/$'\001'}
+	V=${V//\\\"/\"}
+	V=${V//\\\$/\$}
+	printf '%s' "${V//$'\001'/\\}"
+}
+#Sets KEY=value in primal.db (value $2, taken as it is).  The file keeps its owner and mode.
+fSetDbConf()
+{
+	local TMP
+	TMP=`mktemp` || return 1
+	V="$2" awk -v k="$1" 'BEGIN { v = ENVIRON["V"] }
+		$0 ~ "^[[:space:]]*" k "[[:space:]]*=" { if(!done) print k "=" v; done = 1; next }
+		{ print }
+		END { if(!done) print k "=" v }' "$PRIMAL_DB_FILE" > "$TMP" && cat "$TMP" > "$PRIMAL_DB_FILE"
+	local RC=$?
+	rm -f "$TMP"
+	return $RC
+}
+#Sets $Name = "value"; in config.php (value $2, escaped for PHP).  The file keeps its owner and mode.
+fSetWebConf()
+{
+	local TMP E="$2"
+	E=${E//\\/\\\\}
+	E=${E//\"/\\\"}
+	E=${E//\$/\\\$}
+	TMP=`mktemp` || return 1
+	V="$E" awk -v k="$1" 'BEGIN { v = ENVIRON["V"] }
+		$0 ~ "^[[:space:]]*\\$" k "[[:space:]]*=" { if(!done) print "    $" k " = \"" v "\";"; done = 1; next }
+		/^\?>/ && !done { print "    $" k " = \"" v "\";"; done = 1 }
+		{ print }' "$PRIMAL_WEB_CONF" > "$TMP" && cat "$TMP" > "$PRIMAL_WEB_CONF"
+	local RC=$?
+	rm -f "$TMP"
+	return $RC
+}
+#Can login $1 with password $2 read database $3 on host $4?  Only that login is tried (--no-defaults: not
+#root's own settings).  $5 web: tried as apache, as the web pages run (MariaDB lets a program running as
+#root in as root without a password, but not apache), otherwise as root, as prim_server runs.
+fLoginWorks()
+{
+	[ -n "$1" ] || return 1
+	if [ "${5:-}" == "web" ] && id apache >/dev/null 2>&1
+	then
+		MYSQL_PWD="$2" runuser -u apache -- mysql --no-defaults -h "${4:-localhost}" -u "$1" -N -B -e "SELECT 1 FROM config LIMIT 1;" "${3:-primal}" >/dev/null 2>&1
+	else
+		MYSQL_PWD="$2" mysql --no-defaults -h "${4:-localhost}" -u "$1" -N -B -e "SELECT 1 FROM config LIMIT 1;" "${3:-primal}" >/dev/null 2>&1
+	fi
+}
+#$1 quoted for SQL inside '...'.
+fSqlQ() { local S=${1//\\/\\\\}; printf '%s' "${S//\'/\\\'}"; }
+#Is $1 one of MariaDB's own logins (or empty)?
+fOwnLogin() { case "$1" in root|mysql|mariadb.sys|"") return 0 ;; esac; return 1; }
+#A generated password: 24 letters and digits.
+fNewPassword() { tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24; }
+#Gives login $1 (password $2) access on host $4, then checks that it works.  $5 is server (all privileges on
+#primal and mirth_primal) or web (SELECT, INSERT, UPDATE, DELETE on primal).  $3 is the database the file
+#names, which must be primal.
+fGrantLogin()
+{
+	local U=$1 P=$2 D=${3:-primal} H=${4:-localhost} ROLE=$5 GH UQ
+	case "$H" in
+		localhost|"") GH=localhost ;;
+		127.0.0.1) GH=127.0.0.1 ;;
+		*) echo "  It is a login on $H, not this server: give it access there."; return 1 ;;
+	esac
+	if fOwnLogin "$U"
+	then
+		echo "  Not changing MariaDB's own login '$U': PRIMAL needs a login of its own."
+		return 1
+	fi
+	if [ "$D" != "primal" ]
+	then
+		echo "  Not granting the database '$D': PRIMAL's database is primal."
+		return 1
+	fi
+	UQ="'`fSqlQ "$U"`'@'$GH'"
+	if [ "$ROLE" == "web" ]
+	then
+		mysql -e "CREATE USER IF NOT EXISTS $UQ IDENTIFIED BY '`fSqlQ "$P"`'; ALTER USER $UQ IDENTIFIED BY '`fSqlQ "$P"`';
+			GRANT SELECT, INSERT, UPDATE, DELETE ON primal.* TO $UQ;" || return 1
+	else
+		mysql -e "CREATE USER IF NOT EXISTS $UQ IDENTIFIED BY '`fSqlQ "$P"`'; ALTER USER $UQ IDENTIFIED BY '`fSqlQ "$P"`';
+			GRANT ALL PRIVILEGES ON primal.* TO $UQ; GRANT ALL PRIVILEGES ON mirth_primal.* TO $UQ;" || return 1
+	fi
+	fLoginWorks "$U" "$P" primal "$H" "$ROLE"
+}
+
+#A usable server name?
+fNameOK() { [[ "$1" =~ ^[A-Za-z0-9._-]{1,64}$ ]] && [[ "${1,,}" != localhost* ]]; }
+#This server's name in primal.db ('' when it has none yet).
+fServerName() { fDbConf SERVERNAME | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
+fWriteServerName()
+{
+	printf '\n#This server'"'"'s name in the PRIMAL database.  Set once; to change it use prim_server -rename.\nSERVERNAME=%s\n' "$1" >> "$PRIMAL_DB_FILE" \
+		|| fDie "Could not write $PRIMAL_DB_FILE."
+	echo "This server's name is $1 (written to $PRIMAL_DB_FILE)."
+}
+fConfig() { mysql -N -B -e "SELECT conf_value FROM primal.config WHERE conf_name = '$1' LIMIT 1;" 2>/dev/null; }
+#Waiting for the setup page?  (Its code's row is there until "finish".)
+fPending() { [ -n "$(fConfig setup_code)" ]; }
+
+#The server's name, for a server set up without the page.  Several servers can share one database, so each needs its
+#own, and it must not change once the server is in use (prim_server refuses to start if it does).
+fAskServerName()
+{
+	local SUGGESTED NEWNAME="${PRIMAL_SERVERNAME:-}"
+	SUGGESTED=$(hostname -s 2>/dev/null)
+	fNameOK "$SUGGESTED" || SUGGESTED=""
+	if [ -n "$NEWNAME" ]
+	then
+		fNameOK "$NEWNAME" || fDie "PRIMAL_SERVERNAME is not a usable name: use 1 to 64 letters, digits, '.', '-' or '_', and not localhost."
+	elif [ ! -t 0 ]
+	then
+		NEWNAME=$SUGGESTED
+		[ -n "$NEWNAME" ] || fDie "This server needs a name: set PRIMAL_SERVERNAME=<name> (its hostname can't be used)."
+	fi
+	while [ -z "$NEWNAME" ]
+	do
+		echo "Enter a name for this PRIMAL server.  It must be unique among the servers sharing the database and"
+		echo "should not change later.  Letters, digits, '.', '-' and '_' only."
+		read -r -p "Server name${SUGGESTED:+ [$SUGGESTED]}: " NEWNAME || exit 1
+		NEWNAME="${NEWNAME:-$SUGGESTED}"
+		fNameOK "$NEWNAME" || { echo "'$NEWNAME' can't be used."; NEWNAME=""; }
+	done
+	fWriteServerName "$NEWNAME"
+}
+
+#The master key encrypts the studies sent to Archive destinations.  It is in this server's database (primal.config,
+#row MK), or on the key server it was moved to (Setup, Encryption Key; then config has key_host).
+fHaveKey()
+{
+	local KEYHOST
+	KEYHOST=$(fConfig key_host)
+	if [ -n "$KEYHOST" ]
+	then
+		echo "  The encryption key is on the key server $KEYHOST (see Setup, Encryption Key)."
+		return 0
+	fi
+	[ "$(mysql -N -B -e "SELECT COUNT(*) FROM primal.config WHERE conf_name = 'MK';")" != "0" ] || return 1
+	echo "  The encryption key is in this server's database."
+}
+fMakeKey()
+{
+	#32 random bytes (AES-256) as 64 hex characters.  Given to mysql on its input, not on its command line.
+	local KEY
+	KEY=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+	[ ${#KEY} -eq 64 ] && echo "INSERT INTO primal.config (conf_name, conf_value) VALUES ('MK', '$KEY');" | mysql \
+		|| fDie "The encryption key could not be created."
+	echo "  Encryption key created.  Keep an offline copy of it (printed and locked away, or on an encrypted USB stick"
+	echo "  at another site): if it is lost, the archive copies can never be decrypted.  To show it, as root:"
+	echo "    mysql -N -e \"SELECT conf_value FROM primal.config WHERE conf_name = 'MK';\""
+}
+fKeyStep()
+{
+	fHaveKey && return
+	echo "  There is no encryption key yet.  Studies sent to an Archive destination are encrypted with it; until"
+	echo "  there is one, those sends fail (and are retried)."
+	if { [ -n "${PRIMAL_CREATE_KEY:-}" ] || [ -t 0 ]; } && fAskYesNo "  Create one now?" PRIMAL_CREATE_KEY
+	then
+		fMakeKey
+	else
+		echo "  None made.  To make one later:  $PRIMAL_ROOT/bin/primal_setup key"
+	fi
+}
+
+fStartWeb()
+{
+	if [ ! -e "$PRIMAL_WEB_CONF" ]
+	then
+		echo "primal-web isn't installed on this server, so it has no web pages."
+		return
+	fi
+	#php-fpm runs the pages; httpd starts it too, but it is enabled in its own right.  Restarted so that it
+	#reads its settings and certificate again.
+	systemctl enable httpd.service php-fpm.service >/dev/null 2>&1
+	systemctl restart php-fpm.service httpd.service || fDie "The web server did not start: see systemctl status httpd php-fpm."
+}
+fStartServer()
+{
+	systemctl enable prim_server.service >/dev/null 2>&1
+	systemctl reset-failed prim_server.service >/dev/null 2>&1
+	systemctl start prim_server.service || fDie "prim_server did not start: see systemctl status prim_server and /var/log/primal/primal.log."
+	#It registers itself in the database (last_seen) within seconds, or logs why it can't and stops.
+	local LC NAME
+	for (( LC = 0; LC < 20; LC++ ))
+	do
+		NAME=$(fServerName)
+		if [ -n "$NAME" ] && [ "$(mysql -N -B -e "SELECT COUNT(*) FROM primal.server WHERE servername = '$NAME' AND last_seen > NOW() - INTERVAL 5 MINUTE;")" == "1" ] \
+			&& systemctl is-active --quiet prim_server.service
+		then
+			echo "prim_server is running as $NAME."
+			return 0
+		fi
+		sleep 1
+	done
+	echo "WARNING:  prim_server hasn't registered itself yet.  The last lines of /var/log/primal/primal.log:"
+	tail -5 /var/log/primal/primal.log
+	return 1
+}
+fMailNote()
+{
+	[ -x /usr/sbin/sendmail ] && return
+	echo "This server has no mail server (/usr/sbin/sendmail), so PRIMAL can't email its notices yet.  See"
+	echo "$PRIMAL_ROOT/share/README.rpm, \"Email\", to set up Postfix."
+}
+fFirewallNote()
+{
+	if firewall-cmd --state >/dev/null 2>&1 && ! firewall-cmd --query-service=https >/dev/null 2>&1
+	then
+		echo "The firewall doesn't let browsers reach the web pages yet.  To open it:"
+		echo "    firewall-cmd --permanent --add-service=https && firewall-cmd --reload"
+	fi
+}
+
+#The setup page's one-time code: 12 characters, without those that look alike.  Only its SHA-256 is kept.  Whoever
+#has it sets primal's password, so it is shown only here, to root.
+fNewCode()
+{
+	local CODE HASH
+	CODE=$(tr -dc 'ABCDEFGHJKMNPQRSTUVWXYZ23456789' < /dev/urandom | head -c 12)
+	[ ${#CODE} -eq 12 ] || fDie "Could not make a code."
+	HASH=$(printf '%s' "$CODE" | sha256sum | cut -d' ' -f1)
+	mysql -e "DELETE FROM primal.config WHERE conf_name IN ('setup_code', 'setup_until', 'setup_tries');
+		INSERT INTO primal.config (conf_name, conf_value) VALUES ('setup_code', '$HASH'), ('setup_until', UNIX_TIMESTAMP() + $CODE_HOURS * 3600), ('setup_tries', '0');" \
+		|| fDie "Could not store the code."
+	echo
+	echo "The code for the PRIMAL setup page:   ${CODE:0:4}-${CODE:4:4}-${CODE:8:4}"
+	echo
+	echo "Go back to the setup page and click Next, or open  https://$(hostname)/primal/"
+	echo "The code lasts $CODE_HOURS hours; for a new one run:  $PRIMAL_ROOT/bin/primal_setup code"
+}
+
+fLogins()
+{
+echo "Checking the database logins"
+	#install.bash 27 and earlier, run with no answers to its login questions, gave MariaDB's anonymous login
+	#(no name, no password) the PRIMAL databases: take that back.
+	mysql -N -B -e "SELECT host, db FROM mysql.db WHERE user = '' AND db IN ('primal', 'mirth_primal', 'primpsg');" | while read -r AHOST ADB
+	do
+		echo "  Removing the anonymous login's access to $ADB (from an earlier install run with no login given)"
+		mysql -e "REVOKE ALL PRIVILEGES ON \`$ADB\`.* FROM ''@'`fSqlQ "$AHOST"`';" 2>/dev/null
+		mysql -e "REVOKE GRANT OPTION ON \`$ADB\`.* FROM ''@'`fSqlQ "$AHOST"`';" 2>/dev/null
+	done
+
+	PUSER=`fDbConf DBUSER`; PPASS=`fDbConf DBPASS`; PNAME=`fDbConf DBNAME`; PHOST=`fDbConf DBHOST`
+	PNAME=${PNAME:-primal}; PHOST=${PHOST:-localhost}
+	WUSER=`fWebConf DBUser`; WPASS=`fWebConf DBPass`; WNAME=`fWebConf DBName`; WHOST=`fWebConf DBHost`
+	WHOST=${WHOST:-localhost}
+	#primal.db as packaged has the login primal with the password primal: on a new server that isn't one to keep,
+	#so it gets a generated password like any other.
+	if [ $FRESH -eq 1 ] && [ "$PUSER" == "primal" ] && [ "$PPASS" == "primal" ] \
+		&& [ "$(mysql -N -B -e "SELECT COUNT(*) FROM mysql.user WHERE User = 'primal';")" == "0" ]
+	then
+		PUSER=""
+	fi
+	#config.php as packaged ("test") has no login yet.
+	if [ "$WUSER" == "test" ]
+	then
+		WUSER=""
+	fi
+	#PRIMAL's database is primal: prim_server must use it.
+	if [ "$PNAME" != "primal" ]
+	then
+		echo "Error:  DBNAME in $PRIMAL_DB_FILE is '$PNAME', but PRIMAL's database is primal.  Set DBNAME=primal,"
+		echo "then run this again.  Exiting..."
+		exit 1
+	fi
+
+	#1. prim_server's login (primal.db).
+	if [ -n "$PUSER" ]
+	then
+		if fLoginWorks "$PUSER" "$PPASS" "$PNAME" "$PHOST"
+		then
+			echo "  primal.db: the login $PUSER works; kept."
+		else
+			echo "  primal.db: the login $PUSER cannot read the primal database; giving it access."
+			if ! fGrantLogin "$PUSER" "$PPASS" "$PNAME" "$PHOST" server
+			then
+				echo "Error:  Could not give $PUSER access to primal.  Fix DBUSER and DBPASS in $PRIMAL_DB_FILE, then run this again.  Exiting..."
+				exit 1
+			fi
+			echo "  primal.db: $PUSER has access now."
+		fi
+	else
+		#No login: ask, or use PRIMAL_DBUSER / PRIMAL_DBPASS, or primal and a generated password.
+		PUSER=${PRIMAL_DBUSER:-}
+		PPASS=${PRIMAL_DBPASS:-}
+		if [ -n "$PUSER" ] && fOwnLogin "$PUSER"
+		then
+			echo "Error:  PRIMAL_DBUSER is MariaDB's own login $PUSER; PRIMAL needs a login of its own.  Exiting..."
+			exit 1
+		fi
+		if [ -z "$PUSER" ] && [ -t 0 ] && [ $NOWEB -eq 1 ]
+		then
+			for LC in 1 2 3
+			do
+				read -p "Database login for prim_server [primal]: " PUSER
+				PUSER=${PUSER:-primal}
+				[[ "$PUSER" =~ ^[A-Za-z0-9_]{1,32}$ ]] && ! fOwnLogin "$PUSER" && [ "$PUSER" != "$WUSER" ] && break
+				echo "  Use letters, digits and _ only (up to 32): a login of PRIMAL's own (not root or mysql), not the"
+				echo "  web pages' login."
+				PUSER=""
+			done
+			for LC in 1 2 3
+			do
+				read -s -p "Its password (leave empty to generate one): " PPASS
+				echo
+				[ -z "$PPASS" ] || [[ "$PPASS" =~ ^[A-Za-z0-9]{8,64}$ ]] && break
+				echo "  Use 8 to 64 letters and digits."
+				PPASS=""
+			done
+		fi
+		PUSER=${PUSER:-primal}
+		if [ -z "$PPASS" ]
+		then
+			PPASS=`fNewPassword`
+			echo "  Generated a password for the database login $PUSER (it is in $PRIMAL_DB_FILE)."
+		fi
+		PNAME=primal; PHOST=localhost
+		if ! fGrantLogin "$PUSER" "$PPASS" "$PNAME" "$PHOST" server
+		then
+			echo "Error:  Could not set up the database login $PUSER.  Exiting..."
+			exit 1
+		fi
+		fSetDbConf DBUSER "$PUSER" && fSetDbConf DBPASS "$PPASS" && fSetDbConf DBNAME "$PNAME" && fSetDbConf DBHOST "$PHOST" \
+			|| { echo "Error:  Could not write $PRIMAL_DB_FILE.  Exiting..."; exit 1; }
+		echo "  primal.db: set up the database login $PUSER."
+	fi
+
+	#2. The web pages' login (config.php), apart from prim_server's.
+	if [ ! -e "$PRIMAL_WEB_CONF" ]
+	then
+		echo "  config.php: not found ($PRIMAL_WEB_CONF); is primal-web installed?"
+	elif [ -n "$WUSER" ] && [ "$WNAME" != "primal" ]
+	then
+		echo "  config.php: WARNING: \$DBName is '$WNAME', but PRIMAL's database is primal.  Not changed and nothing"
+		echo "  granted; set \$DBName = \"primal\"; in $PRIMAL_WEB_CONF."
+	elif [ -n "$WUSER" ] && [ "$WUSER" == "$PUSER" ] && fOwnLogin "$WUSER"
+	then
+		#Put in both files by hand: left as it is.
+		echo "  config.php: WARNING: the web pages use MariaDB's own login $WUSER, as prim_server does.  Left as it is;"
+		echo "  give config.php a login of its own to be able to lock the web pages out on their own."
+	elif [ -n "$WUSER" ] && [ "$WUSER" != "$PUSER" ]
+	then
+		if fLoginWorks "$WUSER" "$WPASS" "$WNAME" "$WHOST" web
+		then
+			echo "  config.php: the login $WUSER works; kept."
+		else
+			echo "  config.php: the login $WUSER cannot read the primal database; giving it access."
+			if fGrantLogin "$WUSER" "$WPASS" "$WNAME" "$WHOST" web
+			then
+				echo "  config.php: $WUSER has access now."
+			else
+				echo "  config.php: WARNING: could not give $WUSER access; fix \$DBUser and \$DBPass in $PRIMAL_WEB_CONF."
+			fi
+		fi
+	else
+		#No login, or prim_server's: the web pages get their own, primal_web.
+		if [ -n "$WUSER" ]
+		then
+			echo "  config.php: the web pages use prim_server's login $WUSER; giving them their own."
+		fi
+		NEWWUSER=primal_web
+		[ "$NEWWUSER" != "$PUSER" ] || NEWWUSER=primal_www
+		NEWWPASS=`fNewPassword`
+		if fGrantLogin "$NEWWUSER" "$NEWWPASS" primal localhost web \
+			&& fSetWebConf DBHost localhost && fSetWebConf DBUser "$NEWWUSER" && fSetWebConf DBPass "$NEWWPASS" && fSetWebConf DBName primal
+		then
+			echo "  config.php: set up the database login $NEWWUSER for the web pages (password generated, in $PRIMAL_WEB_CONF)."
+		else
+			echo "  config.php: WARNING: could not set up the web pages' login $NEWWUSER."
+		fi
+	fi
+
+}
+
+fSetup()
+{
+	local NOWEB=$1 NEW=0
+	systemctl cat mariadb.service >/dev/null 2>&1 || fDie "MariaDB isn't installed.  Run:  dnf install mariadb-server   then run this again."
+	systemctl enable mariadb.service >/dev/null 2>&1
+	systemctl start mariadb.service || fDie "MariaDB did not start: see systemctl status mariadb."
+	mysql -e "SELECT 1;" >/dev/null || fDie "Cannot log in to MariaDB (as root, or with /root/.my.cnf)."
+	[ -n "$(mysql -N -B -e "SHOW DATABASES LIKE 'primal';")" ] || NEW=1
+
+	echo "Creating or upgrading the databases (primal, mirth_primal, primpsg)"
+	#primal_db creates them on a new server.  On an existing one it compares their layout version (DBVER) with
+	#install.sql's: the same, and it changes nothing; otherwise it backs them up and applies the missing steps.
+	"$PRIMAL_ROOT/bin/primal_db" upgrade "$PRIMAL_ROOT/share/install.sql" || fDie "The database upgrade failed (see above)."
+	if [ $NEW -eq 1 ]
+	then
+		#Waiting to be set up, from here until the setup is finished: a run that stops half way isn't taken for a
+		#server already set up, and nobody can log in with the default password meanwhile.
+		mysql -e "INSERT INTO primal.config (conf_name, conf_value) VALUES ('setup_code', 'none yet');" || fDie "Could not write to the new database."
+	fi
+	fPending && FRESH=1
+	fLogins
+	fStartWeb
+	if fPending && [ $NOWEB -eq 0 ] && [ -e "$PRIMAL_WEB_CONF" ]
+	then
+		fNewCode
+		fFirewallNote
+		return
+	fi
+	if [ -n "$(fServerName)" ]
+	then
+		echo "This server's name is $(fServerName) (SERVERNAME in $PRIMAL_DB_FILE)."
+	else
+		fAskServerName
+	fi
+	fKeyStep
+	fStartServer || fDie "Fix that, then run this again."
+	mysql -e "DELETE FROM primal.config WHERE conf_name IN ($SETUP_ROWS);"
+	if [ $FRESH -eq 1 ]
+	then
+		echo "PRIMAL is set up.  Log in at https://$(hostname)/primal/ (username and password primal/primal; it asks for a"
+		echo "new password at the first login), then add receivers and destinations in Setup."
+		fFirewallNote
+	else
+		echo "PRIMAL is up to date."
+	fi
+	fMailNote
+}
+
+fFinish()
+{
+	#C: so that A-Z below means those letters only, whatever the server's language.
+	local LC_ALL=C NAME CURRENT USEAD ADDOMAIN="" ADSHORT="" ADBASE="" ADSERVER="" ADCA=""
+	[ $# -eq 0 ] || fDie "finish takes no options: it uses the answers given on the setup page."
+	mysql -e "SELECT 1 FROM primal.config LIMIT 1;" >/dev/null 2>&1 || fDie "There is no PRIMAL database yet: run $PRIMAL_ROOT/bin/primal_setup first."
+	fPending || fDie "This server isn't waiting for the setup page: PRIMAL is set up already."
+	[ "$(mysql -N -B -e "SELECT active FROM primal.user WHERE loginid = 'primal';")" == "1" ] \
+		|| fDie "The primal account has no password yet.  Do the setup page's step 3 first, then run this again."
+	#The answers were typed into a web page, so each one is checked here before it is shown or used (and a bad one
+	#isn't shown), and nothing is changed until the person running this has seen them and said yes.  They are read
+	#once: what was shown is what is written.
+	CURRENT=$(fServerName)
+	NAME=${CURRENT:-$(fConfig setup_name)}
+	[ -n "$NAME" ] || fDie "This server has no name yet.  Do the setup page's step 3 first, then run this again."
+	fNameOK "$NAME" || fDie "The server's name can't be used: go back to the setup page's step 3.  It must be 1 to 64 letters, digits, '.', '-' or '_', and not localhost."
+	USEAD=$(fConfig setup_ad)
+	case "$USEAD" in
+		yes)
+			ADDOMAIN=$(fConfig setup_ad_domain); ADSHORT=$(fConfig setup_ad_short); ADBASE=$(fConfig setup_ad_base)
+			ADSERVER=$(fConfig setup_ad_server); ADCA=$(fConfig setup_ad_ca)
+			local BAD="can't be used: go back to the setup page's step 5."
+			[[ "$ADDOMAIN" =~ ^[A-Za-z0-9.-]{1,255}$ ]] || fDie "The AD domain $BAD"
+			[[ "$ADSHORT" =~ ^[A-Za-z0-9._-]{1,15}$ ]] || fDie "The AD short name $BAD"
+			[[ "$ADBASE" =~ ^[A-Za-z]+=[A-Za-z0-9\ ._-]+(,[A-Za-z]+=[A-Za-z0-9\ ._-]+)*$ ]] || fDie "The AD base DN $BAD"
+			[[ "$ADSERVER" =~ ^([A-Za-z0-9._-]+(:[0-9]{1,5})?( [A-Za-z0-9._-]+(:[0-9]{1,5})?)*)?$ ]] || fDie "The list of domain controllers $BAD"
+			[[ "$ADCA" =~ ^(/[A-Za-z0-9._/-]+)?$ ]] || fDie "The CA certificate's path $BAD"
+			[ -z "$ADCA" ] || runuser -u apache -- test -r "$ADCA" || fDie "The web server can't read $ADCA.  Put the CA certificate there first (readable by everyone), then run this again."
+			[ -e "$PRIMAL_WEB_CONF" ] || fDie "$PRIMAL_WEB_CONF is missing: is primal-web installed?"
+			;;
+		no) ;;
+		*) fDie "The AD logins question isn't answered yet.  Do the setup page's step 5 first, then run this again." ;;
+	esac
+
+	echo "The answers from the setup page:"
+	echo "  Server name:          $NAME${CURRENT:+ (already set)}"
+	if [ "$USEAD" == "yes" ]
+	then
+		echo "  AD logins:            yes"
+		echo "    Domain:             $ADDOMAIN"
+		echo "    Short name:         $ADSHORT"
+		echo "    Base DN:            $ADBASE"
+		echo "    Domain controllers: ${ADSERVER:-(found through the domain name)}"
+		echo "    CA certificate:     ${ADCA:-(one this server trusts already)}"
+	else
+		echo "  AD logins:            no (the AD settings in $PRIMAL_WEB_CONF are left as they are)"
+	fi
+	fAskYesNo "Write these settings and start PRIMAL?" PRIMAL_CONFIRM || fDie "Nothing was changed.  To change an answer, go back to the setup page; then run this again."
+
+	[ -n "$CURRENT" ] || fWriteServerName "$NAME"
+	if [ "$USEAD" == "yes" ]
+	then
+		fSetWebConf LDAPDomain "$ADDOMAIN" && fSetWebConf LDAPDN "$ADDOMAIN" && fSetWebConf LDAPShortName "$ADSHORT" && fSetWebConf LDAPBaseDN "$ADBASE" \
+			&& fSetWebConf LDAPServer "$ADSERVER" && fSetWebConf LDAPCACert "$ADCA" || fDie "Could not write $PRIMAL_WEB_CONF."
+		echo "AD logins are set up for $ADDOMAIN (in $PRIMAL_WEB_CONF)."
+		rpm -q php-ldap >/dev/null 2>&1 || echo "WARNING:  AD logins need php-ldap:  dnf install php-ldap"
+		if [ "$(getsebool httpd_can_connect_ldap 2>/dev/null)" == "httpd_can_connect_ldap --> off" ]
+		then
+			echo "WARNING:  SELinux doesn't let the web server reach AD yet:  setsebool -P httpd_can_connect_ldap on"
+		fi
+	fi
+	fHaveKey || echo "  There is no encryption key, so sends to Archive destinations will fail.  To make one:  $PRIMAL_ROOT/bin/primal_setup key"
+	fStartWeb
+	fStartServer || fDie "Fix that, then run this again."
+	#The setup page is closed, and the login page open, from here on.
+	mysql -e "DELETE FROM primal.config WHERE conf_name IN ($SETUP_ROWS);"
+	fMailNote
+	echo "PRIMAL is set up.  Go back to the setup page and click Next, or log in at https://$(hostname)/primal/"
+}
+
+case "${1:-}" in
+	-h|--help|help) sed -n '5,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+[ "$(id -u)" -eq 0 ] || fDie "Run this as root (sudo $PRIMAL_ROOT/bin/primal_setup)."
+[ -e "$PRIMAL_DB_FILE" ] || fDie "$PRIMAL_DB_FILE is missing: is primal-server installed?"
+FRESH=0
+case "${1:-}" in
+	"") fSetup 0 ;;
+	--no-web) fSetup 1 ;;
+	code)
+		fPending || fDie "This server isn't waiting for the setup page, so there is no code to give."
+		fNewCode
+		;;
+	key)
+		mysql -e "SELECT 1 FROM primal.config LIMIT 1;" >/dev/null 2>&1 || fDie "There is no PRIMAL database yet: run $PRIMAL_ROOT/bin/primal_setup first."
+		fHaveKey || fMakeKey
+		;;
+	finish) shift; fFinish "$@" ;;
+	*) fDie "Unknown command '$1'.  See $PRIMAL_ROOT/bin/primal_setup --help" ;;
+esac
